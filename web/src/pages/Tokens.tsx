@@ -48,8 +48,8 @@ function mcpUrl(kbId: string): string {
   return `${window.location.origin}/api/v1/kbs/${kbId}/mcp`;
 }
 
-/** Claude Code / Claude Desktop 一族的 Streamable HTTP 写法。每个库一个端点（0014：
- *  令牌限定到库，端点也按库分），所以片段里要把库选出来 */
+/** The Streamable HTTP form used by the Claude Code / Claude Desktop family. One endpoint per base (0014:
+ *  tokens are scoped to a base, and endpoints are per base too), so the snippet has to select the base */
 function mcpSnippet(kbId: string, kbName: string, token: string): string {
   const cfg = {
     mcpServers: {
@@ -63,7 +63,7 @@ function mcpSnippet(kbId: string, kbName: string, token: string): string {
   return JSON.stringify(cfg, null, 2);
 }
 
-/** Codex 从环境变量读令牌，不把它写进 config.toml（#1494） */
+/** Codex reads the token from an environment variable rather than writing it into config.toml (#1494) */
 function codexSnippet(kbId: string, kbName: string, token: string): string {
   return [
     `export UTOPIA_TOKEN=${token}`,

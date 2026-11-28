@@ -1532,16 +1532,16 @@ pub async fn existing_by_name(
     Ok(id)
 }
 
-/// 这篇文档上一次抽取认下的**有名字的**实体：`(id, 类别词, 本名)`，按在文档里首次出现的
-/// 分块排序（#1513）。
+/// The **named** entities the last extraction of this document recognized: `(id, category word, own name)`, sorted by the chunk
+/// they first appear in (#1513).
 ///
-/// 重抽从这里起步，而不是从空清单起步：从前每次重抽，每个提及都重新走一遍跨文档消解，
-/// 而消解在画像灰区、同名并列时宁分勿合——一篇没改过的文档重抽一次，就多出一批同名
-/// 同类的实体和一批审核对。
+/// A re-extraction starts from here, not from an empty list: every re-extraction used to send each mention through cross-document resolution again,
+/// and in the profile's grey zone or on a same-name tie resolution would rather split than merge, so re-extracting an unchanged document once added a batch of same-name,
+/// same-class entities and a batch of review pairs.
 ///
-/// 认的是还活着的事实的证据落在这篇文档的分块上（含旧版本被取代的分块）的主语和宾语，
-/// 名字事实也算；并掉的跟着 `merged_into` 走到存活者。被描述的东西不进来：「一家医院」
-/// 在这篇里指的是哪一家，下一次抽要重新看上下文
+/// It takes the subjects and objects of live facts whose evidence lies on this document's chunks (including superseded chunks of older versions),
+/// name facts included; merged ones follow `merged_into` to the survivor. Described things are left out: which hospital "a hospital"
+/// means in this document is for the next extraction to read from context again
 pub async fn named_entities_of_document(
     pool: &PgPool,
     kb_id: Uuid,
