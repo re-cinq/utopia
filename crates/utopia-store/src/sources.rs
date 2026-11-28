@@ -510,17 +510,28 @@ async fn mark_queued_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResu
 }
 
 pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE sources SET last_sync_status = 'running' WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE sources SET last_sync_status = 'running'
+          WHERE id = $1 AND last_sync_status IS DISTINCT FROM 'running'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
+
+/// How long a source that stays `ok` keeps its status row as it is (RC-013).
+const OK_STATUS_EVERY_SECS: f64 = 10.0;
 
 /// Wraps up a sync. On failure it records one alert; on success it does nothing —
 /// **"Is it fine now?" is not a question the alert centre should answer**, and the source page already says so.
 ///
 /// The return value is "was it recorded", and the caller uses that to decide whether to emit the event.
+///
+/// A success on a source that is already `ok` is written at most every [`OK_STATUS_EVERY_SECS`] (RC-013): a push
+/// source finishes a sync per pushed document, and rewriting its one row hundreds of times a minute, while every
+/// push holds it through a foreign key, made every reader of the row resolve who else was on it. A failure, and
+/// the first success after one, are written at once.
 pub async fn finish_sync(
     pool: &PgPool,
     id: Uuid,
@@ -531,12 +542,16 @@ pub async fn finish_sync(
         "UPDATE sources SET last_sync_status = $2, last_sync_error = $3,
                 last_sync_added = $4, last_sync_at = now()
          WHERE id = $1
+           AND ($3::text IS NOT NULL OR last_sync_status IS DISTINCT FROM 'ok'
+                OR last_sync_error IS NOT NULL OR last_sync_at IS NULL
+                OR last_sync_at < now() - make_interval(secs => $5))
          RETURNING kb_id, name",
     )
     .bind(id)
     .bind(if error.is_some() { "failed" } else { "ok" })
     .bind(error)
     .bind(added)
+    .bind(OK_STATUS_EVERY_SECS)
     .fetch_optional(pool)
     .await?;
     let Some((kb_id, name)) = row else {
@@ -735,6 +750,10 @@ pub async fn list_runs(pool: &PgPool, source_id: Uuid, limit: i64) -> AppResult<
     .await?;
     Ok(rows)
 }
+
+#[cfg(test)]
+#[path = "sources_hot_row_tests.rs"]
+mod hot_row_tests;
 
 #[cfg(test)]
 mod tests {

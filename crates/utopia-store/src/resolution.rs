@@ -1433,11 +1433,17 @@ pub async fn create_described(
     Ok(id)
 }
 
+/// Marks an entity as mentioned again. At most once a minute per entity (RC-013): every mention rewrote the row,
+/// and an entity most documents mention (a repository, a file) was rewritten while other transactions held it
+/// through their foreign keys, so every reader of the row had to resolve who else was on it.
 async fn touch_entity(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE entities SET updated_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE entities SET updated_at = now()
+          WHERE id = $1 AND updated_at < now() - interval '1 minute'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1544,7 +1550,10 @@ pub async fn refresh_disambiguators(pool: &PgPool, kb_id: Uuid, name: &str) -> A
 
     if group.len() < 2 {
         for (id,) in &group {
-            sqlx::query("UPDATE entities SET disambiguator = NULL WHERE id = $1")
+            // Only a row that carries one (RC-013): the unconditional form rewrote every uniquely named entity each time it was resolved
+            sqlx::query(
+                "UPDATE entities SET disambiguator = NULL WHERE id = $1 AND disambiguator IS NOT NULL",
+            )
                 .bind(id)
                 .execute(pool)
                 .await?;
@@ -3380,3 +3389,7 @@ mod same_type_tests {
 #[cfg(test)]
 #[path = "resolution_plan_tests.rs"]
 mod plan_tests;
+
+#[cfg(test)]
+#[path = "resolution_hot_row_tests.rs"]
+mod hot_row_tests;
