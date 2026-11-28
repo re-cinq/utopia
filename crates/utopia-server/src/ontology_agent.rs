@@ -79,6 +79,7 @@ pub async fn propose_with(
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose ontology"))?;
     // Proposing an ontology is a judgment call: think at the endpoint's default strength
     let client = llm_util::chat_client(&settings)
+        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose ontology"))?;
     let mut guard = pool.acquire().await?;
     let locked: bool = sqlx::query_scalar(
@@ -1479,6 +1480,7 @@ pub async fn propose_questions(state: &AppState, kb_id: Uuid) -> anyhow::Result<
         .await?
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose questions"))?;
     let client = llm_util::chat_client(&settings)
+        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose questions"))?;
     propose_questions_with(state, kb_id, &settings, &client).await
 }
