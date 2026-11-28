@@ -326,6 +326,7 @@ async fn apply_open_extraction(
     human_reviews_found: &mut bool,
     doc_entities: &mut Vec<(Uuid, String, String)>,
     known_by_name: &mut HashMap<String, Uuid>,
+    seeded: &HashMap<String, Uuid>,
     described: &mut HashMap<String, Uuid>,
     handled_by_name: &mut HashMap<String, Vec<Uuid>>,
     ambiguous_bare_cache: &mut HashMap<String, Uuid>,
@@ -362,22 +363,34 @@ async fn apply_open_extraction(
                     let bound = bound_types
                         .get(&utopia_store::type_bindings::normalize(kind))
                         .copied();
-                    let id = resolve_handle(
-                        pool,
-                        kb_id,
-                        bound,
-                        name,
-                        ctx,
-                        name_vecs.get(&key).map(Vec::as_slice),
-                        evidence.get(&key).map(String::as_str),
-                        identity,
-                        &mut response_claims,
-                        handled_by_name,
-                        ambiguous_bare_cache,
-                        needs_adjudication,
-                        human_reviews_found,
-                    )
-                    .await?;
+                    // Recognized the last time this document was extracted, and the name points to one entity only: take it back (#1513, see `run_open`)
+                    let id = match seeded.get(&key) {
+                        Some(&id) => {
+                            let claims = handled_by_name.entry(key.clone()).or_default();
+                            if !claims.contains(&id) {
+                                claims.push(id);
+                            }
+                            id
+                        }
+                        None => {
+                            resolve_handle(
+                                pool,
+                                kb_id,
+                                bound,
+                                name,
+                                ctx,
+                                name_vecs.get(&key).map(Vec::as_slice),
+                                evidence.get(&key).map(String::as_str),
+                                identity,
+                                &mut response_claims,
+                                handled_by_name,
+                                ambiguous_bare_cache,
+                                needs_adjudication,
+                                human_reviews_found,
+                            )
+                            .await?
+                        }
+                    };
                     // What the model says it is (the film in "a British film"): stored as its own wording;
                     // the class binding is done later by alignment
                     if !kind.is_empty() {
@@ -1151,8 +1164,27 @@ pub(crate) async fn run_open(
 
     // Named things this document has already recognized, sorted by first appearance, sent into the prompts of later chunks;
     // statements point to them by name. Described things are not on this list: "a hospital" in the next chunk may not refer to the same one
-    let mut doc_entities: Vec<(Uuid, String, String)> = Vec::new();
+    //
+    // A re-extraction does not start from an empty list (#1513): the named entities the last extraction of this document recognized go in first.
+    // Otherwise every mention goes through cross-document resolution again, and in the grey zone, with same-name ties, it would rather split than merge, so
+    // re-extracting an unchanged document once adds a batch of same-name, same-class entities and review pairs. `seeded` is those whose name maps to one
+    // entity only: when the model lists that name in `e` again it is taken back directly, without resolving; a name on two entities (split by a person) resolves as usual
+    let mut doc_entities =
+        utopia_store::resolution::named_entities_of_document(pool, kb_id, document_id).await?;
     let mut known_by_name: HashMap<String, Uuid> = HashMap::new();
+    let mut seeded: HashMap<String, Option<Uuid>> = HashMap::new();
+    for (id, _, name) in &doc_entities {
+        let key = name_key(name);
+        known_by_name.entry(key.clone()).or_insert(*id);
+        seeded
+            .entry(key)
+            .and_modify(|only| *only = None)
+            .or_insert(Some(*id));
+    }
+    let seeded: HashMap<String, Uuid> = seeded
+        .into_iter()
+        .filter_map(|(key, only)| only.map(|id| (key, id)))
+        .collect();
     // Category words already bound to a class (0044 alignment, first slice): mentions go into resolution carrying their class, so same-name different-class ones can be told apart
     let bound_types = utopia_store::type_bindings::bound_map(pool, kb_id).await?;
     // Described things are reused within this document by their description text: "the northern wing" said three times in one chunk is one thing
@@ -1296,6 +1328,7 @@ pub(crate) async fn run_open(
             &mut human_reviews_found,
             &mut doc_entities,
             &mut known_by_name,
+            &seeded,
             &mut described,
             &mut handled_by_name,
             &mut ambiguous_bare_cache,
