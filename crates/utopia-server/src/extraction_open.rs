@@ -1201,6 +1201,7 @@ pub(crate) async fn run_open(
     // literal equality, and extraction proceeds as usual
     let embed = settings
         .and_then(crate::llm_util::embed_client)
+        .map(|client| state.observed(client, kb_id))
         .filter(|_| !identity);
     // Dates the document itself states (0064 decision 1): each chunk reports them, along with the heading path they sit under. Nothing is passed
     // between chunks: the scope of a date is read from the headings in its own chunk's text, which still holds when chunks are extracted in parallel (#588)

@@ -472,7 +472,7 @@ async fn shortlist(
 ) -> anyhow::Result<Shortlist> {
     let mut out = Shortlist::new();
     let (Some(client), Some(model)) = (
-        llm_util::embed_client(settings),
+        llm_util::embed_client(settings).map(|client| state.observed(client, kb_id)),
         settings.embed_model.as_deref(),
     ) else {
         return Ok(out);
@@ -614,7 +614,8 @@ async fn shortlist_kind_words(
     words: &[&utopia_store::type_bindings::KindWordSignature],
 ) -> anyhow::Result<HashMap<String, Vec<Uuid>>> {
     let mut out = HashMap::new();
-    let Some(client) = llm_util::embed_client(settings) else {
+    let Some(client) = llm_util::embed_client(settings).map(|client| state.observed(client, kb_id))
+    else {
         return Ok(out);
     };
     // Not one attribute has a vector: embedding would return nothing either (same reason as `shortlist`)
@@ -706,6 +707,7 @@ pub async fn align_phrases_reasking(
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot align phrases"))?;
     // Alignment is a judgement call: let the model think at the endpoint's default strength, not the minimal the workspace sets for extraction
     let client = llm_util::chat_client(&settings)
+        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot align phrases"))?;
     // Category-word alignment is still queued or running: the classes at both ends are not settled yet, so the fingerprints of the signatures judged now will change at once; judging now would be re-judging.
     // Wait for it to finish and come back: at most one queued, queued half a minute later. Phrase alignment queued from other entry points (the ontology page, the review page, after each document

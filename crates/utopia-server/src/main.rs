@@ -45,6 +45,7 @@ mod rss_full_content;
 mod scenario_packs;
 mod search_recovery;
 mod state;
+mod telemetry;
 mod ticket;
 #[cfg(test)]
 mod ticket_golden_tests;
@@ -56,6 +57,8 @@ mod webdav;
 
 use state::AppState;
 use std::sync::Arc;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use utopia_core::config::AppConfig;
 use utopia_search::SearchIndex;
@@ -107,10 +110,11 @@ fn explain_db_error(e: anyhow::Error) -> anyhow::Error {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,utopia=debug".into()),
-        )
+    let (telemetry, otel_layer) = telemetry::init()?.unzip();
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,utopia=debug".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(otel_layer)
         .init();
 
     let cfg = AppConfig::load()?;
@@ -138,6 +142,23 @@ async fn main() -> anyhow::Result<()> {
     let pool = utopia_store::db::connect(&cfg.database_url, cfg.db_max_connections)
         .await
         .map_err(explain_db_error)?;
+
+    if let Some(telemetry) = &telemetry {
+        let queue_snapshot = telemetry::QueueSnapshot::default();
+        telemetry::observe_queue_size(&telemetry.meter(), &queue_snapshot);
+        telemetry::observe_oldest_wait(&telemetry.meter(), &queue_snapshot, chrono::Utc::now);
+        let queue_pool = pool.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(e) = queue_snapshot.refresh(&queue_pool).await {
+                    tracing::warn!(error = %e, "queue size refresh failed");
+                }
+            }
+        });
+    }
 
     // Credential sealing key: the environment variable takes precedence, otherwise secret.key in the data directory (generated on first start).
     // **The key is not stored in the database**: a database leak is not a credential leak, which is the whole point of this layer. An empty string is treated as unset;
@@ -201,8 +222,14 @@ async fn main() -> anyhow::Result<()> {
         "interactive database connection pool established"
     );
 
-    let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
+    let mut state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
         .with_interactive_pool(interactive_pool);
+    state.model_calls = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::ModelCallMetrics::new(&telemetry.meter()));
+    state.jobs = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
@@ -228,6 +255,7 @@ async fn main() -> anyhow::Result<()> {
         move |job| {
             let st = worker_state.clone();
             async move {
+                let started = std::time::Instant::now();
                 // When a task fails, check whether the model endpoint is unreachable: that is a system-level failure,
                 // yet it would only stay in jobs.last_error, which no screen shows
                 //
@@ -239,8 +267,26 @@ async fn main() -> anyhow::Result<()> {
                         true => e.context(utopia_core::Terminal),
                         false => e,
                     });
+                let duration = started.elapsed();
                 if let Err(e) = &result {
                     alerting::observe_job_failure(&st, &job, e).await;
+                }
+                if let Some(metrics) = &st.jobs {
+                    let kb = utopia_store::jobs::base_of(&st.pool, &job)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "job metrics: base lookup failed");
+                            None
+                        });
+                    telemetry::record_job_outcome(
+                        metrics,
+                        &telemetry::JobOutcome {
+                            kind: &job.kind,
+                            kb,
+                            outcome: utopia_store::jobs::outcome_label(&job, &result),
+                            duration,
+                        },
+                    );
                 }
                 result
             }

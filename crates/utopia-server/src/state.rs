@@ -48,6 +48,8 @@ pub struct AppState {
     /// Connection string of the table owner: only exists when the migration identity and the runtime identity are separate (`UTOPIA_MIGRATION_URL`).
     /// At runtime only building the vector index uses it, and it is closed as soon as it is done (`vector_index::build_as_owner`, #1120)
     pub owner_database_url: Option<String>,
+    pub model_calls: Option<crate::telemetry::ModelCallMetrics>,
+    pub jobs: Option<crate::telemetry::JobMetrics>,
 }
 
 impl AppState {
@@ -98,6 +100,17 @@ impl AppState {
             events,
             live: Arc::new(crate::live::Registry::default()),
             owner_database_url: cfg.migration_url.clone(),
+            model_calls: None,
+            jobs: None,
+        }
+    }
+
+    pub fn observed(&self, client: utopia_llm::LlmClient, kb: Uuid) -> utopia_llm::LlmClient {
+        match &self.model_calls {
+            Some(metrics) => {
+                client.with_observer(crate::telemetry::observe_model_calls(metrics.clone(), kb))
+            }
+            None => client,
         }
     }
 
