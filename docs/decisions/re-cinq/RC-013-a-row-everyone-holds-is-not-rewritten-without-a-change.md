@@ -20,11 +20,12 @@ On the internal cluster on 2026-11-28 (re.53, 24 workers), 60 samples of `pg_sta
 
 - `refresh_disambiguators` clears a disambiguator only on a row that carries one.
 - `touch_entity` moves `updated_at` at most once a minute per entity.
-- `finish_sync` writes a success onto a source that is already `ok` at most every 10 seconds. A failure is written at once, and so is the first success after a failure or after any other status. `mark_running` leaves a source that is already `running` as it is.
+- `finish_sync` writes a success onto a source that is already `ok` at most every 10 seconds. A failure is written at once, and so is the first success after a failure or after any other status.
 
 ## Consequences
 
-- In a local run (first push of 100 statements, functions and tests, 438 statements extractions, 24 workers, two runs each) the share of samples waiting on MultiXact locks went from 67% and 43% to 0% and 0%, and the queue was empty after 25 s and 33 s instead of 52 s and 38 s. The job times of single runs vary widely (407 s to 762 s unchanged); the MultiXact share is the stable figure. The graph answers of all runs are the same as the unchanged build's (1,099 reads each).
+- In a local run (first push of 100 statements, functions and tests, 438 statements extractions, 24 workers, two runs each) the share of samples waiting on MultiXact locks went from 67% and 43% to 0% and 0%, and the queue was empty after 33 s and 35 s instead of 52 s and 38 s. The job times of single runs vary widely (407 s to 762 s unchanged); the MultiXact share is the stable figure. The graph answers of all runs are the same as the unchanged build's (1,099 reads each).
 - An entity's `updated_at` can be up to a minute behind its last mention.
 - On a source that takes pushes in quick succession, `last_sync_at` can be up to 10 seconds behind the last push, and `last_sync_added` is the count of the last push that was written, not of the last push.
+- A skipped success does not wait for the row. When a push fails and another push to the same source succeeds while the failure is still being written, the success can read the source as `ok` and be skipped; the source then says `failed` until its next push, which is written at once. Before, the two writes queued on the row and the later one stood.
 - Foreign keys still hold these rows while a document is written; rows held by several transactions at once still get a MultiXact. What goes away is the update that made every reader resolve it. Freezing MultiXacts earlier and a larger cache for them (configurable from Postgres 17) are settings of the database and are left open.

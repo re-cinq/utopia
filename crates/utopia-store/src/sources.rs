@@ -510,13 +510,10 @@ async fn mark_queued_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResu
 }
 
 pub async fn mark_running(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE sources SET last_sync_status = 'running'
-          WHERE id = $1 AND last_sync_status IS DISTINCT FROM 'running'",
-    )
-    .bind(id)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE sources SET last_sync_status = 'running' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -531,7 +528,8 @@ const OK_STATUS_EVERY_SECS: f64 = 10.0;
 /// A success on a source that is already `ok` is written at most every [`OK_STATUS_EVERY_SECS`] (RC-013): a push
 /// source finishes a sync per pushed document, and rewriting its one row hundreds of times a minute, while every
 /// push holds it through a foreign key, made every reader of the row resolve who else was on it. A failure, and
-/// the first success after one, are written at once.
+/// the first success after one, are written at once. A success that finishes while a failure is still being
+/// written does not wait for it and can be skipped; the source then reads `failed` until its next push.
 pub async fn finish_sync(
     pool: &PgPool,
     id: Uuid,

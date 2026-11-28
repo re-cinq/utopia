@@ -3,7 +3,7 @@
 //!
 //! A row version is its `xmin` and `ctid`. Skipped when `UTOPIA_DATABASE_URL` is not set.
 
-use super::{finish_sync, mark_running};
+use super::finish_sync;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -118,25 +118,5 @@ async fn a_failure_and_the_success_after_it_are_written_at_once() -> anyhow::Res
         (recovered.1.as_deref(), recovered.2, recovered.3),
         (Some("ok"), None, 7)
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_source_already_running_is_not_rewritten_when_marked_running_again() -> anyhow::Result<()>
-{
-    let Some(url) = crate::test_db::url() else {
-        return Ok(());
-    };
-    let pool = PgPool::connect(&url).await?;
-    let fx = seed(&pool).await?;
-
-    mark_running(&pool, fx.source).await?;
-    let first = state(&pool, fx.source).await?;
-    mark_running(&pool, fx.source).await?;
-    let second = state(&pool, fx.source).await?;
-
-    cleanup(&pool, &fx).await?;
-    assert_eq!(first.1.as_deref(), Some("running"));
-    assert_eq!(second, first);
     Ok(())
 }
