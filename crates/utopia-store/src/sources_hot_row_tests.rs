@@ -1,5 +1,6 @@
-//! A source that stays `ok` is not rewritten by every push (RC-013): a success is written at most every
-//! `OK_STATUS_EVERY_SECS`, a failure and the first success after one at once.
+//! A source that stays `ok` is not rewritten by every push (RC-013): a success with the count the source already
+//! shows is written at most every `OK_STATUS_EVERY_SECS`; a failure, the first success after one and a success
+//! with another count are written at once.
 //!
 //! A row version is its `xmin` and `ctid`. Skipped when `UTOPIA_DATABASE_URL` is not set.
 
@@ -64,12 +65,29 @@ async fn a_second_success_right_after_the_first_does_not_rewrite_the_source() ->
 
     finish_sync(&pool, fx.source, None, 3).await?;
     let first = state(&pool, fx.source).await?;
-    finish_sync(&pool, fx.source, None, 5).await?;
+    finish_sync(&pool, fx.source, None, 3).await?;
     let second = state(&pool, fx.source).await?;
 
     cleanup(&pool, &fx).await?;
     assert_eq!((first.1.as_deref(), first.3), (Some("ok"), 3));
     assert_eq!(second, first);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_success_with_another_count_is_written_at_once() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let fx = seed(&pool).await?;
+
+    finish_sync(&pool, fx.source, None, 1).await?;
+    finish_sync(&pool, fx.source, None, 0).await?;
+
+    let (_, status, _, added) = state(&pool, fx.source).await?;
+    cleanup(&pool, &fx).await?;
+    assert_eq!((status.as_deref(), added), (Some("ok"), 0));
     Ok(())
 }
 
@@ -86,11 +104,14 @@ async fn a_success_after_the_window_is_written() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
 
-    finish_sync(&pool, fx.source, None, 5).await?;
+    let before = state(&pool, fx.source).await?;
 
-    let (_, status, _, added) = state(&pool, fx.source).await?;
+    finish_sync(&pool, fx.source, None, 3).await?;
+
+    let after = state(&pool, fx.source).await?;
     cleanup(&pool, &fx).await?;
-    assert_eq!((status.as_deref(), added), (Some("ok"), 5));
+    assert_eq!((after.1.as_deref(), after.3), (Some("ok"), 3));
+    assert_ne!(after.0, before.0, "the source row is written again");
     Ok(())
 }
 

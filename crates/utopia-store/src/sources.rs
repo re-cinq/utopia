@@ -525,7 +525,7 @@ const OK_STATUS_EVERY_SECS: f64 = 10.0;
 ///
 /// The return value is "was it recorded", and the caller uses that to decide whether to emit the event.
 ///
-/// A success on a source that is already `ok` is written at most every [`OK_STATUS_EVERY_SECS`] (RC-013): a push
+/// A success on a source that is already `ok`, with the count it already shows, is written at most every [`OK_STATUS_EVERY_SECS`] (RC-013): a push
 /// source finishes a sync per pushed document, and rewriting its one row hundreds of times a minute, while every
 /// push holds it through a foreign key, made every reader of the row resolve who else was on it. A failure, and
 /// the first success after one, are written at once. A success that finishes while a failure is still being
@@ -541,7 +541,8 @@ pub async fn finish_sync(
                 last_sync_added = $4, last_sync_at = now()
          WHERE id = $1
            AND ($3::text IS NOT NULL OR last_sync_status IS DISTINCT FROM 'ok'
-                OR last_sync_error IS NOT NULL OR last_sync_at IS NULL
+                OR last_sync_error IS NOT NULL OR last_sync_added IS DISTINCT FROM $4
+                OR last_sync_at IS NULL
                 OR last_sync_at < now() - make_interval(secs => $5))
          RETURNING kb_id, name",
     )
