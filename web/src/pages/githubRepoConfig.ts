@@ -2,8 +2,8 @@ import type { SourceView } from "../api";
 
 /** Splits a comma-separated glob into a list. Leave it empty to give undefined: the key does not appear in the JSON, and the backend filters by its default rules */
 export const globList = (value: string) => {
-  // glob 的 [,] 能匹配文件名里的逗号；拆列表时不能把字符组也拆开。
-  // ] 在组的第一位（或 ! 后第一位）是字面字符，后一个 ] 才闭合。
+  // A glob's [,] can match a comma in a file name, so splitting the list must not split a character class too.
+  // A ] in the first position of a class (or first after !) is a literal character; only a later ] closes it.
   const parts: string[] = [];
   let start = 0;
   let characterClass = -1;

@@ -169,10 +169,10 @@ fn rpc_err(id: Option<Value>, code: i64, message: &str) -> Json<Value> {
     }))
 }
 
-/// **通知不回响应体（#1494）。** JSON-RPC 里没有 `id` 的就是通知；Streamable HTTP 规定
-/// 服务端收下通知回 `202 Accepted`、不带体。从前这里回 200 加一个 `id: null` 的结果，
-/// Claude Code 不计较，Codex（rmcp）把它当成坏响应断开。认证照旧先做：一枚坏令牌发的
-/// 通知仍是 401，不因为不用回答就放行
+/// **A notification gets no response body (#1494).** In JSON-RPC a message without an `id` is a notification; Streamable HTTP says
+/// the server answers a notification with `202 Accepted` and no body. This used to answer 200 with an `id: null` result;
+/// Claude Code did not mind, but Codex (rmcp) took it as a bad response and disconnected. Authentication still comes first: a notification sent with a bad token
+/// is still a 401, it is not let through because it needs no answer
 pub async fn handle(
     State(state): State<AppState>,
     Path(kb_id): Path<Uuid>,
@@ -188,7 +188,7 @@ pub async fn handle(
         .into_response())
 }
 
-/// 一条带 `id` 的请求：回一个 JSON-RPC 响应
+/// A request with an `id`: answer with a JSON-RPC response
 async fn respond(
     State(state): State<AppState>,
     Path(kb_id): Path<Uuid>,

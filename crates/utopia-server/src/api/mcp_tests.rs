@@ -176,7 +176,7 @@ impl Fixture {
         .await
     }
 
-    /// 一条通知（没有 `id`），经过路由真正挂着的那个处理器
+    /// A notification (no `id`), sent through the handler the route actually mounts
     async fn notify(&self, token: &str, method: &str) -> axum::response::Response {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -864,7 +864,7 @@ async fn a_notification_is_accepted_with_no_body_and_still_needs_a_token() -> an
     }
     let refused = f.notify("not-a-token", "notifications/initialized").await;
     assert_eq!(refused.status(), axum::http::StatusCode::UNAUTHORIZED);
-    // 带 id 的请求照旧回 JSON-RPC
+    // A request with an id still gets a JSON-RPC answer
     let pong = f
         .request(f.kb, "ping", json!({}))
         .await

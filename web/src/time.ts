@@ -19,7 +19,7 @@ export function fmtTime(
   if (!iso) return null;
   const d = new Date(iso);
   const year = d.getUTCFullYear();
-  // 编辑框会再交给 parseDateInput：公元 42 年也要保留四位，才能原样保存。
+  // The edit box hands it to parseDateInput again: the year 42 AD has to keep four digits so it saves unchanged.
   const y = year >= 0 ? String(year).padStart(4, "0") : String(year);
   const m = String(d.getUTCMonth() + 1).padStart(2, "0");
   const day = String(d.getUTCDate()).padStart(2, "0");

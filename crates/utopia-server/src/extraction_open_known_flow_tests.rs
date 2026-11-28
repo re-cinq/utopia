@@ -421,10 +421,10 @@ async fn an_apply_error_without_a_replacement_epoch_is_still_returned() -> anyho
     interrupt_the_second_chunk(Interruption::PurgeDuringApply).await
 }
 
-/// 重抽一篇没改过的文档（#1513）。两块的向量隔得远（余弦 0.4，落在画像灰区）：第一次
-/// 抽，`Acme` 在第一块被认下，画像就是第一块；重抽时模型这一回在第一块没提它、到第二块
-/// 才列出它——从前清单从空的起步，第二块的 `Acme` 重新走跨文档消解，灰区宁分勿合，
-/// 于是多一个 `Acme` 和一条审核对。现在上一次认下的实体一开始就在清单上，第二块认回它
+/// Re-extracting an unchanged document (#1513). The two chunks' vectors are far apart (cosine 0.4, in the profile's grey zone): the first time
+/// it is extracted, `Acme` is recognized in the first chunk, so its profile is the first chunk; on re-extraction the model does not mention it in the first chunk and only
+/// lists it in the second. The list used to start empty, so the second chunk's `Acme` went through cross-document resolution again and, in the grey zone, split rather than merged,
+/// leaving one more `Acme` and a review pair. Now the entities recognized last time are on the list from the start, and the second chunk takes it back
 async fn extract_twice(f: &Fx) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE chunks SET embedding = CASE seq WHEN 0 THEN '[1,0,0]'::vector
@@ -440,7 +440,7 @@ async fn extract_twice(f: &Fx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 第一次：第一块列出 `Acme` 和一个被描述的东西；重抽：第一块什么也没说，第二块才列 `Acme`
+/// First time: the first chunk lists `Acme` and a described thing; re-extraction: the first chunk says nothing, and only the second lists `Acme`
 fn replies_then_a_rerun_that_names_acme_later() -> Vec<String> {
     vec![
         json!({
@@ -507,7 +507,7 @@ async fn reextracting_an_unchanged_document_reuses_the_entities_it_named() -> an
     run
 }
 
-/// 起步清单跟着合并走：上一次认下的实体后来被并进别人，重抽认的是存活者
+/// The starting list follows merges: an entity recognized last time that was later merged into another is taken back as the survivor
 #[tokio::test]
 async fn the_rerun_seed_follows_a_merge_to_the_survivor() -> anyhow::Result<()> {
     let Some(f) = Fx::new(replies(), true, None).await? else {
