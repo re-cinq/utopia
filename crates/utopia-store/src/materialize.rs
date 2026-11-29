@@ -365,39 +365,51 @@ async fn materialize_in_tx(
         .bind(d.statement)
         .execute(&mut **tx)
         .await?;
-        // Evidence is copied every time: evidence is the same quotation from the same passage
-        sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
-                                        proposed_predicate, quote_start, quote_end)
-             SELECT $1, chunk_id, quote, document_id, doc_version, proposed_predicate,
-                    quote_start, quote_end
-               FROM fact_evidence WHERE fact_id = $2
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(fact)
-        .bind(d.statement)
-        .execute(&mut **tx)
-        .await?;
-        // Role words copy only the roles the row does not have yet (a revision of decision 1 of 0070): when a statement merged into an existing row says a different value for the same role,
-        // copying it would make this row read two values at once; the other value is carried over by decision 4
-        sqlx::query(
-            "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-             SELECT $1, q.role, q.value, q.entity_id, q.chunk_id
-               FROM statement_qualifiers q
-              WHERE q.fact_id = $2
-                AND NOT EXISTS (SELECT 1 FROM statement_qualifiers n
-                                 WHERE n.fact_id = $1 AND n.role = q.role)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(fact)
-        .bind(d.statement)
-        .execute(&mut **tx)
-        .await?;
     }
     // 3a. Computed implied rows from approved rules (piece 5 of decision 3 of 0044). Readings only check the cache: this round does not compute those missing from the cache;
     //     they are computed after `read_phrases` fills it in. Phrase rules trigger on statements, category-word rules trigger on entities
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
     record_unreadable(tx, kb_id, &unreadable).await?;
+    // Evidence and role words are filled in once for the whole base: the source statements' quotations and role words are copied onto live typed and implied rows, after 3a,
+    // so rows written this run are covered too; what a row already has is skipped by its primary key (0070 decision 4).
+    // Rows the target already holds are filtered out before the insert: on a base with nothing new
+    // to copy that anti-join is cheaper than letting `ON CONFLICT` probe every row (#1544).
+    sqlx::query(
+        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
+                                    proposed_predicate, quote_start, quote_end)
+         SELECT t.id, e.chunk_id, e.quote, e.document_id, e.doc_version, e.proposed_predicate,
+                e.quote_start, e.quote_end
+           FROM facts t
+           JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
+                  UNION ALL SELECT fact_id, statement_id FROM implied_fact_sources) src
+             ON src.fact_id = t.id
+           JOIN fact_evidence e ON e.fact_id = src.statement_id
+          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM fact_evidence h
+                             WHERE h.fact_id = t.id AND h.chunk_id = e.chunk_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+         SELECT t.id, q.role, q.value, q.entity_id, q.chunk_id
+           FROM facts t
+           JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
+                  UNION ALL SELECT fact_id, statement_id FROM implied_fact_sources) src
+             ON src.fact_id = t.id
+           JOIN statement_qualifiers q ON q.fact_id = src.statement_id
+          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM statement_qualifiers h
+                             WHERE h.fact_id = t.id AND h.role = q.role AND h.chunk_id = q.chunk_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
     // 3b. Witnesses follow the source statement (0064 decisions 3, 5): typed rows have no provenance of their own. The write entry used by materialization and implied-row
     //     computation fills in the current moment when a statement has no witness (the default for facts written by humans); here it is switched back to the statement's.
     //     Runs after 3a: rule-derived rows are written this way too.
@@ -695,21 +707,6 @@ async fn imply_in_tx(
         .bind(d.entity)
         .execute(&mut **tx)
         .await?;
-        // Evidence: a phrase rule copies the quotation of the statement that triggered it — the conclusion a reader draws from this sentence has this sentence as its evidence
-        if let Some(statement) = d.statement {
-            sqlx::query(
-                "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
-                                            proposed_predicate, quote_start, quote_end)
-                 SELECT $1, chunk_id, quote, document_id, doc_version, proposed_predicate,
-                        quote_start, quote_end
-                   FROM fact_evidence WHERE fact_id = $2
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(fact)
-            .bind(statement)
-            .execute(&mut **tx)
-            .await?;
-        }
     }
     Ok(implied)
 }
