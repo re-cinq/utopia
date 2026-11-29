@@ -222,11 +222,10 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
                 .bind(typed_id)
                 .fetch_one(&pool)
                 .await?;
-        // The statement merged in says since 2021: the row already has a since, so it is not copied; only the 2019 of the creating statement is read;
-        // the until it states, which the row does not yet have, follows in
+        // The statement merged in says since 2021: both are on live chunks, so both values are copied over (0070 decisions 2, 4)
         let qualifiers: Vec<(String, String, Uuid)> = sqlx::query_as(
             "SELECT role, value #>> '{}', chunk_id FROM statement_qualifiers
-              WHERE fact_id = $1 ORDER BY role",
+              WHERE fact_id = $1 ORDER BY role, value #>> '{}'",
         )
         .bind(typed_id)
         .fetch_all(&pool)
@@ -238,6 +237,7 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
                 2,
                 vec![
                     ("since".to_string(), "2019".to_string(), stated_chunk),
+                    ("since".to_string(), "2021".to_string(), again_chunk),
                     ("until".to_string(), "2024".to_string(), again_chunk),
                 ]
             )
