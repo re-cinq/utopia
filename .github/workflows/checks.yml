@@ -187,3 +187,17 @@ jobs:
         run: node --test ../scripts/bench/lib.test.mjs
       - name: Build (含类型检查)
         run: pnpm build
+
+  # Helm chart 由社区维护：lint 两种数据库模式，并核对 appVersion 与 compose 的镜像默认标签
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: appVersion matches docker-compose.yml
+        run: ./scripts/check_chart_version.sh
+      - name: Helm lint
+        run: |
+          helm lint deploy/chart
+          helm lint deploy/chart --set database.url=postgres://utopia@db:5432/utopia
+          helm lint deploy/chart --set database.mode=cloudnativepg
