@@ -12,6 +12,13 @@ pub async fn list(pool: &PgPool, workspace_id: Uuid) -> AppResult<Vec<KnowledgeB
     Ok(rows)
 }
 
+/// Every base's id and name, for the metrics that label a base by name.
+pub async fn names(pool: &PgPool) -> AppResult<Vec<(Uuid, String)>> {
+    Ok(sqlx::query_as("SELECT id, name FROM knowledge_bases")
+        .fetch_all(pool)
+        .await?)
+}
+
 /// KBs visible to a user: a system admin sees all of them; everyone else = open KBs + the restricted KBs they are in the matrix for.
 pub async fn list_visible(
     pool: &PgPool,
