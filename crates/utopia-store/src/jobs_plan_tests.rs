@@ -2,7 +2,7 @@
 //! has 2.6 million rows and 924 MB, nearly all done or failed, and every enqueue scans the whole table in order.
 //!
 //! The plan targets a temp copy of jobs (statistics come only from seeding), so concurrent writes in the shared database cannot flip the plan.
-use super::ENQUEUE_UNLESS_PENDING_SQL;
+use super::{base_of_sql, ENQUEUE_UNLESS_PENDING_SQL};
 use sqlx::postgres::PgPoolOptions;
 
 const FINISHED: u32 = 500_000;
@@ -51,9 +51,62 @@ async fn a_pending_job_is_found_without_reading_the_finished_ones() -> anyhow::R
     Ok(())
 }
 
+const DOCUMENTS: u32 = 200_000;
+
+/// Every finished job asks which base it belongs to. With the ids compared as text that read every
+/// document: 1.8 s per job at 448,000 documents in production.
+#[tokio::test]
+async fn a_finished_job_finds_its_base_without_reading_every_document() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(&format!(
+        "CREATE TEMP TABLE documents (LIKE public.documents INCLUDING ALL) ON COMMIT DROP;
+         INSERT INTO documents (id, kb_id, filename, sha256)
+              SELECT gen_random_uuid(), gen_random_uuid(), 'd' || n, 's' || n
+                FROM generate_series(1, {DOCUMENTS}) n;
+         ANALYZE pg_temp.documents"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let (document, base): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT id, kb_id FROM documents OFFSET 1234 LIMIT 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    let payload = serde_json::json!({ "document_id": document });
+
+    let found: Option<uuid::Uuid> = sqlx::query_scalar(&base_of_sql())
+        .persistent(false)
+        .bind(&payload)
+        .fetch_one(&mut *tx)
+        .await?;
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {}", base_of_sql()))
+            .persistent(false)
+            .bind(&payload)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+
+    assert_eq!(found, Some(base));
+    let read = rows_read(&plan[0]["Plan"], "documents");
+    assert!(read < 10, "{read} document rows read: {plan:#}");
+    Ok(())
+}
+
 /// Rows the plan read from `jobs`, counting what filters threw away, over all loops.
 fn job_rows_read(node: &serde_json::Value) -> u64 {
-    let own_rows = if node["Relation Name"].as_str() == Some("jobs") {
+    rows_read(node, "jobs")
+}
+
+/// Rows the plan read from `relation`, counting what filters threw away, over all loops.
+fn rows_read(node: &serde_json::Value, relation: &str) -> u64 {
+    let own_rows = if node["Relation Name"].as_str() == Some(relation) {
         ["Actual Rows", "Rows Removed by Filter"]
             .iter()
             .map(|field| node[*field].as_u64().unwrap_or(0))
@@ -63,7 +116,10 @@ fn job_rows_read(node: &serde_json::Value) -> u64 {
         0
     };
     own_rows
-        + node["Plans"]
-            .as_array()
-            .map_or(0, |children| children.iter().map(job_rows_read).sum())
+        + node["Plans"].as_array().map_or(0, |children| {
+            children
+                .iter()
+                .map(|child| rows_read(child, relation))
+                .sum()
+        })
 }

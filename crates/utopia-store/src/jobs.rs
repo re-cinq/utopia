@@ -481,11 +481,24 @@ pub struct QueueDepthRow {
     pub oldest: chrono::DateTime<chrono::Utc>,
 }
 
-/// The base a job belongs to, from the ids in its payload; text-compared so a malformed id places nothing.
+/// The base a job belongs to, from the ids in its payload. A malformed id places nothing.
+///
+/// Each id is cast to `uuid` only when it is written the way Postgres writes one (lower case, with
+/// hyphens), so every join is a primary-key lookup and matches exactly what `id::text = …` matched.
+/// Comparing as text hid the index: every finished job scanned all of `documents` (1.8 s at
+/// 448,000 documents) and the queue gauge took 44 s on a 30 s tick.
 const BASE_OF_JOB: &str = "COALESCE(k.id, d.kb_id, s.kb_id)";
-const BASE_OF_JOB_JOINS: &str = "LEFT JOIN knowledge_bases k ON k.id::text = j.payload->>'kb_id'
-           LEFT JOIN documents d ON d.id::text = j.payload->>'document_id'
-           LEFT JOIN sources s ON s.id::text = j.payload->>'source_id'";
+const BASE_OF_JOB_JOINS: &str = concat!(
+    "LEFT JOIN knowledge_bases k ON k.id = CASE WHEN j.payload->>'kb_id' ~ ",
+    "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ",
+    "THEN (j.payload->>'kb_id')::uuid END ",
+    "LEFT JOIN documents d ON d.id = CASE WHEN j.payload->>'document_id' ~ ",
+    "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ",
+    "THEN (j.payload->>'document_id')::uuid END ",
+    "LEFT JOIN sources s ON s.id = CASE WHEN j.payload->>'source_id' ~ ",
+    "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ",
+    "THEN (j.payload->>'source_id')::uuid END"
+);
 
 /// Queued and running jobs counted per base, lane and status in one query.
 pub async fn queue_depth_by_base(pool: &PgPool) -> AppResult<Vec<QueueDepthRow>> {
@@ -501,11 +514,14 @@ pub async fn queue_depth_by_base(pool: &PgPool) -> AppResult<Vec<QueueDepthRow>>
     Ok(sqlx::query_as(&sql).fetch_all(pool).await?)
 }
 
+/// The statement [`base_of`] runs: the payload is `$1`.
+fn base_of_sql() -> String {
+    format!("SELECT {BASE_OF_JOB} FROM (SELECT $1::jsonb AS payload) j {BASE_OF_JOB_JOINS}")
+}
+
 /// The base one finished job belongs to, by the rule `queue_depth_by_base` uses.
 pub async fn base_of(pool: &PgPool, job: &Job) -> AppResult<Option<Uuid>> {
-    let sql =
-        format!("SELECT {BASE_OF_JOB} FROM (SELECT $1::jsonb AS payload) j {BASE_OF_JOB_JOINS}");
-    Ok(sqlx::query_scalar(&sql)
+    Ok(sqlx::query_scalar(&base_of_sql())
         .bind(&job.payload)
         .fetch_one(pool)
         .await?)

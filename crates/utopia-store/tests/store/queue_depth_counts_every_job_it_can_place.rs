@@ -57,7 +57,7 @@ async fn check<const N: usize>(
     }
     .await;
     let _ = sqlx::query(
-        "DELETE FROM jobs WHERE payload->>'kb_id' IN ($1::text, 'not-a-uuid')
+        "DELETE FROM jobs WHERE lower(payload->>'kb_id') IN ($1::text, 'not-a-uuid')
             OR payload->>'document_id' = $2::text OR payload->>'source_id' = $3::text",
     )
     .bind(kb)
@@ -115,6 +115,21 @@ async fn a_job_whose_kb_id_is_not_a_uuid_does_not_break_the_count() -> anyhow::R
         ["queued", "queued"]
             .into_iter()
             .zip([json!({ "kb_id": kb }), json!({ "kb_id": "not-a-uuid" })])
+            .map(|(status, payload)| (status, payload, at("2020-01-01")))
+            .collect()
+    };
+    check(make, [(0, "queued", 1, at("2020-01-01"))]).await
+}
+
+#[tokio::test]
+async fn a_kb_id_written_in_upper_case_places_nothing() -> anyhow::Result<()> {
+    let make = |kb: Uuid, _, _| {
+        ["queued", "queued"]
+            .into_iter()
+            .zip([
+                json!({ "kb_id": kb }),
+                json!({ "kb_id": kb.to_string().to_uppercase() }),
+            ])
             .map(|(status, payload)| (status, payload, at("2020-01-01")))
             .collect()
     };
