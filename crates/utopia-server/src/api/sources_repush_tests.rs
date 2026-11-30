@@ -287,6 +287,46 @@ async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Re
     .await?;
     assert_eq!(&mixed[..3], statements.as_slice());
     assert_eq!(mixed[3], (*chunk, ord + 2, key.clone(), *fact));
+
+    let entities: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT h.chunk_id, h.key, h.entity_id FROM pushed_entity_memos h
+         JOIN chunks c ON c.id = h.chunk_id WHERE c.document_id = $1
+         ORDER BY c.doc_version, h.key",
+    )
+    .bind(doc)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(entities.len(), 6);
+    for (chunk, key, entity) in &entities {
+        sqlx::query("DELETE FROM pushed_entity_handles WHERE chunk_id = $1 AND key = $2")
+            .bind(chunk)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT remember_pushed_entity($1, $2, $3)")
+            .bind(chunk)
+            .bind(key)
+            .bind(entity)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT h.key_id) FROM compact_pushed_entity_handles h
+         JOIN chunks c ON c.id = h.chunk_id WHERE c.document_id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(counts, (6, 3));
+    let reconstructed: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT h.chunk_id, h.key, h.entity_id FROM pushed_entity_memos h
+         JOIN chunks c ON c.id = h.chunk_id WHERE c.document_id = $1
+         ORDER BY c.doc_version, h.key",
+    )
+    .bind(doc)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(entities, reconstructed);
     tx.rollback().await?;
     f.cleanup().await
 }
