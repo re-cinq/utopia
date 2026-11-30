@@ -104,7 +104,9 @@ pub async fn carry_over(
     if graph_available == Some(false) {
         tx.rollback().await?;
         let delay = utopia_core::Deferred::new(std::time::Duration::from_secs(10));
-        return Err(anyhow::anyhow!("knowledge base graph is being rebuilt").context(delay).into());
+        return Err(anyhow::anyhow!("knowledge base graph is being rebuilt")
+            .context(delay)
+            .into());
     }
     let remembered: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT w.key, w.fact_id FROM pushed_statement_memos w

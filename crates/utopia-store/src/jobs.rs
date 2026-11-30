@@ -621,12 +621,31 @@ pub fn outcome_label(job: &Job, result: &anyhow::Result<()>) -> &'static str {
     }
 }
 
+/// The document revision a graph rebuild prevented this extraction from finishing.
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredExtraction {
+    pub document_id: Uuid,
+    pub epoch: i32,
+    pub version: i32,
+}
+
+impl std::fmt::Display for DeferredExtraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "extracting document {} version {}",
+            self.document_id, self.version
+        )
+    }
+}
+
 enum JobOutcome {
     Done,
     Failed {
         error: String,
         backoff_secs: Option<i64>,
         deferred_secs: Option<i64>,
+        deferred_extraction: Option<DeferredExtraction>,
     },
 }
 
@@ -650,6 +669,10 @@ impl JobOutcome {
             error: format!("{err:#}"),
             backoff_secs: retry_delay(job.attempts, job.max_attempts, terminal),
             deferred_secs,
+            deferred_extraction: err
+                .downcast_ref::<DeferredExtraction>()
+                .copied()
+                .filter(|_| EXTRACTION_KINDS.contains(&job.kind.as_str())),
         }
     }
 }
@@ -665,6 +688,7 @@ async fn persist_outcome(
         error,
         backoff_secs,
         deferred_secs,
+        deferred_extraction,
     } = outcome
     else {
         // On success, clear the previous error, so a task showing done does not still carry a failure reason.
@@ -705,6 +729,9 @@ async fn persist_outcome(
             return Ok(true);
         }
         // Zero rows may also mean a stale claim; the normal failure branch keeps the same guard and must not overwrite a new execution.
+        if let (None, Some(target)) = (backoff_secs, deferred_extraction) {
+            return fail_deferred_extraction(pool, job, target, error).await;
+        }
     }
 
     let status = if backoff_secs.is_some() {
@@ -728,6 +755,48 @@ async fn persist_outcome(
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Only the claim that actually runs out of retries may fail its document.
+async fn fail_deferred_extraction(
+    pool: &PgPool,
+    job: &Job,
+    target: &DeferredExtraction,
+    error: &str,
+) -> AppResult<bool> {
+    let mut tx = pool.begin().await?;
+    // Document updates and their enqueues also lock the document before the job.
+    sqlx::query("SELECT id FROM documents WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(target.document_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let failed = sqlx::query(
+        "UPDATE jobs SET status='failed', last_error=$3, updated_at=now()
+         WHERE id=$1 AND status='running' AND locked_at=$2",
+    )
+    .bind(job.id)
+    .bind(job.locked_at)
+    .bind(error)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if failed {
+        sqlx::query(
+            "UPDATE documents d SET graph_status='failed', graph_error=$4, updated_at=now()
+             WHERE d.id=$1 AND d.extract_epoch=$2 AND d.graph_status='extracting'
+               AND d.deleted_at IS NULL AND d.purged_at IS NULL
+               AND (SELECT max(v.version) FROM document_versions v WHERE v.document_id=d.id)=$3",
+        )
+        .bind(target.document_id)
+        .bind(target.epoch)
+        .bind(target.version)
+        .bind(error)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(failed)
 }
 
 /// The single write-back entry point for integration tests; in the worker, persist_with_retry writes back after the result is saved.

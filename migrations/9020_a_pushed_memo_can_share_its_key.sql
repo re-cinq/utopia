@@ -166,7 +166,8 @@ FOR EACH ROW EXECUTE FUNCTION prune_queued_pushed_memo_keys();
 -- A cascading purge locks the referenced rows before pruning dictionary keys.
 -- An import that will write several statements locks its entire parent set first.
 -- A graph rebuild can delete many facts in heap order. Separate it from
--- compact multi-fact imports in the same knowledge base, before either writes.
+-- multi-fact imports in the same knowledge base, before either writes. After
+-- disabling compact writes the previous version may still use the dictionary.
 CREATE OR REPLACE FUNCTION lock_pushed_memo_graph(memo_kb uuid, rebuilding boolean)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
@@ -174,10 +175,9 @@ DECLARE
 BEGIN
     IF rebuilding THEN
         PERFORM pg_advisory_xact_lock(lock_id);
-    ELSIF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
-        RETURN pg_try_advisory_xact_lock_shared(lock_id);
+        RETURN true;
     END IF;
-    RETURN true;
+    RETURN pg_try_advisory_xact_lock_shared(lock_id);
 END;
 $$;
 

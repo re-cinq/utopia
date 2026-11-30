@@ -806,12 +806,28 @@ async fn two_losing_retries_do_not_upgrade_a_shared_dictionary_lock() -> anyhow:
 }
 
 #[tokio::test]
-async fn a_graph_rebuild_and_a_compact_multi_fact_repush_take_turns() -> anyhow::Result<()> {
+async fn a_graph_rebuild_defers_a_repush_with_compact_history_in_either_write_mode(
+) -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
     let pairs = [("visited", "Oslo"), ("left", "Oslo")];
     let doc = push_and_extract(&f, &item("rebuild-batch", &pairs), "created").await?;
+    sqlx::query(
+        "WITH moved AS (
+            DELETE FROM pushed_statement_writes WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id=$1)
+            RETURNING chunk_id, ord, key, fact_id
+         ) INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
+           SELECT chunk_id, ord, intern_pushed_memo_key(key), fact_id FROM moved",
+    ).bind(doc).execute(&f.pool).await?;
+    let historical: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM compact_pushed_statement_writes w
+         JOIN chunks c ON c.id=w.chunk_id WHERE c.document_id=$1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(historical, 2);
     let next = item(
         "rebuild-batch",
         &[pairs[0], pairs[1], ("returned to", "Oslo")],
@@ -841,13 +857,19 @@ async fn a_graph_rebuild_and_a_compact_multi_fact_repush_take_turns() -> anyhow:
     let mut extracting = f.state.clone();
     extracting.pool = compact_writer_pool().await?;
     let extract = || crate::extraction::extract_document(&extracting, doc, Proposer::default());
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), extract())
-        .await?
-        .expect_err("an active graph rebuild should defer extraction");
-    assert_eq!(
-        utopia_core::is_deferred(&error),
-        Some(std::time::Duration::from_secs(10))
-    );
+    for compact in [true, false] {
+        sqlx::query("UPDATE pg_temp.pushed_memo_storage SET compact_writes=$1")
+            .bind(compact)
+            .execute(&extracting.pool)
+            .await?;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), extract())
+            .await?
+            .expect_err("an active graph rebuild should defer extraction");
+        assert_eq!(
+            utopia_core::is_deferred(&error),
+            Some(std::time::Duration::from_secs(10))
+        );
+    }
 
     // Use the writer's single connection while the rebuild is still blocked.
     let (status, reason): (String, Option<String>) = tokio::time::timeout(
@@ -865,7 +887,7 @@ async fn a_graph_rebuild_and_a_compact_multi_fact_repush_take_turns() -> anyhow:
     tokio::time::timeout(std::time::Duration::from_secs(10), extract()).await??;
     let (status, count): (String, i64) = sqlx::query_as(
         "SELECT d.graph_status, (SELECT count(*) FROM chunks c
-         JOIN compact_pushed_statement_writes m ON m.chunk_id=c.id
+         JOIN pushed_statement_writes m ON m.chunk_id=c.id
          WHERE c.document_id=d.id AND c.superseded_at IS NULL AND c.extracted_at IS NOT NULL)
          FROM documents d WHERE d.id=$1",
     )
@@ -1037,6 +1059,86 @@ async fn fixed_snapshot_purges_release_the_last_shared_key_after_retry() -> anyh
             "the last reference was deleted but key {id} remains"
         );
     }
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() -> anyhow::Result<()>
+{
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("wait-budget", &[("visited", "Oslo")]), "created").await?;
+    let updated = item("wait-budget", &[("visited", "Oslo"), ("left", "Oslo")]);
+    let (status, reply) = f.push(f.source, &f.token, &updated).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["action"], "updated");
+    crate::pipeline::process_document(&f.state, doc).await?;
+    let mut worker = f.state.clone();
+    worker.pool = compact_writer_pool().await?;
+    let mut rebuilding = f.pool.begin().await?;
+    sqlx::query("SELECT lock_pushed_memo_graph($1, true)")
+        .bind(f.kb)
+        .execute(&mut *rebuilding)
+        .await?;
+    let err = crate::extraction::extract_document(&worker, doc, Proposer::default())
+        .await
+        .expect_err("rebuild in progress");
+    rebuilding.rollback().await?;
+    assert_eq!(
+        utopia_core::is_deferred(&err),
+        Some(std::time::Duration::from_secs(10))
+    );
+
+    let claim = |hours: i32| {
+        sqlx::query_as::<_, utopia_store::jobs::Job>(
+            "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+         VALUES ('extract_statements', jsonb_build_object('document_id',$1::uuid, 'deferred_since',
+                 now() - make_interval(hours => $2)), 'running', 3, 3, now())
+         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+        )
+        .bind(doc)
+        .bind(hours)
+        .fetch_one(&f.pool)
+    };
+    let states = |id: i64| {
+        sqlx::query_as::<_, (String,String,Option<String>)>(
+        "SELECT j.status, d.graph_status, d.graph_error FROM jobs j, documents d WHERE j.id=$1 AND d.id=$2",
+    ).bind(id).bind(doc).fetch_one(&f.pool)
+    };
+    let pending = claim(0).await?;
+    utopia_store::jobs::mark_failed(&f.pool, &pending, &err).await?;
+    assert_eq!(
+        states(pending.id).await?,
+        ("queued".into(), "extracting".into(), None)
+    );
+
+    let exhausted = claim(2).await?;
+    utopia_store::jobs::mark_failed(&f.pool, &exhausted, &err).await?;
+    assert_eq!(
+        states(exhausted.id).await?,
+        ("failed".into(), "failed".into(), Some(format!("{err:#}")))
+    );
+
+    // A late write-back must preserve a completed extraction and a newer revision still in progress.
+    crate::extraction::extract_document(&worker, doc, Proposer::default()).await?;
+    let stale = claim(2).await?;
+    utopia_store::jobs::mark_failed(&f.pool, &stale, &err).await?;
+    assert_eq!(
+        states(stale.id).await?,
+        ("failed".into(), "done".into(), None)
+    );
+    let newer = item("wait-budget", &[("returned to", "Oslo")]);
+    let (status, reply) = f.push(f.source, &f.token, &newer).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["action"], "updated");
+    utopia_store::documents::set_graph_status(&f.pool, doc, "extracting").await?;
+    let stale = claim(2).await?;
+    utopia_store::jobs::mark_failed(&f.pool, &stale, &err).await?;
+    assert_eq!(
+        states(stale.id).await?,
+        ("failed".into(), "extracting".into(), None)
+    );
     f.cleanup().await
 }
 

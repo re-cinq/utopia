@@ -1302,6 +1302,15 @@ pub(crate) async fn run_open(
                 )
                 .await
                 .map_err(|err| match err {
+                    utopia_core::AppError::Other(reason)
+                        if utopia_core::is_deferred(&reason).is_some() =>
+                    {
+                        reason.context(utopia_store::jobs::DeferredExtraction {
+                            document_id,
+                            epoch: my_epoch,
+                            version: chunk.doc_version,
+                        })
+                    }
                     utopia_core::AppError::Other(reason) => reason,
                     other => other.into(),
                 })?,

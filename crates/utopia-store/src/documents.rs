@@ -1848,6 +1848,7 @@ pub async fn chunks_full(
 #[derive(Debug, sqlx::FromRow)]
 pub struct ChunkForExtract {
     pub id: Uuid,
+    pub doc_version: i32,
     pub seq: i32,
     pub text: String,
     pub embedding: Option<Vector>,
@@ -1861,7 +1862,7 @@ pub async fn chunks_for_extraction(
 ) -> AppResult<Vec<ChunkForExtract>> {
     // Only fetch unextracted chunks: claimed unchanged paragraphs carry extracted_at and are skipped (incremental extraction + resumable extraction)
     let rows = sqlx::query_as(
-        "SELECT id, seq, text, embedding, origin FROM chunks
+        "SELECT id, doc_version, seq, text, embedding, origin FROM chunks
          WHERE document_id = $1 AND superseded_at IS NULL AND extracted_at IS NULL
          ORDER BY seq",
     )
