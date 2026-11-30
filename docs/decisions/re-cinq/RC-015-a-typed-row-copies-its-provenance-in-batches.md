@@ -20,27 +20,24 @@ the whole recompute back, so the next run started over with more to copy.
 
 ## Decision
 
-**What is copied is unchanged; how it is copied changes.** `copy_provenance` runs after the recompute
-commits, a batch of 2,000 live typed rows per transaction, keyed by id, and commits each batch. A
-failure keeps what earlier batches copied, and the next run continues. Running it twice copies nothing
-twice.
+**What is copied, and when it becomes visible, is unchanged; the copy runs a batch of typed rows per
+statement.** `copy_provenance` walks the base's live typed rows by id, 2,000 at a time, inside the
+recompute's transaction, where the two whole-base statements stood. A batch reads its sources and
+their evidence through their keys, so it needs no join over the whole base and no temporary file.
 
-**The timelines are reconciled even when a batch fails.** A retry finds the rows already written and
-would not reconcile them, so `materialize` and `try_materialize` reconcile first and return the batch's
-failure afterwards.
+Two earlier shapes were dropped:
 
-A first version of this record copied from live chunks only. That changed more than the volume: the
-review queue (`review::unconfirmed_fact`) and the `described_evidence` check of the timelines read a
-typed row's own evidence, so a row typed after its chunks were superseded would have left the queue,
-and an implied row could have closed an older one instead of raising a conflict. The copy keeps every
-chunk.
+- **Copying from live chunks only** changed more than the volume: the review queue
+  (`review::unconfirmed_fact`) and the `described_evidence` check of the timelines read a typed row's
+  own evidence.
+- **Committing each batch after the recompute** let a row be visible, and reconciled, before its
+  evidence arrived, let an overlapping run retire a row before its batch, and lost the run's outcome
+  when a batch failed.
 
 ## Consequences
 
-- The first run on a base that has not been copied since #125 writes the whole backlog, a batch at a
-  time: on `re-cinq/lore-security` an estimated 6.6 million evidence rows.
-- Between the recompute's commit and its row's batch a newly created typed row has no evidence for a
-  moment.
-- If a batch fails, the rows of the later batches are reconciled without their copied evidence; the
-  next run copies it.
+- The first run on a base that has not been copied since #125 still writes the whole backlog in one
+  transaction: on `re-cinq/lore-security` an estimated 6.6 million evidence rows. It no longer needs
+  temporary files for it, and with compressed WAL and rarer checkpoints (re-cinq/utopia#136) it writes
+  far less WAL. If that run fails, it starts over.
 - No migration.

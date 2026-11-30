@@ -103,12 +103,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
         .await?;
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
-    // The timelines are reconciled even when a batch fails: a retry finds the rows already written
-    // and would not reconcile them. The failure is returned afterwards, and the next run copies on.
-    let copied = copy_provenance(pool, kb_id, PROVENANCE_BATCH).await;
-    let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
-    copied?;
-    Ok(outcome)
+    reconcile_written(pool, kb_id, outcome, &written).await
 }
 
 /// The typed rows written by this round (newly created or merged) are reconciled along their own uniqueness timelines (#899). Only state rows and
@@ -149,11 +144,9 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     }
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
-    // As in `materialize`: reconcile even when a batch fails, then return the failure.
-    let copied = copy_provenance(pool, kb_id, PROVENANCE_BATCH).await;
-    let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
-    copied?;
-    Ok(Some(outcome))
+    Ok(Some(
+        reconcile_written(pool, kb_id, outcome, &written).await?,
+    ))
 }
 
 async fn materialize_in_tx(
@@ -377,7 +370,10 @@ async fn materialize_in_tx(
     //     they are computed after `read_phrases` fills it in. Phrase rules trigger on statements, category-word rules trigger on entities
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
     record_unreadable(tx, kb_id, &unreadable).await?;
-    // Evidence and role words are copied after the commit, in batches (`copy_provenance`).
+    // Evidence and role words are filled in for the whole base: the source statements' quotations and role words are copied onto live typed and implied rows, after 3a,
+    // so rows written this run are covered too; what a row already has is skipped by its primary key (0070 decision 4).
+    // A batch of typed rows per statement, in this transaction (RC-015).
+    copy_provenance(tx, kb_id, PROVENANCE_BATCH).await?;
     // 3b. Witnesses follow the source statement (0064 decisions 3, 5): typed rows have no provenance of their own. The write entry used by materialization and implied-row
     //     computation fills in the current moment when a statement has no witness (the default for facts written by humans); here it is switched back to the statement's.
     //     Runs after 3a: rule-derived rows are written this way too.
@@ -400,19 +396,19 @@ async fn materialize_in_tx(
 const PROVENANCE_BATCH: i64 = 2_000;
 
 /// Copies onto every live typed row the evidence and role words of its source statements that it
-/// does not have yet (0070 decision 4), a batch of typed rows per transaction.
+/// does not have yet (0070 decision 4), a batch of typed rows per statement, inside the recompute's
+/// transaction. What is copied, and when it becomes visible, is as before.
 ///
-/// It used to be one statement for the whole base inside the recompute's transaction. In a base of
-/// mirrored statements, whose statements carry evidence on every version of their documents, the
-/// first run after re-cinq/utopia#125 had to copy millions of rows at once: it filled the database
-/// volume twice on 2026-11-30, and each failure rolled all of it back. What is copied is unchanged.
-///
-/// - Each batch commits on its own, so a failure keeps what earlier batches copied and the next run
-///   continues where this one stopped.
-/// - A row is between its creation and its batch for a moment without its statements' evidence.
-/// - Running twice copies nothing twice: what a row has is skipped, and `ON CONFLICT DO NOTHING`
-///   covers a concurrent run.
-pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> AppResult<u64> {
+/// It used to be one statement for the whole base. In a base of mirrored statements, whose
+/// statements carry evidence on every version of their documents, the first run after
+/// re-cinq/utopia#125 had to join millions of rows at once: the join wrote 8 GB of temporary files
+/// and filled the database volume on 2026-11-30. A batch reads its rows through their keys and needs
+/// no such file.
+pub(crate) async fn copy_provenance(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    batch: i64,
+) -> AppResult<u64> {
     let mut copied = 0;
     let mut after = Uuid::nil();
     loop {
@@ -425,13 +421,12 @@ pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> A
         .bind(kb_id)
         .bind(after)
         .bind(batch)
-        .fetch_all(pool)
+        .fetch_all(&mut **tx)
         .await?;
         let Some(&last) = rows.last() else {
             return Ok(copied);
         };
         after = last;
-        let mut tx = pool.begin().await?;
         copied += sqlx::query(
             "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
                                         proposed_predicate, quote_start, quote_end)
@@ -447,7 +442,7 @@ pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> A
         )
         .persistent(false)
         .bind(&rows)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
         copied += sqlx::query(
@@ -464,10 +459,9 @@ pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> A
         )
         .persistent(false)
         .bind(&rows)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
-        tx.commit().await?;
     }
 }
 

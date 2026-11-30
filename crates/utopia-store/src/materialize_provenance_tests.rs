@@ -96,13 +96,17 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
             .bind(&ids)
             .execute(&pool)
             .await?;
-        assert_eq!(copy_provenance(&pool, kb, 1).await?, 6);
+        let mut tx = pool.begin().await?;
+        assert_eq!(copy_provenance(&mut tx, kb, 1).await?, 6);
+        tx.commit().await?;
         for (id, subject) in &typed {
             let evidence = sorted(copied(*id).await?.0);
             let want = if *subject == ada { both.clone() } else { vec![live] };
             assert_eq!(evidence, want);
         }
-        assert_eq!(copy_provenance(&pool, kb, 1).await?, 0);
+        let mut tx = pool.begin().await?;
+        assert_eq!(copy_provenance(&mut tx, kb, 1).await?, 0);
+        tx.commit().await?;
         anyhow::Ok(())
     }
     .await;
