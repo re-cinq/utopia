@@ -193,8 +193,18 @@ async fn materialize_in_tx(
     //    On a large base the planner estimates the set of sources that still hold as one row and picks index nested loops that probe `facts` and `entities`
     //    once per source; on cold pages that is millions of random reads (lore-security: ~2M sources, about an hour per run). With nested loops off for this
     //    one statement it joins whole tables in a single pass instead (lab with 2.1M sources: 74 s → 17 s, the same rows kept). The setting is
-    //    transaction-local and put back right after, so the per-row statements of step 3 keep their nested loops.
-    run_without_nested_loops(tx, &source_cleanup_sql(), kb_id).await?;
+    //    transaction-local and put back right after, so the per-row statements of step 3 keep their nested loops. A small base on a shared database keeps
+    //    the index probes: `typed_fact_sources` has no `kb_id`, so a whole-table pass would read every other base's sources for it (lab: 10k sources 1.1 s
+    //    with probes against 1.5 s without, 100k sources 3.9 s against 2.7 s).
+    if is_large_base(tx, kb_id).await? {
+        run_without_nested_loops(tx, &source_cleanup_sql(), kb_id).await?;
+    } else {
+        sqlx::query(&source_cleanup_sql())
+            .persistent(false)
+            .bind(kb_id)
+            .execute(&mut **tx)
+            .await?;
+    }
 
     // 1b. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word:
     //     delete the source; same rule as 1, only the source table is different (implied_fact_sources)
@@ -924,6 +934,24 @@ fn due_sql() -> String {
         NORM = kind_word_sql("s.phrase"),
         NO_MOOD = no_mood_spoken(),
     )
+}
+
+/// A base with at least this many facts of any layer counts as large for the source cleanup (about 60k sources and up, where the lab's whole-table pass overtakes the index probes).
+const LARGE_BASE_FACTS: i64 = 150_000;
+
+/// Whether the base has [`LARGE_BASE_FACTS`] facts. Counts at most that many index entries, so it stays cheap on the biggest base.
+async fn is_large_base(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) >= $2 FROM (SELECT 1 FROM facts WHERE kb_id = $1 LIMIT $2) f",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .bind(LARGE_BASE_FACTS)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 /// Runs one whole-base statement with the planner's nested loops switched off, then restores what the transaction had before (`set_config(.., true)` is

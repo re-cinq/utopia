@@ -519,3 +519,120 @@ async fn the_source_cleanup_deletes_the_sources_that_no_longer_hold_and_keeps_th
         .await?;
     run
 }
+
+/// What `enable_nestloop` is while the source cleanup deletes a stale source of a base with `noise` extra open statements. A row trigger on
+/// `typed_fact_sources` records the setting, so this goes through the real `materialize` path and not through the helper.
+async fn nestloop_during_the_source_cleanup(noise: i64) -> anyhow::Result<String> {
+    let url = crate::test_db::url().expect("callers skip without a database");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await?;
+    let [org, ws, kb, class, who, place, property, binding, statement] =
+        std::array::from_fn(|_| Uuid::now_v7());
+    let probe = format!("nl_probe_{}", kb.simple());
+    let run = async {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES ('{org}','cleanup-plan');
+             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','cleanup-plan');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','cleanup-plan');
+             INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{class}','{kb}','thing','Thing');
+             INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES
+                  ('{who}','{kb}','{class}','Harbor Bakery'),
+                  ('{place}','{kb}','{class}','Port Ellen');
+             INSERT INTO relation_types (id,kb_id,key,label,temporal)
+                  VALUES ('{property}','{kb}','based_in','based in','state');
+             INSERT INTO phrase_bindings
+                  (id,kb_id,phrase,subject_type_id,object_type_id,object_is_value,
+                   relation_type_id,direction,status)
+                  VALUES ('{binding}','{kb}','is based in','{class}','{class}',false,
+                          '{property}','forward','bound');
+             INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase,confidence)
+                  VALUES ('{statement}','{kb}','{who}','{place}','open','is based in',0.9);
+             CREATE TABLE {probe} (setting text);
+             CREATE FUNCTION {probe}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+               IF OLD.statement_id = '{statement}' THEN
+                 INSERT INTO {probe} VALUES (current_setting('enable_nestloop'));
+               END IF;
+               RETURN OLD; END $$;
+             CREATE TRIGGER {probe} BEFORE DELETE ON typed_fact_sources
+               FOR EACH ROW EXECUTE FUNCTION {probe}();"
+        ))
+        .execute(&pool)
+        .await?;
+        if noise > 0 {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL session_replication_role = 'replica'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase)
+                 SELECT gen_random_uuid(), $1, $2, $3, 'open', 'noise' FROM generate_series(1, $4)",
+            )
+            .bind(kb)
+            .bind(who)
+            .bind(place)
+            .bind(noise)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        materialize(&pool, kb).await?;
+        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+            .bind(statement)
+            .execute(&pool)
+            .await?;
+        materialize(&pool, kb).await?;
+        let seen: Vec<String> = sqlx::query_scalar(&format!("SELECT setting FROM {probe}"))
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(seen.len(), 1, "the stale source is deleted once");
+        anyhow::Ok(seen[0].clone())
+    }
+    .await;
+    sqlx::query(&format!(
+        "DROP TRIGGER IF EXISTS {probe} ON typed_fact_sources"
+    ))
+    .execute(&pool)
+    .await?;
+    sqlx::query(&format!("DROP FUNCTION IF EXISTS {probe}()"))
+        .execute(&pool)
+        .await?;
+    sqlx::query(&format!("DROP TABLE IF EXISTS {probe}"))
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id' = $1")
+        .bind(kb.to_string())
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    run
+}
+
+#[tokio::test]
+async fn a_large_base_runs_its_source_cleanup_without_nested_loops() -> anyhow::Result<()> {
+    if crate::test_db::url().is_none() {
+        return Ok(());
+    }
+    assert_eq!(
+        nestloop_during_the_source_cleanup(super::LARGE_BASE_FACTS).await?,
+        "off"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_small_base_keeps_its_nested_loops_in_the_source_cleanup() -> anyhow::Result<()> {
+    if crate::test_db::url().is_none() {
+        return Ok(());
+    }
+    assert_eq!(nestloop_during_the_source_cleanup(0).await?, "on");
+    Ok(())
+}
