@@ -413,9 +413,13 @@ pub(crate) async fn copy_provenance(
     let mut after = Uuid::nil();
     loop {
         let rows: Vec<Uuid> = sqlx::query_scalar(
+            // Keyed as `(kb_id, id)` so the scan stays on `facts_kb_id_key`: written as `id > $2`
+            // Postgres walked `facts_pkey` through every other base's rows first (over a minute
+            // for one batch of a late base on our cluster; this way 0.2 s).
             "SELECT id FROM facts
-              WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL AND id > $2
-              ORDER BY id LIMIT $3",
+              WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL
+                AND (kb_id, id) > ($1, $2)
+              ORDER BY kb_id, id LIMIT $3",
         )
         .persistent(false)
         .bind(kb_id)
@@ -435,6 +439,7 @@ pub(crate) async fn copy_provenance(
                FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
                       UNION ALL
                      SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
+               JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
                JOIN fact_evidence e ON e.fact_id = src.statement_id
               WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
                                  WHERE h.fact_id = src.fact_id AND h.chunk_id = e.chunk_id)
@@ -451,6 +456,7 @@ pub(crate) async fn copy_provenance(
                FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
                       UNION ALL
                      SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
+               JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
                JOIN statement_qualifiers q ON q.fact_id = src.statement_id
               WHERE NOT EXISTS (SELECT 1 FROM statement_qualifiers h
                                  WHERE h.fact_id = src.fact_id AND h.role = q.role

@@ -107,6 +107,20 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
         let mut tx = pool.begin().await?;
         assert_eq!(copy_provenance(&mut tx, kb, 1).await?, 0);
         tx.commit().await?;
+
+        // A row retired after the batch was chosen gets nothing: the copy checks it again
+        let of_bea = typed.iter().find(|(_, subject)| *subject == bea).unwrap().0;
+        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
+            .bind(of_bea)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+            .bind(of_bea)
+            .execute(&pool)
+            .await?;
+        let mut tx = pool.begin().await?;
+        assert_eq!(copy_provenance(&mut tx, kb, 1).await?, 0);
+        tx.commit().await?;
         anyhow::Ok(())
     }
     .await;
