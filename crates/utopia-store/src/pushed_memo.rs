@@ -1,4 +1,7 @@
 //! For pushed statements, remember the facts they wrote: position within the chunk + the statement's canonical key → fact (9012).
+//!
+//! A re-push reads the memo of one chunk only, the previous version ([`previous_chunk`]). The memos of
+//! the versions before it are never read again, so [`forget_older`] drops them (RC-016).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -167,4 +170,93 @@ pub async fn carry_over(
         .iter()
         .map(|(raw_index, _, fact_id)| (*raw_index, *fact_id))
         .collect())
+}
+
+/// Whether a later version of chunk `c`'s document is one [`previous_chunk`] can return: superseded
+/// after `c`, extracted, with statements recorded. Then no re-push reads `c`'s memo again.
+const HAS_LATER_PREVIOUS_SQL: &str = "EXISTS (SELECT 1 FROM chunks p
+     WHERE p.document_id = c.document_id AND p.superseded_at > c.superseded_at
+       AND p.extracted_at IS NOT NULL
+       AND EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = p.id))";
+
+/// How many superseded chunks of a base one page of [`forget_older_in_base`] reads.
+const SWEEP_PAGE: i64 = 2_000;
+
+/// Drops the memos of a document's versions older than its previous one and returns how many
+/// rows went. The live chunks and the previous version keep theirs, so the next re-push carries
+/// over exactly what it would have. A deleted document is left whole, as a restore makes its
+/// chunks live again.
+pub async fn forget_older(pool: &PgPool, document_id: Uuid) -> AppResult<u64> {
+    let mut tx = pool.begin().await?;
+    // A purge takes the document FOR UPDATE first: wait for it here, not halfway through its cascade.
+    let live: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM documents WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if live.is_none() {
+        return Ok(0);
+    }
+    let older: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT c.id FROM chunks c
+          WHERE c.document_id = $1 AND c.superseded_at IS NOT NULL AND {HAS_LATER_PREVIOUS_SQL}"
+    ))
+    .persistent(false)
+    .bind(document_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if older.is_empty() {
+        return Ok(0);
+    }
+    let mut forgotten = 0;
+    // In the order a chunk's deletion cascades into them, so this and a purge take rows in one order.
+    for table in ["pushed_statement_writes", "pushed_entity_handles"] {
+        forgotten += sqlx::query(&format!("DELETE FROM {table} WHERE chunk_id = ANY($1)"))
+            .bind(&older)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
+    tx.commit().await?;
+    Ok(forgotten)
+}
+
+/// [`forget_older`] for every document of the base that still holds such a memo: the documents
+/// no push reaches any more. One pass over the base's superseded chunks, oldest first, a
+/// document at a time; a base with nothing to forget costs the pass and writes nothing.
+/// Returns how many rows went.
+pub async fn forget_older_in_base(pool: &PgPool, kb_id: Uuid) -> AppResult<u64> {
+    let mut forgotten = 0;
+    let mut after: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = None;
+    loop {
+        let page: Vec<(Uuid, chrono::DateTime<chrono::Utc>, Uuid, bool)> =
+            sqlx::query_as(&format!(
+                "SELECT c.id, c.superseded_at, c.document_id,
+                        (EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = c.id)
+                         OR EXISTS (SELECT 1 FROM pushed_entity_handles h WHERE h.chunk_id = c.id))
+                        AND {HAS_LATER_PREVIOUS_SQL}
+                   FROM chunks c
+                  WHERE c.kb_id = $1 AND c.superseded_at IS NOT NULL
+                    AND ($2::timestamptz IS NULL OR (c.superseded_at, c.id) > ($2, $3))
+                  ORDER BY c.superseded_at, c.id LIMIT $4"
+            ))
+            .persistent(false)
+            .bind(kb_id)
+            .bind(after.map(|(at, _)| at))
+            .bind(after.map(|(_, id)| id))
+            .bind(SWEEP_PAGE)
+            .fetch_all(pool)
+            .await?;
+        let Some(&(last, last_at, _, _)) = page.last() else {
+            return Ok(forgotten);
+        };
+        after = Some((last_at, last));
+        let mut seen = std::collections::HashSet::new();
+        for (_, _, document_id, forgettable) in page {
+            if forgettable && seen.insert(document_id) {
+                forgotten += forget_older(pool, document_id).await?;
+            }
+        }
+    }
 }

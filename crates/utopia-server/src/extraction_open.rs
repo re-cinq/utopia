@@ -1307,6 +1307,13 @@ pub(crate) async fn run_open(
         } else {
             Carried::default()
         };
+        // The versions before the one just carried over are read by no re-push again: drop their memos (RC-016).
+        // A failure costs nothing but disk, and the daily pass comes back for it
+        if pushed && !await_nod {
+            if let Err(e) = utopia_store::pushed_memo::forget_older(pool, document_id).await {
+                tracing::warn!(%document_id, error = %e, "failed to forget the memos of older versions");
+            }
+        }
         apply_open_extraction(
             state,
             pool,

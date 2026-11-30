@@ -782,6 +782,9 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .ok_or_else(|| anyhow::anyhow!("payload is missing days"))?;
             let vectors_cleared =
                 utopia_store::retention::prune_superseded(&st.pool, kb_id, days).await?;
+            // The memos of versions no re-push reads again go on the same daily pass, whatever the window (RC-016)
+            let memos_forgotten =
+                utopia_store::pushed_memo::forget_older_in_base(&st.pool, kb_id).await?;
             let mut files_deleted = 0;
             let mut after = String::new();
             loop {
@@ -798,6 +801,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 %kb_id,
                 days,
                 vectors_cleared,
+                memos_forgotten,
                 files_deleted,
                 "被取代的分块清理完成"
             );
