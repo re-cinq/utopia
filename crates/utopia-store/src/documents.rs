@@ -1096,7 +1096,7 @@ pub async fn finish_processing_if_current(
     .execute(&mut *tx)
     .await?;
     if graph_status == Some("queued") {
-        crate::jobs::enqueue_extraction_tx(
+        crate::jobs::enqueue_extraction_for_locked_document(
             &mut tx,
             serde_json::json!({ "document_id": input.document.id }),
             3,
@@ -1791,6 +1791,15 @@ pub async fn mark_chunk_extracted(pool: &PgPool, chunk_id: Uuid) -> AppResult<()
 /// so the old task never notices it has been replaced; or queued set but no task created, so the document is never picked up.
 pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult<i64> {
     let mut tx = pool.begin().await?;
+    // Take the document lock before touching queued jobs, as a deferred extraction does.
+    sqlx::query(
+        "UPDATE documents SET graph_status = 'queued', graph_error = NULL,
+                extract_epoch = extract_epoch + 1
+         WHERE id = $1",
+    )
+    .bind(document_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE chunks SET extracted_at = NULL
          WHERE document_id = $1 AND superseded_at IS NULL",
@@ -1805,14 +1814,6 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     )
     .bind(document_id.to_string())
     .bind(&EXTRACTION_KINDS[..])
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE documents SET graph_status = 'queued', graph_error = NULL,
-                extract_epoch = extract_epoch + 1
-         WHERE id = $1",
-    )
-    .bind(document_id)
     .execute(&mut *tx)
     .await?;
     let kind = extraction_kind_sql("$1");
@@ -1848,6 +1849,7 @@ pub async fn chunks_full(
 #[derive(Debug, sqlx::FromRow)]
 pub struct ChunkForExtract {
     pub id: Uuid,
+    pub doc_version: i32,
     pub seq: i32,
     pub text: String,
     pub embedding: Option<Vector>,
@@ -1861,7 +1863,7 @@ pub async fn chunks_for_extraction(
 ) -> AppResult<Vec<ChunkForExtract>> {
     // Only fetch unextracted chunks: claimed unchanged paragraphs carry extracted_at and are skipped (incremental extraction + resumable extraction)
     let rows = sqlx::query_as(
-        "SELECT id, seq, text, embedding, origin FROM chunks
+        "SELECT id, doc_version, seq, text, embedding, origin FROM chunks
          WHERE document_id = $1 AND superseded_at IS NULL AND extracted_at IS NULL
          ORDER BY seq",
     )
@@ -1898,6 +1900,32 @@ pub async fn set_graph_status(pool: &PgPool, id: Uuid, status: &str) -> AppResul
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Start only on the current, processed statement input. A queued retry can outlive a re-push.
+/// Legacy documents with directly stored chunks can still be pending and have no version rows.
+pub async fn start_pushed_extraction(
+    pool: &PgPool,
+    doc: &Document,
+) -> AppResult<Option<(i32, bool)>> {
+    Ok(sqlx::query_as(
+        "UPDATE documents d
+            SET graph_status = CASE WHEN s.config->'extract' = 'false'::jsonb THEN 'skipped' ELSE 'extracting' END,
+                graph_error = NULL, updated_at = now()
+           FROM sources s
+          WHERE d.id=$1 AND d.sha256=$2 AND d.source_id=$3 AND s.id=d.source_id AND s.kind='statements'
+            AND d.deleted_at IS NULL AND d.purged_at IS NULL AND d.graph_status<>'skipped'
+            AND (d.status='ready' OR (d.status='pending' AND NOT EXISTS
+                (SELECT 1 FROM document_versions v WHERE v.document_id=d.id)))
+            AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.document_id=d.id AND c.superseded_at IS NULL
+                AND c.doc_version<>(SELECT coalesce(max(v.version),1) FROM document_versions v WHERE v.document_id=d.id))
+          RETURNING d.extract_epoch, d.graph_status='extracting'",
+    )
+    .bind(doc.id)
+    .bind(&doc.sha256)
+    .bind(doc.source_id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Chunks of this document that do not yet have an embedding (id + text).
@@ -2107,7 +2135,7 @@ pub async fn queue_extraction(
          WHERE d.kb_id = $1 AND d.deleted_at IS NULL AND d.status = 'ready'
            AND ($2::uuid IS NULL OR d.source_id = $2)
            AND NOT coalesce(s.config -> 'extract' = 'false'::jsonb, false)
-         ORDER BY d.created_at",
+         ORDER BY d.created_at, d.id FOR NO KEY UPDATE OF d",
     )
     .bind(kb_id)
     .bind(source_id)

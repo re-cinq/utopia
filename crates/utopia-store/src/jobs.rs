@@ -5,7 +5,7 @@
 //! the target count is hot-read through an AtomicUsize, so changing concurrency in system settings takes effect immediately, no restart needed.
 
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgListener, PgPool, Postgres, Transaction};
+use sqlx::{postgres::PgListener, PgConnection, PgPool, Postgres, Transaction};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -293,6 +293,21 @@ pub async fn enqueue_extraction(
 
 /// Same as [`enqueue_extraction`], but queued inside the caller's transaction.
 pub async fn enqueue_extraction_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    payload: serde_json::Value,
+    max_attempts: i32,
+) -> AppResult<Option<i64>> {
+    // A compact extraction can return to the queue under this same lock (RC-009).
+    sqlx::query(
+        "SELECT id FROM documents WHERE id=($1::jsonb->>'document_id')::uuid FOR NO KEY UPDATE",
+    )
+    .bind(&payload)
+    .fetch_optional(&mut **tx)
+    .await?;
+    enqueue_extraction_for_locked_document(tx, payload, max_attempts).await
+}
+
+pub(crate) async fn enqueue_extraction_for_locked_document(
     tx: &mut Transaction<'_, Postgres>,
     payload: serde_json::Value,
     max_attempts: i32,
@@ -621,12 +636,38 @@ pub fn outcome_label(job: &Job, result: &anyhow::Result<()>) -> &'static str {
     }
 }
 
+/// The document revision a graph rebuild prevented this extraction from finishing.
+#[derive(Clone)]
+pub struct DeferredExtraction {
+    pub document_id: Uuid,
+    pub epoch: i32,
+    pub version: i32,
+    pub on_failure_committed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for DeferredExtraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for DeferredExtraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "extracting document {} version {}",
+            self.document_id, self.version
+        )
+    }
+}
+
 enum JobOutcome {
     Done,
     Failed {
         error: String,
         backoff_secs: Option<i64>,
         deferred_secs: Option<i64>,
+        deferred_extraction: Option<DeferredExtraction>,
     },
 }
 
@@ -650,6 +691,10 @@ impl JobOutcome {
             error: format!("{err:#}"),
             backoff_secs: retry_delay(job.attempts, job.max_attempts, terminal),
             deferred_secs,
+            deferred_extraction: err
+                .downcast_ref::<DeferredExtraction>()
+                .cloned()
+                .filter(|_| EXTRACTION_KINDS.contains(&job.kind.as_str())),
         }
     }
 }
@@ -665,20 +710,96 @@ async fn persist_outcome(
         error,
         backoff_secs,
         deferred_secs,
+        deferred_extraction,
     } = outcome
     else {
-        // On success, clear the previous error, so a task showing done does not still carry a failure reason.
-        let res = sqlx::query(
-            "UPDATE jobs SET status = 'done', last_error = NULL, updated_at = now()
-             WHERE id = $1 AND status = 'running' AND locked_at = $2",
-        )
-        .bind(job.id)
-        .bind(job.locked_at)
-        .execute(pool)
-        .await?;
-        return Ok(res.rows_affected() > 0);
+        return finish_claim(&mut *pool.acquire().await?, job).await;
     };
+    if let Some(target) = deferred_extraction {
+        let mut tx = pool.begin().await?;
+        // Rebuild and enqueue also lock the document before changing its waiting job.
+        sqlx::query("SELECT id FROM documents WHERE id=$1 FOR NO KEY UPDATE")
+            .bind(target.document_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // With two running extractions for this revision, the newer one owns the retry.
+        // Enqueue allocates their job ids under this same document lock.
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM documents d
+               WHERE d.id=$1 AND d.extract_epoch=$2 AND d.graph_status='extracting'
+                 AND d.deleted_at IS NULL AND d.purged_at IS NULL
+                 AND (SELECT coalesce(max(v.version), 1) FROM document_versions v WHERE v.document_id=d.id)=$3)
+             AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind IN ('extract_document', 'extract_statements')
+               AND status='queued' AND payload->>'document_id'=$1::uuid::text)
+             AND NOT EXISTS (SELECT 1 FROM jobs WHERE id > $4 AND status='running'
+               AND kind IN ('extract_document', 'extract_statements') AND payload->>'document_id'=$1::uuid::text)",
+        )
+        .bind(target.document_id)
+        .bind(target.epoch)
+        .bind(target.version)
+        .bind(job.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !current {
+            let finished = finish_claim(&mut tx, job).await?;
+            tx.commit().await?;
+            return Ok(finished);
+        }
+        let status = persist_failed_claim(
+            &mut tx,
+            job,
+            error,
+            *backoff_secs,
+            *deferred_secs,
+            completed_at,
+        )
+        .await?;
+        if status == Some("failed") {
+            sqlx::query("UPDATE documents SET graph_status='failed', graph_error=$2, updated_at=now() WHERE id=$1")
+                .bind(target.document_id)
+                .bind(error)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        if status == Some("failed") {
+            (target.on_failure_committed)();
+        }
+        return Ok(status.is_some());
+    }
+    let status = persist_failed_claim(
+        &mut *pool.acquire().await?,
+        job,
+        error,
+        *backoff_secs,
+        *deferred_secs,
+        completed_at,
+    )
+    .await?;
+    Ok(status.is_some())
+}
 
+async fn finish_claim(conn: &mut PgConnection, job: &Job) -> AppResult<bool> {
+    Ok(sqlx::query(
+        "UPDATE jobs SET status='done', last_error=NULL, updated_at=now()
+         WHERE id=$1 AND status='running' AND locked_at=$2",
+    )
+    .bind(job.id)
+    .bind(job.locked_at)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+async fn persist_failed_claim(
+    conn: &mut PgConnection,
+    job: &Job,
+    error: &str,
+    backoff_secs: Option<i64>,
+    deferred_secs: Option<i64>,
+    completed_at: DateTime<Utc>,
+) -> AppResult<Option<&'static str>> {
     if let Some(secs) = deferred_secs {
         // Deferred gives back the attempts consumed by claiming; only once the wait window is exhausted does the normal failure budget apply.
         // The wait window and next run time are fixed when the handler finishes, and do not slide with write-back retries.
@@ -697,12 +818,12 @@ async fn persist_outcome(
         .bind(error)
         .bind(job.locked_at)
         .bind(completed_at)
-        .bind(*secs as f64)
+        .bind(secs as f64)
         .bind(DEFER_WINDOW_SECS as f64)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
         if res.rows_affected() > 0 {
-            return Ok(true);
+            return Ok(Some("queued"));
         }
         // Zero rows may also mean a stale claim; the normal failure branch keeps the same guard and must not overwrite a new execution.
     }
@@ -725,9 +846,9 @@ async fn persist_outcome(
     .bind(error)
     .bind(backoff_secs.map(|secs| secs as f64))
     .bind(completed_at)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
-    Ok(res.rows_affected() > 0)
+    Ok((res.rows_affected() > 0).then_some(status))
 }
 
 /// The single write-back entry point for integration tests; in the worker, persist_with_retry writes back after the result is saved.
@@ -1021,6 +1142,10 @@ pub async fn run_worker<M, F, Fut>(
 #[cfg(test)]
 #[path = "jobs_writeback_tests.rs"]
 mod writeback_tests;
+
+#[cfg(test)]
+#[path = "jobs_deferred_replacement_tests.rs"]
+mod deferred_replacement_tests;
 
 #[cfg(test)]
 #[path = "jobs_claim_tests.rs"]

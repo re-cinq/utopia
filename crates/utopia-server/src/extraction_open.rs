@@ -1300,7 +1300,25 @@ pub(crate) async fn run_open(
                     chunk.id,
                     &PushedRaw::parse(&chunk.text).statements,
                 )
-                .await?,
+                .await
+                .map_err(|err| match err {
+                    utopia_core::AppError::Other(reason)
+                        if utopia_core::is_deferred(&reason).is_some() =>
+                    {
+                        let events = state.events.clone();
+                        reason.context(utopia_store::jobs::DeferredExtraction {
+                            document_id,
+                            epoch: my_epoch,
+                            version: chunk.doc_version,
+                            on_failure_committed: std::sync::Arc::new(move || {
+                                let _ = events
+                                    .send(crate::state::AppEvent::document(kb_id, document_id));
+                            }),
+                        })
+                    }
+                    utopia_core::AppError::Other(reason) => reason,
+                    other => other.into(),
+                })?,
                 entities: utopia_store::pushed_memo::carried_entities(pool, document_id, chunk.id)
                     .await?,
             }
