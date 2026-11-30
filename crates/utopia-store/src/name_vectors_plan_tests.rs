@@ -122,6 +122,58 @@ async fn dropping_vectors_reads_only_the_selected_documents_evidence() -> anyhow
     Ok(())
 }
 
+/// Clearing one document's vectors runs once per extracted identity document: it must look up only that document's vectors by key and not read the whole
+/// `name_vectors` table to hash it (internal cluster, 199k vectors: the join read all of them for every document). 100 documents with 500 evidence rows each
+/// reproduce the cluster's shape, where the join hashes the whole table; with fewer rows per document the planner already picks the lookup. Rows accessed, not elapsed time.
+#[tokio::test]
+async fn dropping_a_documents_vectors_reads_only_its_own_vectors() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING ALL) ON COMMIT DROP;
+         CREATE TEMP TABLE name_vectors (LIKE public.name_vectors INCLUDING ALL) ON COMMIT DROP;
+         INSERT INTO fact_evidence (fact_id, chunk_id, document_id)
+         SELECT gen_random_uuid(), gen_random_uuid(), md5('document-' || (n % 100))::uuid
+           FROM generate_series(1, 50000) n;
+         INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
+         SELECT fact_id, md5('kb')::uuid, md5('entity')::uuid, '[1,0,0]'::vector
+           FROM fact_evidence;
+         ANALYZE pg_temp.fact_evidence;
+         ANALYZE pg_temp.name_vectors;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let document: Uuid = sqlx::query_scalar("SELECT md5('document-1')::uuid")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) {DROP_FOR_DOCUMENT_SQL}"
+    ))
+    .bind(document)
+    .fetch_one(&mut *tx)
+    .await?;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM name_vectors")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+
+    let visited = rows_visited(&plan[0]["Plan"], "name_vectors");
+    assert!(
+        visited <= 500,
+        "read {visited} vectors for one document: {plan}"
+    );
+    assert_eq!(
+        left,
+        50000 - 500,
+        "the document's 500 vectors are deleted, the rest stay"
+    );
+    Ok(())
+}
+
 /// The vector backfill runs `pending` once per document: it lists one library's names, and when checking identity evidence it should read only that library's own
 /// evidence. When another library has a very large identity source, it must not read through that library's evidence just to pick a few dozen candidates of this one.
 /// The temporary table copies the migrated columns and indexes; statistics come only from this case. Compare rows accessed, not elapsed time.
