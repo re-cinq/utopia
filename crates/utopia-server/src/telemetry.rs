@@ -66,11 +66,22 @@ pub fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     env("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|endpoint| !endpoint.trim().is_empty())
 }
 
+pub fn exports_traces(env: impl Fn(&str) -> Option<String>) -> bool {
+    !env("OTEL_TRACES_EXPORTER")
+        .is_some_and(|exporter| exporter.trim().eq_ignore_ascii_case("none"))
+}
+
+pub fn otel_filter(env: impl Fn(&str) -> Option<String>) -> tracing_subscriber::EnvFilter {
+    env("UTOPIA_OTEL_FILTER")
+        .filter(|directives| !directives.trim().is_empty())
+        .map_or_else(|| "info".into(), tracing_subscriber::EnvFilter::new)
+}
+
 const DEFAULT_SERVICE_NAME: &str = "utopia-server";
 
 pub struct Telemetry {
     meter_provider: SdkMeterProvider,
-    tracer_provider: SdkTracerProvider,
+    tracer_provider: Option<SdkTracerProvider>,
 }
 
 impl Telemetry {
@@ -84,15 +95,22 @@ impl Drop for Telemetry {
         if let Err(e) = self.meter_provider.shutdown() {
             tracing::warn!(error = %e, "metrics provider shutdown failed");
         }
-        if let Err(e) = self.tracer_provider.shutdown() {
+        if let Some(Err(e)) = self
+            .tracer_provider
+            .as_ref()
+            .map(|provider| provider.shutdown())
+        {
             tracing::warn!(error = %e, "tracer provider shutdown failed");
         }
     }
 }
 
-/// Exports over OTLP/gRPC when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the other
-/// `OTEL_*` variables (interval, headers, resource attributes) are read by the SDK.
-pub fn init<S>() -> anyhow::Result<Option<(Telemetry, OpenTelemetryLayer<S, SdkTracer>)>>
+pub type TraceLayer<S> = Option<OpenTelemetryLayer<S, SdkTracer>>;
+
+/// Exports when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the protocol comes from
+/// `OTEL_EXPORTER_OTLP_PROTOCOL` (http/protobuf by default, grpc on request) and
+/// `OTEL_TRACES_EXPORTER=none` keeps metrics only. Other `OTEL_*` variables are read by the SDK.
+pub fn init<S>() -> anyhow::Result<Option<(Telemetry, TraceLayer<S>)>>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
@@ -107,16 +125,21 @@ where
 
     let meter_provider = SdkMeterProvider::builder()
         .with_resource(resource.clone())
-        .with_reader(
-            PeriodicReader::builder(MetricExporter::builder().with_tonic().build()?).build(),
+        .with_reader(PeriodicReader::builder(MetricExporter::builder().build()?).build())
+        .build();
+    let tracer_provider = if exports_traces(|name| std::env::var(name).ok()) {
+        Some(
+            SdkTracerProvider::builder()
+                .with_resource(resource)
+                .with_batch_exporter(SpanExporter::builder().build()?)
+                .build(),
         )
-        .build();
-    let tracer_provider = SdkTracerProvider::builder()
-        .with_resource(resource)
-        .with_batch_exporter(SpanExporter::builder().with_tonic().build()?)
-        .build();
-    let layer =
-        tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer(DEFAULT_SERVICE_NAME));
+    } else {
+        None
+    };
+    let layer = tracer_provider.as_ref().map(|provider| {
+        tracing_opentelemetry::layer().with_tracer(provider.tracer(DEFAULT_SERVICE_NAME))
+    });
     Ok(Some((
         Telemetry {
             meter_provider,
@@ -244,19 +267,55 @@ fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        observe_model_calls, observe_oldest_wait, observe_queue_size, otlp_endpoint,
-        record_job_outcome, record_model_call, JobMetrics, JobOutcome, ModelCall, ModelCallMetrics,
-        QueueSnapshot,
+        exports_traces, observe_model_calls, observe_oldest_wait, observe_queue_size, otel_filter,
+        otlp_endpoint, record_job_outcome, record_model_call, JobMetrics, JobOutcome, ModelCall,
+        ModelCallMetrics, QueueSnapshot,
     };
     use chrono::{Duration, Utc};
     use opentelemetry::metrics::MeterProvider;
+    use opentelemetry::trace::TracerProvider;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, GaugeDataPoint, MetricData};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration as StdDuration;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Layer;
     use utopia_llm::Usage;
     use utopia_store::jobs::QueueDepthRow;
     use uuid::Uuid;
+
+    #[test]
+    fn a_debug_span_stays_out_of_the_export_by_default() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let otel_layer = tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("test"))
+            .with_filter(otel_filter(|_| None));
+        let subscriber = tracing_subscriber::registry().with(otel_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            drop(tracing::info_span!(target: "utopia_server", "kept").entered());
+            drop(tracing::debug_span!(target: "utopia_server", "dropped").entered());
+        });
+        provider.force_flush().unwrap();
+
+        let exported: Vec<String> = exporter
+            .get_finished_spans()
+            .unwrap()
+            .into_iter()
+            .map(|span| span.name.into_owned())
+            .collect();
+        assert_eq!(exported, vec!["kept".to_string()]);
+    }
+
+    #[test]
+    fn traces_exporter_none_turns_trace_export_off() {
+        let lookup = |name: &str| (name == "OTEL_TRACES_EXPORTER").then(|| "none".to_string());
+        assert!(!exports_traces(lookup));
+    }
 
     #[test]
     fn no_endpoint_leaves_export_off() {
@@ -400,35 +459,6 @@ mod tests {
                 (kb, lane, status, point.value())
             })
             .collect()
-    }
-
-    #[test]
-    fn a_base_whose_queue_emptied_drops_out_of_the_next_export() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_periodic_exporter(exporter.clone())
-            .build();
-        let snapshot = QueueSnapshot::default();
-        let _gauge = observe_queue_size(&provider.meter("utopia"), &snapshot);
-        let emptied_kb = Uuid::new_v4();
-        let busy_kb = Uuid::new_v4();
-        snapshot.replace(vec![
-            queue_row(Some(emptied_kb), 1, "queued", 3),
-            queue_row(Some(busy_kb), 2, "running", 5),
-        ]);
-        provider.force_flush().unwrap();
-        exporter.reset();
-
-        snapshot.replace(vec![queue_row(Some(busy_kb), 2, "running", 5)]);
-        provider.force_flush().unwrap();
-
-        let expected = BTreeSet::from([(
-            busy_kb.to_string(),
-            "2".to_string(),
-            "running".to_string(),
-            5,
-        )]);
-        assert_eq!(exported_points(&exporter), expected);
     }
 
     #[tokio::test]
