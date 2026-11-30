@@ -39,6 +39,11 @@ resources:
 # A superseded chunk keeps its vector for a week (RC-007). Unset, nothing is cleared.
 env:
   UTOPIA_SUPERSEDED_VECTOR_DAYS: "7"
+  # Metrics go straight into the cluster's Prometheus through its OTLP receiver
+  # (re-cinq/infrastructure#79), which takes HTTP and no traces.
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://kube-prometheus-stack-prometheus.monitoring:9090/api/v1/otlp
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: none
 
 database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
@@ -76,6 +81,10 @@ network:
     # pocket-utopia pushes Pocket transcripts in once an hour (re-cinq/pocket-utopia).
     - namespace: pocket-utopia
       podLabels: { app: pocket-utopia }
+  allowTo:
+    - namespace: monitoring
+      podLabels: { app.kubernetes.io/name: prometheus }
+      port: 9090
 
 alerts:
   enabled: true

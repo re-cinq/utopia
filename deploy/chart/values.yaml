@@ -132,3 +132,8 @@ network:
   allowFrom: []
   #  - namespace: lore-api
   #    podLabels: { app: lore-api }
+  # In-cluster services the app may call, such as where it pushes its metrics.
+  allowTo: []
+  #  - namespace: monitoring
+  #    podLabels: { app.kubernetes.io/name: prometheus }
+  #    port: 9090
