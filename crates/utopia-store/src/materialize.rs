@@ -370,46 +370,10 @@ async fn materialize_in_tx(
     //     they are computed after `read_phrases` fills it in. Phrase rules trigger on statements, category-word rules trigger on entities
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
     record_unreadable(tx, kb_id, &unreadable).await?;
-    // Evidence and role words are filled in once for the whole base: the source statements' quotations and role words are copied onto live typed and implied rows, after 3a,
+    // Evidence and role words are filled in for the whole base: the source statements' quotations and role words are copied onto live typed and implied rows, after 3a,
     // so rows written this run are covered too; what a row already has is skipped by its primary key (0070 decision 4).
-    // Rows the target already holds are filtered out before the insert: on a base with nothing new
-    // to copy that anti-join is cheaper than letting `ON CONFLICT` probe every row (#1544).
-    sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
-                                    proposed_predicate, quote_start, quote_end)
-         SELECT t.id, e.chunk_id, e.quote, e.document_id, e.doc_version, e.proposed_predicate,
-                e.quote_start, e.quote_end
-           FROM facts t
-           JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
-                  UNION ALL SELECT fact_id, statement_id FROM implied_fact_sources) src
-             ON src.fact_id = t.id
-           JOIN fact_evidence e ON e.fact_id = src.statement_id
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM fact_evidence h
-                             WHERE h.fact_id = t.id AND h.chunk_id = e.chunk_id)
-         ON CONFLICT DO NOTHING",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-         SELECT t.id, q.role, q.value, q.entity_id, q.chunk_id
-           FROM facts t
-           JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
-                  UNION ALL SELECT fact_id, statement_id FROM implied_fact_sources) src
-             ON src.fact_id = t.id
-           JOIN statement_qualifiers q ON q.fact_id = src.statement_id
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM statement_qualifiers h
-                             WHERE h.fact_id = t.id AND h.role = q.role AND h.chunk_id = q.chunk_id)
-         ON CONFLICT DO NOTHING",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
+    // A batch of typed rows per statement, in this transaction (RC-015).
+    copy_provenance(tx, kb_id, PROVENANCE_BATCH).await?;
     // 3b. Witnesses follow the source statement (0064 decisions 3, 5): typed rows have no provenance of their own. The write entry used by materialization and implied-row
     //     computation fills in the current moment when a statement has no witness (the default for facts written by humans); here it is switched back to the statement's.
     //     Runs after 3a: rule-derived rows are written this way too.
@@ -426,6 +390,97 @@ async fn materialize_in_tx(
         },
         written,
     ))
+}
+
+/// How many live typed rows one batch of [`copy_provenance`] covers.
+const PROVENANCE_BATCH: i64 = 2_000;
+
+/// Copies onto every live typed row the evidence and role words of its source statements that it
+/// does not have yet (0070 decision 4), a batch of typed rows per statement, inside the recompute's
+/// transaction. What is copied, and when it becomes visible, is as before.
+///
+/// It used to be one statement for the whole base. In a base of mirrored statements, whose
+/// statements carry evidence on every version of their documents, the first run after
+/// re-cinq/utopia#125 had to join millions of rows at once: the join wrote 8 GB of temporary files
+/// and filled the database volume on 2026-11-30. A batch reads its rows through their keys and needs
+/// no such file.
+pub(crate) async fn copy_provenance(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    batch: i64,
+) -> AppResult<u64> {
+    let mut copied = 0;
+    let mut after = Uuid::nil();
+    loop {
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            // Keyed as `(kb_id, id)` so the scan stays on `facts_kb_id_key`: written as `id > $2`
+            // Postgres walked `facts_pkey` through every other base's rows first (over a minute
+            // for one batch of a late base on our cluster; this way 0.2 s).
+            "SELECT id FROM facts
+              WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL
+                AND (kb_id, id) > ($1, $2)
+              ORDER BY kb_id, id LIMIT $3",
+        )
+        .persistent(false)
+        .bind(kb_id)
+        .bind(after)
+        .bind(batch)
+        .fetch_all(&mut **tx)
+        .await?;
+        let Some(&last) = rows.last() else {
+            return Ok(copied);
+        };
+        after = last;
+        copied += copy_batch(tx, &rows).await?;
+    }
+}
+
+/// One batch of [`copy_provenance`]: the given typed rows, each checked again to be live, and
+/// every lookup bound to their keys.
+async fn copy_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[Uuid],
+) -> AppResult<u64> {
+    let mut copied = 0;
+    copied += sqlx::query(
+        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
+                                    proposed_predicate, quote_start, quote_end)
+         SELECT src.fact_id, e.chunk_id, e.quote, e.document_id, e.doc_version,
+                e.proposed_predicate, e.quote_start, e.quote_end
+           FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
+                  UNION ALL
+                 SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
+           JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
+           JOIN fact_evidence e ON e.fact_id = src.statement_id
+          WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
+                             WHERE h.fact_id = ANY($1) AND h.fact_id = src.fact_id
+                               AND h.chunk_id = e.chunk_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .persistent(false)
+    .bind(rows)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    copied += sqlx::query(
+        "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+         SELECT src.fact_id, q.role, q.value, q.entity_id, q.chunk_id
+           FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
+                  UNION ALL
+                 SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
+           JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
+           JOIN statement_qualifiers q ON q.fact_id = src.statement_id
+          WHERE NOT EXISTS (SELECT 1 FROM statement_qualifiers h
+                             WHERE h.fact_id = ANY($1) AND h.fact_id = src.fact_id AND h.role = q.role
+                               AND h.chunk_id = q.chunk_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .persistent(false)
+    .bind(rows)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(copied)
 }
 
 /// Which typed rows a witness sync touches.
@@ -970,3 +1025,7 @@ mod unreadable_tests;
 #[cfg(test)]
 #[path = "materialize_period_tests.rs"]
 mod period_tests;
+
+#[cfg(test)]
+#[path = "materialize_provenance_tests.rs"]
+mod provenance_tests;
