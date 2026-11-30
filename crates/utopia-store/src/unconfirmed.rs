@@ -122,9 +122,14 @@ async fn close_in(
     // its count: a caller ends the sweep on `remaining`, and a document extracted while the
     // first read ran can add a candidate to it.
     let found: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, bool)> = sqlx::query_as(&format!(
-        "SELECT id, layer, ended, inverted FROM ({}) c
+        "SELECT id, layer, ended, inverted FROM ({}) c {only_closable}
               ORDER BY inverted, layer = 'typed', id LIMIT $3",
-        candidates(scope)
+        candidates(scope),
+        // A source's sweep counts below in any case, so it fetches only what it can close
+        only_closable = match scope {
+            Scope::Document => "",
+            Scope::Source => "WHERE NOT inverted",
+        }
     ))
     .persistent(false)
     .bind(kb_id)
