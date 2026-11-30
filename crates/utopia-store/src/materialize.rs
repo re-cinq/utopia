@@ -103,8 +103,12 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
         .await?;
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
-    copy_provenance(pool, kb_id, PROVENANCE_BATCH).await?;
-    reconcile_written(pool, kb_id, outcome, &written).await
+    // The timelines are reconciled even when a batch fails: a retry finds the rows already written
+    // and would not reconcile them. The failure is returned afterwards, and the next run copies on.
+    let copied = copy_provenance(pool, kb_id, PROVENANCE_BATCH).await;
+    let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
+    copied?;
+    Ok(outcome)
 }
 
 /// The typed rows written by this round (newly created or merged) are reconciled along their own uniqueness timelines (#899). Only state rows and
@@ -145,10 +149,11 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     }
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
-    copy_provenance(pool, kb_id, PROVENANCE_BATCH).await?;
-    Ok(Some(
-        reconcile_written(pool, kb_id, outcome, &written).await?,
-    ))
+    // As in `materialize`: reconcile even when a batch fails, then return the failure.
+    let copied = copy_provenance(pool, kb_id, PROVENANCE_BATCH).await;
+    let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
+    copied?;
+    Ok(Some(outcome))
 }
 
 async fn materialize_in_tx(
@@ -395,21 +400,16 @@ async fn materialize_in_tx(
 const PROVENANCE_BATCH: i64 = 2_000;
 
 /// Copies onto every live typed row the evidence and role words of its source statements that it
-/// does not have yet (0070 decision 4), from the statements' live chunks only, a batch of typed rows
-/// per transaction.
+/// does not have yet (0070 decision 4), a batch of typed rows per transaction.
 ///
-/// Before re-cinq/utopia#125 a row took them only when it was created; since then every run fills in
-/// what a row lacks. As one statement inside the recompute's transaction, the first run after that
-/// change had to copy the whole history of a base at once: for a base of mirrored statements, whose
-/// statements carry evidence on every superseded version of their documents, that was millions of
-/// rows, it filled the database volume twice on 2026-11-30, and each failure rolled all of it back.
+/// It used to be one statement for the whole base inside the recompute's transaction. In a base of
+/// mirrored statements, whose statements carry evidence on every version of their documents, the
+/// first run after re-cinq/utopia#125 had to copy millions of rows at once: it filled the database
+/// volume twice on 2026-11-30, and each failure rolled all of it back. What is copied is unchanged.
 ///
-/// - **Live chunks only.** A superseded chunk is the past. A row gets the copy while the chunk is
-///   live, as before #125, and keeps it after the chunk is superseded; a chunk superseded before the
-///   row could copy it is not brought back.
-/// - **In batches.** Each batch commits on its own, so a failure keeps what earlier batches copied
-///   and the next run starts where this one stopped. A row is between its creation and its batch for
-///   a moment without its statements' evidence.
+/// - Each batch commits on its own, so a failure keeps what earlier batches copied and the next run
+///   continues where this one stopped.
+/// - A row is between its creation and its batch for a moment without its statements' evidence.
 /// - Running twice copies nothing twice: what a row has is skipped, and `ON CONFLICT DO NOTHING`
 ///   covers a concurrent run.
 pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> AppResult<u64> {
@@ -441,7 +441,6 @@ pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> A
                       UNION ALL
                      SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
                JOIN fact_evidence e ON e.fact_id = src.statement_id
-               JOIN chunks c ON c.id = e.chunk_id AND c.superseded_at IS NULL
               WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
                                  WHERE h.fact_id = src.fact_id AND h.chunk_id = e.chunk_id)
              ON CONFLICT DO NOTHING",
@@ -458,7 +457,6 @@ pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> A
                       UNION ALL
                      SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
                JOIN statement_qualifiers q ON q.fact_id = src.statement_id
-               JOIN chunks c ON c.id = q.chunk_id AND c.superseded_at IS NULL
               WHERE NOT EXISTS (SELECT 1 FROM statement_qualifiers h
                                  WHERE h.fact_id = src.fact_id AND h.role = q.role
                                    AND h.chunk_id = q.chunk_id)

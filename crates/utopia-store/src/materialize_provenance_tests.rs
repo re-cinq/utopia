@@ -1,11 +1,11 @@
-//! A typed row copies its statements' evidence and role words from live chunks only, a batch of
-//! rows at a time, and a second pass copies nothing twice.
+//! A typed row copies its statements' evidence and role words a batch of rows at a time, superseded
+//! chunks included, and a second pass copies nothing twice.
 use super::{copy_provenance, materialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 #[tokio::test]
-async fn a_typed_row_copies_its_statements_live_evidence_in_batches() -> anyhow::Result<()> {
+async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
@@ -78,11 +78,13 @@ async fn a_typed_row_copies_its_statements_live_evidence_in_batches() -> anyhow:
                 anyhow::Ok((evidence, roles))
             }
         };
-        assert_eq!(
-            copied(of_ada).await?,
-            (vec![live], vec![live]),
-            "the superseded chunk's evidence and role word stay on the statement"
-        );
+        let sorted = |mut v: Vec<Uuid>| {
+            v.sort();
+            v
+        };
+        let both = sorted(vec![old, live]);
+        let (evidence, roles) = copied(of_ada).await?;
+        assert_eq!((sorted(evidence), sorted(roles)), (both.clone(), both.clone()));
 
         // The copy one batch of one row at a time: every row gets its copy back, once
         let ids: Vec<Uuid> = typed.iter().map(|(id, _)| *id).collect();
@@ -94,9 +96,11 @@ async fn a_typed_row_copies_its_statements_live_evidence_in_batches() -> anyhow:
             .bind(&ids)
             .execute(&pool)
             .await?;
-        assert_eq!(copy_provenance(&pool, kb, 1).await?, 4);
-        for (id, _) in &typed {
-            assert_eq!(copied(*id).await?.0, vec![live]);
+        assert_eq!(copy_provenance(&pool, kb, 1).await?, 6);
+        for (id, subject) in &typed {
+            let evidence = sorted(copied(*id).await?.0);
+            let want = if *subject == ada { both.clone() } else { vec![live] };
+            assert_eq!(evidence, want);
         }
         assert_eq!(copy_provenance(&pool, kb, 1).await?, 0);
         anyhow::Ok(())
