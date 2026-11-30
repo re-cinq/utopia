@@ -17,6 +17,16 @@ pub struct AppEvent {
     pub document_id: Option<Uuid>,
 }
 
+impl AppEvent {
+    pub fn document(kb_id: Uuid, document_id: Uuid) -> Self {
+        Self {
+            kb_id: Some(kb_id),
+            kind: "document",
+            document_id: Some(document_id),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
@@ -116,11 +126,7 @@ impl AppState {
 
     /// When there are no subscribers, send returns Err: normal, silently ignored.
     pub fn emit_document(&self, kb_id: Uuid, document_id: Uuid) {
-        let _ = self.events.send(AppEvent {
-            kb_id: Some(kb_id),
-            kind: "document",
-            document_id: Some(document_id),
-        });
+        let _ = self.events.send(AppEvent::document(kb_id, document_id));
     }
 
     pub fn emit_review(&self, kb_id: Uuid) {

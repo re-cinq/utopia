@@ -1106,6 +1106,8 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
         "SELECT j.status, d.graph_status, d.graph_error FROM jobs j, documents d WHERE j.id=$1 AND d.id=$2",
     ).bind(id).bind(doc).fetch_one(&f.pool)
     };
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut events = worker.events.subscribe();
     let pending = claim(0).await?;
     utopia_store::jobs::mark_failed(&f.pool, &pending, &err).await?;
     assert_eq!(
@@ -1113,6 +1115,7 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
         ("queued".into(), "extracting".into(), None)
     );
 
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     let exhausted = claim(2).await?;
     utopia_store::jobs::mark_failed(&f.pool, &exhausted, &err).await?;
     assert_eq!(
@@ -1120,14 +1123,24 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
         ("failed".into(), "failed".into(), Some(format!("{err:#}")))
     );
 
+    let event = events.try_recv()?;
+    assert_eq!(
+        (event.kind, event.kb_id, event.document_id),
+        ("document", Some(f.kb), Some(doc))
+    );
+    utopia_store::jobs::mark_failed(&f.pool, &exhausted, &err).await?;
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+
     // A late write-back must preserve a completed extraction and a newer revision still in progress.
     crate::extraction::extract_document(&worker, doc, Proposer::default()).await?;
+    let mut events = worker.events.subscribe();
     let stale = claim(2).await?;
     utopia_store::jobs::mark_failed(&f.pool, &stale, &err).await?;
     assert_eq!(
         states(stale.id).await?,
         ("failed".into(), "done".into(), None)
     );
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     let newer = item("wait-budget", &[("returned to", "Oslo")]);
     let (status, reply) = f.push(f.source, &f.token, &newer).await?;
     assert_eq!(status, StatusCode::OK, "{reply}");

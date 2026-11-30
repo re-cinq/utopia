@@ -622,11 +622,18 @@ pub fn outcome_label(job: &Job, result: &anyhow::Result<()>) -> &'static str {
 }
 
 /// The document revision a graph rebuild prevented this extraction from finishing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct DeferredExtraction {
     pub document_id: Uuid,
     pub epoch: i32,
     pub version: i32,
+    pub on_failure_committed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for DeferredExtraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl std::fmt::Display for DeferredExtraction {
@@ -671,7 +678,7 @@ impl JobOutcome {
             deferred_secs,
             deferred_extraction: err
                 .downcast_ref::<DeferredExtraction>()
-                .copied()
+                .cloned()
                 .filter(|_| EXTRACTION_KINDS.contains(&job.kind.as_str())),
         }
     }
@@ -781,7 +788,7 @@ async fn fail_deferred_extraction(
     .await?
     .rows_affected()
         == 1;
-    if failed {
+    let document_changed = if failed {
         sqlx::query(
             "UPDATE documents d SET graph_status='failed', graph_error=$4, updated_at=now()
              WHERE d.id=$1 AND d.extract_epoch=$2 AND d.graph_status='extracting'
@@ -793,9 +800,16 @@ async fn fail_deferred_extraction(
         .bind(target.version)
         .bind(error)
         .execute(&mut *tx)
-        .await?;
-    }
+        .await?
+        .rows_affected()
+            == 1
+    } else {
+        false
+    };
     tx.commit().await?;
+    if document_changed {
+        (target.on_failure_committed)();
+    }
     Ok(failed)
 }
 
