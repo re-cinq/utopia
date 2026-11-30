@@ -328,7 +328,57 @@ async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Re
     .await?;
     assert_eq!(entities, reconstructed);
     tx.rollback().await?;
-    f.cleanup().await
+
+    // Make v2 compact without switching the database-wide flag for other tests.
+    sqlx::query(
+        "WITH moved AS (
+            DELETE FROM pushed_statement_writes WHERE chunk_id = $1 RETURNING *
+         )
+         INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
+         SELECT chunk_id, ord, intern_pushed_memo_key(key), fact_id FROM moved",
+    )
+    .bind(chunk)
+    .execute(&f.pool)
+    .await?;
+    sqlx::query(
+        "WITH moved AS (
+            DELETE FROM pushed_entity_handles WHERE chunk_id = $1 RETURNING *
+         )
+         INSERT INTO compact_pushed_entity_handles (chunk_id, key_id, entity_id)
+         SELECT chunk_id, intern_pushed_memo_key(key), entity_id FROM moved",
+    )
+    .bind(chunk)
+    .execute(&f.pool)
+    .await?;
+
+    let entity_key = serde_json::to_string(&json!(["Oslo", "town", true]))?;
+    let original_entity = remembered_entity(&f, doc, &entity_key).await?;
+    push_and_extract(
+        &f,
+        &item(
+            "memo-layout",
+            &[("visited", "Oslo"), ("likes", "Oslo"), ("knows", "Oslo")],
+        ),
+        "updated",
+    )
+    .await?;
+    assert_eq!(remembered_fact(&f, doc, key).await?, *fact);
+    assert_eq!(
+        remembered_entity(&f, doc, &entity_key).await?,
+        original_entity
+    );
+    let pool =
+        sqlx::PgPool::connect(&utopia_store::test_db::url().expect("fixture has a database"))
+            .await?;
+    f.cleanup().await?;
+    let still_stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pushed_memo_keys WHERE digest = sha256(convert_to($1, 'UTF8')))",
+    )
+    .bind(key)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!still_stored, "purging the last reference deletes its key");
+    Ok(())
 }
 
 /// `item` with one unnamed (described) place the statements can point at

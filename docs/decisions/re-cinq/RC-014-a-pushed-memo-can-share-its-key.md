@@ -26,13 +26,12 @@ headroom. Stop and drain import writers before toggling the storage setting.
 
 ## Rollback and existing data
 
-Before enabling compact writes, the previous app version can use the original
-tables. After enabling them, turning the setting off returns new writes to the
-original format. Keep an app version that reads both formats until compact rows
-have been expanded back into the original tables and validated with the import
+After applying 9020, a rollback build must still include that migration so
+startup accepts the database's migration history. If there have been compact
+writes, turn them off and keep the read support for both formats until compact
+rows have been expanded into the original tables and validated with import
 workers stopped.
 
 Recovering space from the existing mappings requires a separate, batched
-backfill and physical space reclamation plan. Dictionary keys remain available
-when their mappings are deleted. Measure dictionary growth before defining a
-pruning policy.
+backfill and physical space reclamation plan. Deleting the last mapping also
+deletes the unused dictionary key, including when a document or graph is purged.

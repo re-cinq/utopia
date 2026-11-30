@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS compact_pushed_statement_writes (
 );
 CREATE INDEX IF NOT EXISTS compact_pushed_statement_writes_fact
     ON compact_pushed_statement_writes (fact_id);
+CREATE INDEX IF NOT EXISTS compact_pushed_statement_writes_key
+    ON compact_pushed_statement_writes (key_id);
 
 CREATE TABLE IF NOT EXISTS compact_pushed_entity_handles (
     chunk_id uuid NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
@@ -27,6 +29,10 @@ CREATE TABLE IF NOT EXISTS compact_pushed_entity_handles (
     entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
     PRIMARY KEY (chunk_id, key_id)
 );
+CREATE INDEX IF NOT EXISTS compact_pushed_entity_handles_entity
+    ON compact_pushed_entity_handles (entity_id);
+CREATE INDEX IF NOT EXISTS compact_pushed_entity_handles_key
+    ON compact_pushed_entity_handles (key_id);
 
 CREATE OR REPLACE VIEW pushed_statement_memos AS
 SELECT chunk_id, ord, key, fact_id FROM pushed_statement_writes
@@ -46,13 +52,13 @@ DECLARE
     key_digest bytea := sha256(convert_to(memo_key, 'UTF8'));
     existing pushed_memo_keys%ROWTYPE;
 BEGIN
-    SELECT * INTO existing FROM pushed_memo_keys WHERE digest = key_digest;
-    IF NOT FOUND THEN
+    LOOP
+        SELECT * INTO existing FROM pushed_memo_keys WHERE digest = key_digest FOR KEY SHARE;
+        EXIT WHEN FOUND;
         INSERT INTO pushed_memo_keys (digest, key) VALUES (key_digest, memo_key)
         ON CONFLICT (digest) DO NOTHING;
-        -- Separate statement so READ COMMITTED can see a concurrent inserter's row.
-        SELECT * INTO STRICT existing FROM pushed_memo_keys WHERE digest = key_digest;
-    END IF;
+        -- READ COMMITTED sees the winning insertion on the next statement.
+    END LOOP;
     IF convert_to(existing.key, 'UTF8') <> convert_to(memo_key, 'UTF8') THEN
         RAISE EXCEPTION 'pushed memo key digest collision';
     END IF;
@@ -60,9 +66,44 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION prune_pushed_memo_key(memo_key_id bigint) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- Serialize final-reference checks, including concurrent deletions that
+    -- would each otherwise still see the other's reference.
+    PERFORM 1 FROM pushed_memo_keys WHERE id = memo_key_id FOR UPDATE;
+    IF FOUND THEN
+        DELETE FROM pushed_memo_keys k
+        WHERE k.id = memo_key_id
+          AND NOT EXISTS (SELECT 1 FROM compact_pushed_statement_writes WHERE key_id = k.id)
+          AND NOT EXISTS (SELECT 1 FROM compact_pushed_entity_handles WHERE key_id = k.id);
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION delete_unused_pushed_memo_key() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM prune_pushed_memo_key(OLD.key_id);
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS delete_unused_pushed_memo_key ON compact_pushed_statement_writes;
+CREATE CONSTRAINT TRIGGER delete_unused_pushed_memo_key
+AFTER DELETE ON compact_pushed_statement_writes DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION delete_unused_pushed_memo_key();
+
+DROP TRIGGER IF EXISTS delete_unused_pushed_memo_key ON compact_pushed_entity_handles;
+CREATE CONSTRAINT TRIGGER delete_unused_pushed_memo_key
+AFTER DELETE ON compact_pushed_entity_handles DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION delete_unused_pushed_memo_key();
+
 CREATE OR REPLACE FUNCTION remember_pushed_statement(
     memo_chunk uuid, memo_ord int, memo_key text, memo_fact uuid
 ) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    compact_key bigint;
 BEGIN
     IF EXISTS (SELECT 1 FROM pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
         OR EXISTS (SELECT 1 FROM compact_pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
@@ -70,9 +111,13 @@ BEGIN
     END IF;
 
     IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+        compact_key := intern_pushed_memo_key(memo_key);
         INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
-        VALUES (memo_chunk, memo_ord, intern_pushed_memo_key(memo_key), memo_fact)
+        VALUES (memo_chunk, memo_ord, compact_key, memo_fact)
         ON CONFLICT (chunk_id, ord) DO NOTHING;
+        IF NOT FOUND THEN
+            PERFORM prune_pushed_memo_key(compact_key);
+        END IF;
     ELSE
         INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
         VALUES (memo_chunk, memo_ord, memo_key, memo_fact)
