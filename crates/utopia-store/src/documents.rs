@@ -1096,7 +1096,7 @@ pub async fn finish_processing_if_current(
     .execute(&mut *tx)
     .await?;
     if graph_status == Some("queued") {
-        crate::jobs::enqueue_extraction_tx(
+        crate::jobs::enqueue_extraction_for_locked_document(
             &mut tx,
             serde_json::json!({ "document_id": input.document.id }),
             3,
@@ -1791,6 +1791,15 @@ pub async fn mark_chunk_extracted(pool: &PgPool, chunk_id: Uuid) -> AppResult<()
 /// so the old task never notices it has been replaced; or queued set but no task created, so the document is never picked up.
 pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult<i64> {
     let mut tx = pool.begin().await?;
+    // Take the document lock before touching queued jobs, as a deferred extraction does.
+    sqlx::query(
+        "UPDATE documents SET graph_status = 'queued', graph_error = NULL,
+                extract_epoch = extract_epoch + 1
+         WHERE id = $1",
+    )
+    .bind(document_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE chunks SET extracted_at = NULL
          WHERE document_id = $1 AND superseded_at IS NULL",
@@ -1805,14 +1814,6 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     )
     .bind(document_id.to_string())
     .bind(&EXTRACTION_KINDS[..])
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE documents SET graph_status = 'queued', graph_error = NULL,
-                extract_epoch = extract_epoch + 1
-         WHERE id = $1",
-    )
-    .bind(document_id)
     .execute(&mut *tx)
     .await?;
     let kind = extraction_kind_sql("$1");
@@ -2108,7 +2109,7 @@ pub async fn queue_extraction(
          WHERE d.kb_id = $1 AND d.deleted_at IS NULL AND d.status = 'ready'
            AND ($2::uuid IS NULL OR d.source_id = $2)
            AND NOT coalesce(s.config -> 'extract' = 'false'::jsonb, false)
-         ORDER BY d.created_at",
+         ORDER BY d.created_at, d.id FOR NO KEY UPDATE OF d",
     )
     .bind(kb_id)
     .bind(source_id)

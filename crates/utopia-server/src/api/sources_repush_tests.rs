@@ -1062,6 +1062,86 @@ async fn fixed_snapshot_purges_release_the_last_shared_key_after_retry() -> anyh
     f.cleanup().await
 }
 
+async fn claim_waiting_extraction(
+    pool: &sqlx::PgPool,
+    doc: Uuid,
+    hours: i32,
+    attempts: i32,
+) -> anyhow::Result<utopia_store::jobs::Job> {
+    utopia_store::jobs::enqueue_extraction(pool, json!({"document_id": doc}), 3).await?;
+    Ok(sqlx::query_as(
+        "UPDATE jobs SET status='running', attempts=$3, locked_at=now(),
+             payload=payload || jsonb_build_object('deferred_since', now() - make_interval(hours => $2))
+         WHERE status='queued' AND kind='extract_statements' AND payload->>'document_id'=$1
+         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+    )
+    .bind(doc.to_string())
+    .bind(hours)
+    .bind(attempts)
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_deferred_extraction_and_a_rebuild_leave_one_waiting_extraction() -> anyhow::Result<()> {
+    use std::{sync::Arc, time::Duration};
+    use utopia_store::jobs::{mark_failed, DeferredExtraction};
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("queued-once", &[("visited", "Oslo")]), "created").await?;
+    // Exercise single and bulk rebuilds on either side of the deferred write-back,
+    // both in the initial wait window and after normal retry backoff has taken over.
+    for (batch, rebuild_first) in [(true, true), (false, true), (false, false), (true, false)] {
+        let old = claim_waiting_extraction(&f.pool, doc, if batch { 0 } else { 2 }, 1).await?;
+        documents::set_graph_status(&f.pool, doc, "extracting").await?;
+        let err = anyhow::anyhow!("graph rebuild in progress")
+            .context(utopia_core::Deferred::new(Duration::from_secs(10)))
+            .context(DeferredExtraction {
+                document_id: doc,
+                version: 1,
+                epoch: documents::extract_epoch(&f.pool, doc).await?,
+                on_failure_committed: Arc::new(|| {
+                    panic!("superseded extraction emitted a failure")
+                }),
+            });
+        let rebuild = async {
+            if batch {
+                assert_eq!(
+                    documents::queue_extraction(&f.pool, f.kb, Some(f.source)).await?,
+                    vec![doc]
+                );
+            } else {
+                documents::queue_extraction_one(&f.pool, doc).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if rebuild_first {
+            rebuild.await?;
+            mark_failed(&f.pool, &old, &err).await?;
+            let retired: (String, Option<String>) =
+                sqlx::query_as("SELECT status,last_error FROM jobs WHERE id=$1")
+                    .bind(old.id)
+                    .fetch_one(&f.pool)
+                    .await?;
+            assert_eq!(retired, ("done".into(), None));
+        } else {
+            mark_failed(&f.pool, &old, &err).await?;
+            rebuild.await?;
+        }
+        let waiting: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE kind IN ('extract_document','extract_statements')
+                AND payload->>'document_id'=$1 AND status='queued'",
+        )
+        .bind(doc.to_string())
+        .fetch_all(&f.pool)
+        .await?;
+        assert_eq!(waiting.len(), 1);
+        assert_ne!(waiting[0], old.id);
+    }
+    f.cleanup().await
+}
+
 #[tokio::test]
 async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() -> anyhow::Result<()>
 {
@@ -1090,17 +1170,7 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
         Some(std::time::Duration::from_secs(10))
     );
 
-    let claim = |hours: i32| {
-        sqlx::query_as::<_, utopia_store::jobs::Job>(
-            "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
-         VALUES ('extract_statements', jsonb_build_object('document_id',$1::uuid, 'deferred_since',
-                 now() - make_interval(hours => $2)), 'running', 3, 3, now())
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at",
-        )
-        .bind(doc)
-        .bind(hours)
-        .fetch_one(&f.pool)
-    };
+    let claim = |hours| claim_waiting_extraction(&f.pool, doc, hours, 3);
     let states = |id: i64| {
         sqlx::query_as::<_, (String,String,Option<String>)>(
         "SELECT j.status, d.graph_status, d.graph_error FROM jobs j, documents d WHERE j.id=$1 AND d.id=$2",
@@ -1138,7 +1208,7 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
     utopia_store::jobs::mark_failed(&f.pool, &stale, &err).await?;
     assert_eq!(
         states(stale.id).await?,
-        ("failed".into(), "done".into(), None)
+        ("done".into(), "done".into(), None)
     );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     let newer = item("wait-budget", &[("returned to", "Oslo")]);
@@ -1150,7 +1220,7 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
     utopia_store::jobs::mark_failed(&f.pool, &stale, &err).await?;
     assert_eq!(
         states(stale.id).await?,
-        ("failed".into(), "extracting".into(), None)
+        ("done".into(), "extracting".into(), None)
     );
     f.cleanup().await
 }
