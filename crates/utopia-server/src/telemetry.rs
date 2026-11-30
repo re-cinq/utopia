@@ -6,6 +6,7 @@ use opentelemetry_otlp::{MetricExporter, SpanExporter};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use tracing::Subscriber;
 use tracing_opentelemetry::OpenTelemetryLayer;
@@ -32,13 +33,41 @@ impl QueueSnapshot {
     }
 }
 
-pub fn observe_queue_size(meter: &Meter, snapshot: &QueueSnapshot) -> ObservableGauge<i64> {
-    let snapshot = snapshot.clone();
+/// Each base's name by its id, read on the same tick as the queue, so every metric that names a base by id
+/// also carries `kb_name`. A base created since the last read is named by its id until the next one.
+#[derive(Clone, Default)]
+pub struct BaseNames(Arc<RwLock<HashMap<Uuid, String>>>);
+
+impl BaseNames {
+    pub fn replace(&self, names: impl IntoIterator<Item = (Uuid, String)>) {
+        *self.0.write().unwrap() = names.into_iter().collect();
+    }
+
+    pub async fn refresh(&self, pool: &sqlx::PgPool) -> AppResult<()> {
+        self.replace(utopia_store::kbs::names(pool).await?);
+        Ok(())
+    }
+
+    fn attributes(&self, kb: Option<Uuid>) -> [KeyValue; 2] {
+        let id = base_label(kb);
+        let name = kb
+            .and_then(|kb| self.0.read().unwrap().get(&kb).cloned())
+            .unwrap_or_else(|| id.clone());
+        [KeyValue::new("kb", id), KeyValue::new("kb_name", name)]
+    }
+}
+
+pub fn observe_queue_size(
+    meter: &Meter,
+    snapshot: &QueueSnapshot,
+    names: &BaseNames,
+) -> ObservableGauge<i64> {
+    let (snapshot, names) = (snapshot.clone(), names.clone());
     meter
         .i64_observable_gauge("utopia.jobs.queue.size")
         .with_callback(move |observer| {
             for row in snapshot.rows().iter() {
-                observer.observe(row.count, &queue_attributes(row));
+                observer.observe(row.count, &queue_attributes(row, &names));
             }
         })
         .build()
@@ -47,16 +76,17 @@ pub fn observe_queue_size(meter: &Meter, snapshot: &QueueSnapshot) -> Observable
 pub fn observe_oldest_wait(
     meter: &Meter,
     snapshot: &QueueSnapshot,
+    names: &BaseNames,
     now: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
 ) -> ObservableGauge<f64> {
-    let snapshot = snapshot.clone();
+    let (snapshot, names) = (snapshot.clone(), names.clone());
     meter
         .f64_observable_gauge("utopia.jobs.queue.oldest_wait")
         .with_unit("s")
         .with_callback(move |observer| {
             for row in snapshot.rows().iter().filter(|row| row.status == "queued") {
                 let wait = (now() - row.oldest).num_milliseconds() as f64 / 1000.0;
-                observer.observe(wait, &queue_attributes(row));
+                observer.observe(wait, &queue_attributes(row, &names));
             }
         })
         .build()
@@ -153,16 +183,18 @@ where
 pub struct ModelCallMetrics {
     duration: Histogram<f64>,
     tokens: Counter<u64>,
+    names: BaseNames,
 }
 
 impl ModelCallMetrics {
-    pub fn new(meter: &Meter) -> Self {
+    pub fn new(meter: &Meter, names: BaseNames) -> Self {
         Self {
             duration: meter
                 .f64_histogram("utopia.llm.call.duration")
                 .with_unit("s")
                 .build(),
             tokens: meter.u64_counter("utopia.llm.tokens").build(),
+            names,
         }
     }
 }
@@ -177,12 +209,12 @@ pub struct ModelCall<'a> {
 }
 
 pub fn record_model_call(metrics: &ModelCallMetrics, call: &ModelCall) {
-    let attributes = vec![
+    let mut attributes = vec![
         KeyValue::new("model", call.model.to_string()),
         KeyValue::new("task", call.task.to_string()),
-        KeyValue::new("kb", call.kb.to_string()),
         KeyValue::new("outcome", call.outcome.to_string()),
     ];
+    attributes.extend(metrics.names.attributes(Some(call.kb)));
     metrics
         .duration
         .record(call.duration.as_secs_f64(), &attributes);
@@ -219,16 +251,18 @@ pub fn observe_model_calls(metrics: ModelCallMetrics, kb: Uuid) -> utopia_llm::C
 pub struct JobMetrics {
     completed: Counter<u64>,
     duration: Histogram<f64>,
+    names: BaseNames,
 }
 
 impl JobMetrics {
-    pub fn new(meter: &Meter) -> Self {
+    pub fn new(meter: &Meter, names: BaseNames) -> Self {
         Self {
             completed: meter.u64_counter("utopia.jobs.completed").build(),
             duration: meter
                 .f64_histogram("utopia.jobs.duration")
                 .with_unit("s")
                 .build(),
+            names,
         }
     }
 }
@@ -241,9 +275,11 @@ pub struct JobOutcome<'a> {
 }
 
 pub fn record_job_outcome(metrics: &JobMetrics, job: &JobOutcome) {
+    let [kb, kb_name] = metrics.names.attributes(job.kb);
     let attributes = [
         KeyValue::new("kind", job.kind.to_string()),
-        KeyValue::new("kb", base_label(job.kb)),
+        kb,
+        kb_name,
         KeyValue::new("outcome", job.outcome.to_string()),
     ];
     metrics.completed.add(1, &attributes);
@@ -256,9 +292,11 @@ fn base_label(kb: Option<Uuid>) -> String {
     kb.map_or_else(|| "none".to_string(), |id| id.to_string())
 }
 
-fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
+fn queue_attributes(row: &QueueDepthRow, names: &BaseNames) -> [KeyValue; 4] {
+    let [kb, kb_name] = names.attributes(row.kb_id);
     [
-        KeyValue::new("kb", base_label(row.kb_id)),
+        kb,
+        kb_name,
         KeyValue::new("lane", row.lane.to_string()),
         KeyValue::new("status", row.status.clone()),
     ]
@@ -268,8 +306,8 @@ fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
 mod tests {
     use super::{
         exports_traces, observe_model_calls, observe_oldest_wait, observe_queue_size, otel_filter,
-        otlp_endpoint, record_job_outcome, record_model_call, JobMetrics, JobOutcome, ModelCall,
-        ModelCallMetrics, QueueSnapshot,
+        otlp_endpoint, record_job_outcome, record_model_call, BaseNames, JobMetrics, JobOutcome,
+        ModelCall, ModelCallMetrics, QueueSnapshot,
     };
     use chrono::{Duration, Utc};
     use opentelemetry::metrics::MeterProvider;
@@ -345,7 +383,8 @@ mod tests {
             .with_periodic_exporter(exporter.clone())
             .build();
         let snapshot = QueueSnapshot::default();
-        let _gauge = observe_queue_size(&provider.meter("utopia"), &snapshot);
+        let _gauge =
+            observe_queue_size(&provider.meter("utopia"), &snapshot, &BaseNames::default());
         let kb_id = Uuid::new_v4();
         snapshot.replace(vec![
             queue_row(Some(kb_id), 1, "queued", 3),
@@ -416,7 +455,12 @@ mod tests {
             .build();
         let snapshot = QueueSnapshot::default();
         let now = Utc::now();
-        let _gauge = observe_oldest_wait(&provider.meter("utopia"), &snapshot, move || now);
+        let _gauge = observe_oldest_wait(
+            &provider.meter("utopia"),
+            &snapshot,
+            &BaseNames::default(),
+            move || now,
+        );
         let kb_id = Uuid::new_v4();
         snapshot.replace(vec![
             QueueDepthRow {
@@ -497,7 +541,8 @@ mod tests {
                 .with_periodic_exporter(exporter.clone())
                 .build();
             let snapshot = QueueSnapshot::default();
-            let _gauge = observe_queue_size(&provider.meter("utopia"), &snapshot);
+            let _gauge =
+                observe_queue_size(&provider.meter("utopia"), &snapshot, &BaseNames::default());
 
             snapshot.refresh(&pool).await?;
             provider.force_flush()?;
@@ -581,7 +626,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        let metrics = JobMetrics::new(&provider.meter("utopia"));
+        let metrics = JobMetrics::new(&provider.meter("utopia"), BaseNames::default());
         let kb_id = Uuid::new_v4();
 
         record_job_outcome(
@@ -598,6 +643,7 @@ mod tests {
         let labels = Labels::from([
             ("kind".to_string(), "extract".to_string()),
             ("kb".to_string(), kb_id.to_string()),
+            ("kb_name".to_string(), kb_id.to_string()),
             ("outcome".to_string(), "retry".to_string()),
         ]);
         let (durations, completed) = exported_durations_and_counts(
@@ -621,7 +667,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        let metrics = ModelCallMetrics::new(&provider.meter("utopia"));
+        let metrics = ModelCallMetrics::new(&provider.meter("utopia"), BaseNames::default());
         let kb_id = Uuid::new_v4();
 
         record_model_call(
@@ -645,6 +691,7 @@ mod tests {
                 ("model".to_string(), "gpt-x".to_string()),
                 ("task".to_string(), "extraction".to_string()),
                 ("kb".to_string(), kb_id.to_string()),
+                ("kb_name".to_string(), kb_id.to_string()),
                 ("outcome".to_string(), "ok".to_string()),
             ]);
             labels.extend(extra.map(|(key, value)| (key.to_string(), value.to_string())));
@@ -668,7 +715,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        let metrics = ModelCallMetrics::new(&provider.meter("utopia"));
+        let metrics = ModelCallMetrics::new(&provider.meter("utopia"), BaseNames::default());
         let kb_id = Uuid::new_v4();
         let observer = observe_model_calls(metrics, kb_id);
 
@@ -689,6 +736,7 @@ mod tests {
                 ("model".to_string(), "gpt-x".to_string()),
                 ("task".to_string(), "extract".to_string()),
                 ("kb".to_string(), kb_id.to_string()),
+                ("kb_name".to_string(), kb_id.to_string()),
                 ("outcome".to_string(), "ok".to_string()),
             ]);
             labels.extend(extra.map(|(key, value)| (key.to_string(), value.to_string())));
@@ -706,5 +754,168 @@ mod tests {
                 ])
             )
         );
+    }
+
+    fn kb_names_of_gauges(exporter: &InMemoryMetricExporter) -> BTreeSet<(String, String)> {
+        exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .filter_map(|metric| match metric.data() {
+                AggregatedMetrics::I64(MetricData::Gauge(gauge)) => Some(gauge),
+                _ => None,
+            })
+            .flat_map(|gauge| gauge.data_points())
+            .map(|point| {
+                let labels = labels_of(point.attributes());
+                (labels["kb"].clone(), labels["kb_name"].clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_queue_row_of_base_re_cinq_lore_is_named_re_cinq_lore_and_one_with_no_base_none() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let snapshot = QueueSnapshot::default();
+        let names = BaseNames::default();
+        let _gauge = observe_queue_size(&provider.meter("utopia"), &snapshot, &names);
+        let kb_id = Uuid::new_v4();
+        names.replace([(kb_id, "re-cinq/lore".to_string())]);
+        snapshot.replace(vec![
+            queue_row(Some(kb_id), 1, "queued", 3),
+            queue_row(None, 2, "running", 5),
+        ]);
+
+        provider.force_flush().unwrap();
+
+        let expected = BTreeSet::from([
+            (kb_id.to_string(), "re-cinq/lore".to_string()),
+            ("none".to_string(), "none".to_string()),
+        ]);
+        assert_eq!(kb_names_of_gauges(&exporter), expected);
+    }
+
+    #[test]
+    fn a_job_of_base_re_cinq_lore_is_counted_under_kb_name_re_cinq_lore() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let names = BaseNames::default();
+        let metrics = JobMetrics::new(&provider.meter("utopia"), names.clone());
+        let kb_id = Uuid::new_v4();
+        names.replace([(kb_id, "re-cinq/lore".to_string())]);
+
+        record_job_outcome(
+            &metrics,
+            &JobOutcome {
+                kind: "extract",
+                kb: Some(kb_id),
+                outcome: "ok",
+                duration: StdDuration::from_secs(1),
+            },
+        );
+        provider.force_flush().unwrap();
+
+        let (_, completed) = exported_durations_and_counts(
+            &exporter,
+            "utopia.jobs.duration",
+            "utopia.jobs.completed",
+        );
+        let named: Vec<_> = completed
+            .iter()
+            .map(|(labels, _)| labels["kb_name"].as_str())
+            .collect();
+        assert_eq!(named, vec!["re-cinq/lore"]);
+    }
+
+    #[test]
+    fn a_model_call_of_base_re_cinq_lore_is_timed_under_kb_name_re_cinq_lore() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let names = BaseNames::default();
+        let metrics = ModelCallMetrics::new(&provider.meter("utopia"), names.clone());
+        let kb_id = Uuid::new_v4();
+        names.replace([(kb_id, "re-cinq/lore".to_string())]);
+
+        record_model_call(
+            &metrics,
+            &ModelCall {
+                model: "gpt-x",
+                task: "extraction",
+                kb: kb_id,
+                duration: StdDuration::from_secs(1),
+                outcome: "ok",
+                usage: None,
+            },
+        );
+        provider.force_flush().unwrap();
+
+        let (durations, _) = exported_model_call(&exporter);
+        let named: Vec<_> = durations
+            .iter()
+            .map(|(labels, ..)| labels["kb_name"].as_str())
+            .collect();
+        assert_eq!(named, vec!["re-cinq/lore"]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reads_the_name_of_base_kb_names_refresh_test() -> anyhow::Result<()> {
+        let Some(url) = utopia_store::test_db::url() else {
+            return Ok(());
+        };
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let (org, ws, kb_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'kb-names-refresh-test')")
+            .bind(org)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, 'kb-names-refresh-test')",
+        )
+        .bind(ws)
+        .bind(org)
+        .execute(&pool)
+        .await?;
+
+        let run = async {
+            sqlx::query(
+                "INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, 'kb-names-refresh-test')",
+            )
+            .bind(kb_id)
+            .bind(ws)
+            .execute(&pool)
+            .await?;
+            let exporter = InMemoryMetricExporter::default();
+            let provider = SdkMeterProvider::builder()
+                .with_periodic_exporter(exporter.clone())
+                .build();
+            let snapshot = QueueSnapshot::default();
+            let names = BaseNames::default();
+            let _gauge = observe_queue_size(&provider.meter("utopia"), &snapshot, &names);
+            snapshot.replace(vec![queue_row(Some(kb_id), 0, "queued", 1)]);
+
+            names.refresh(&pool).await?;
+            provider.force_flush()?;
+
+            let expected =
+                BTreeSet::from([(kb_id.to_string(), "kb-names-refresh-test".to_string())]);
+            assert_eq!(kb_names_of_gauges(&exporter), expected);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org)
+            .execute(&pool)
+            .await;
+        run
     }
 }

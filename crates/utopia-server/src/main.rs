@@ -147,16 +147,26 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(explain_db_error)?;
 
+    let base_names = telemetry::BaseNames::default();
     if let Some(telemetry) = &telemetry {
         let queue_snapshot = telemetry::QueueSnapshot::default();
-        telemetry::observe_queue_size(&telemetry.meter(), &queue_snapshot);
-        telemetry::observe_oldest_wait(&telemetry.meter(), &queue_snapshot, chrono::Utc::now);
+        telemetry::observe_queue_size(&telemetry.meter(), &queue_snapshot, &base_names);
+        telemetry::observe_oldest_wait(
+            &telemetry.meter(),
+            &queue_snapshot,
+            &base_names,
+            chrono::Utc::now,
+        );
         let queue_pool = pool.clone();
+        let base_names = base_names.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                if let Err(e) = base_names.refresh(&queue_pool).await {
+                    tracing::warn!(error = %e, "base names refresh failed");
+                }
                 if let Err(e) = queue_snapshot.refresh(&queue_pool).await {
                     tracing::warn!(error = %e, "queue size refresh failed");
                 }
@@ -230,10 +240,10 @@ async fn main() -> anyhow::Result<()> {
         .with_interactive_pool(interactive_pool);
     state.model_calls = telemetry
         .as_ref()
-        .map(|telemetry| telemetry::ModelCallMetrics::new(&telemetry.meter()));
+        .map(|telemetry| telemetry::ModelCallMetrics::new(&telemetry.meter(), base_names.clone()));
     state.jobs = telemetry
         .as_ref()
-        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter(), base_names.clone()));
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
