@@ -59,7 +59,9 @@ pub async fn close_of_source(
     source_id: Uuid,
     limit: i64,
 ) -> AppResult<SourceClosing> {
-    close_in(pool, kb_id, Scope::Source, source_id, limit).await
+    Ok(close_in(pool, kb_id, Scope::Source, source_id, limit)
+        .await?
+        .0)
 }
 
 /// After a pushed entry (one document) is extracted into a new version, the facts it no longer states are closed (RC-006): all evidence rests on
@@ -78,7 +80,8 @@ pub async fn close_of_document(
         if total.remaining == 0 {
             break;
         }
-        let batch = close_in(pool, kb_id, Scope::Document, document_id, DOCUMENT_BATCH).await?;
+        let (batch, _) =
+            close_in(pool, kb_id, Scope::Document, document_id, DOCUMENT_BATCH).await?;
         total.closed += batch.closed;
         total.skipped = batch.skipped;
         total.remaining = batch.remaining;
@@ -89,7 +92,7 @@ pub async fn close_of_document(
 const DOCUMENT_BATCH: i64 = 1000;
 const MAX_DOCUMENT_ROUNDS: usize = 50;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Scope {
     Source,
     Document,
@@ -104,17 +107,20 @@ impl Scope {
     }
 }
 
+/// One batch, and whether it counted what is left afterwards (the second read of the candidates).
 async fn close_in(
     pool: &PgPool,
     kb_id: Uuid,
     scope: Scope,
     scope_id: Uuid,
     limit: i64,
-) -> AppResult<SourceClosing> {
+) -> AppResult<(SourceClosing, bool)> {
     // The ones that cannot be closed come along, sorted last, so that an empty answer means there is
     // no candidate of either kind. That is what nearly every extraction of a pushed item finds
     // (15 of 1,246 closed anything in a quarter of an hour on our cluster), and then the count
-    // below, which reads the same candidates again, has nothing to count.
+    // below, which reads the same candidates again, has nothing to count. A source's sweep keeps
+    // its count: a caller ends the sweep on `remaining`, and a document extracted while the
+    // first read ran can add a candidate to it.
     let found: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, bool)> = sqlx::query_as(&format!(
         "SELECT id, layer, ended, inverted FROM ({}) c
               ORDER BY inverted, layer = 'typed', id LIMIT $3",
@@ -126,12 +132,13 @@ async fn close_in(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    if found.is_empty() {
-        return Ok(SourceClosing {
+    if found.is_empty() && scope == Scope::Document {
+        let none = SourceClosing {
             closed: 0,
             skipped: 0,
             remaining: 0,
-        });
+        };
+        return Ok((none, false));
     }
     let due = found.iter().filter(|(_, _, _, inverted)| !inverted);
     let mut closed = 0;
@@ -164,9 +171,46 @@ async fn close_in(
     .bind(scope_id)
     .fetch_one(pool)
     .await?;
-    Ok(SourceClosing {
+    let batch = SourceClosing {
         closed,
         skipped,
         remaining,
-    })
+    };
+    Ok((batch, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{close_in, Scope, DOCUMENT_BATCH};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    /// Nearly every extraction of a pushed item has nothing to close. It must not read the
+    /// candidates a second time to count them; a source's sweep still does.
+    #[tokio::test]
+    async fn a_document_with_no_candidate_is_not_counted_and_a_source_is() -> anyhow::Result<()> {
+        let Some(url) = crate::test_db::url() else {
+            return Ok(());
+        };
+        let pool = PgPool::connect(&url).await?;
+        let [kb, nobody] = std::array::from_fn(|_| Uuid::now_v7());
+
+        let (document, counted) =
+            close_in(&pool, kb, Scope::Document, nobody, DOCUMENT_BATCH).await?;
+        assert_eq!(
+            (
+                document.closed,
+                document.skipped,
+                document.remaining,
+                counted
+            ),
+            (0, 0, 0, false)
+        );
+        let (source, counted) = close_in(&pool, kb, Scope::Source, nobody, 10).await?;
+        assert_eq!(
+            (source.closed, source.skipped, source.remaining, counted),
+            (0, 0, 0, true)
+        );
+        Ok(())
+    }
 }
