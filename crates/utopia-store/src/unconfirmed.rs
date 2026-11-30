@@ -111,9 +111,13 @@ async fn close_in(
     scope_id: Uuid,
     limit: i64,
 ) -> AppResult<SourceClosing> {
-    let due: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
-        "SELECT id, layer, ended FROM ({}) c WHERE NOT inverted
-          ORDER BY layer = 'typed', id LIMIT $3",
+    // The ones that cannot be closed come along, sorted last, so that an empty answer means there is
+    // no candidate of either kind. That is what nearly every extraction of a pushed item finds
+    // (15 of 1,246 closed anything in a quarter of an hour on our cluster), and then the count
+    // below, which reads the same candidates again, has nothing to count.
+    let found: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, bool)> = sqlx::query_as(&format!(
+        "SELECT id, layer, ended, inverted FROM ({}) c
+              ORDER BY inverted, layer = 'typed', id LIMIT $3",
         candidates(scope)
     ))
     .persistent(false)
@@ -122,9 +126,17 @@ async fn close_in(
     .bind(limit)
     .fetch_all(pool)
     .await?;
+    if found.is_empty() {
+        return Ok(SourceClosing {
+            closed: 0,
+            skipped: 0,
+            remaining: 0,
+        });
+    }
+    let due = found.iter().filter(|(_, _, _, inverted)| !inverted);
     let mut closed = 0;
     let mut statements = false;
-    for (fact_id, layer, ended) in &due {
+    for (fact_id, layer, ended, _) in due {
         // None = voided or closed by someone else in the meantime, so not counted in this batch
         if crate::temporal::close_superseded(pool, *fact_id, *ended, "second")
             .await?
