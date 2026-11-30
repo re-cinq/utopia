@@ -89,8 +89,9 @@ const DROP_FOR_SOURCE_SQL: &str = "DELETE FROM name_vectors v
 
 /// Runs once per extracted identity document, so it looks up the document's few thousand evidence facts by the primary key instead of joining:
 /// as a join the planner hashes the whole `name_vectors` table for every document (internal cluster, 199k vectors: 395 ms against 4 ms for the same rows).
+/// `DISTINCT`: a re-pushed document keeps the evidence of its superseded chunks (RC-007), so one fact can appear once per version.
 const DROP_FOR_DOCUMENT_SQL: &str = "DELETE FROM name_vectors v
-          WHERE v.fact_id = ANY (ARRAY(SELECT fe.fact_id FROM fact_evidence fe
+          WHERE v.fact_id = ANY (ARRAY(SELECT DISTINCT fe.fact_id FROM fact_evidence fe
                                         WHERE fe.document_id = $1))";
 
 /// The source has just enabled identity names (0071 decision 6): delete name vectors that have document evidence for it, in the same transaction as the config change
