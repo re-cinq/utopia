@@ -395,3 +395,127 @@ fn rows_read_from(node: &serde_json::Value, relation: &str) -> u64 {
                 .sum()
         })
 }
+
+/// The source cleanup joins whole tables in one pass (nested loops off, #1553 follow-up), and the setting is handed back for the rest of the transaction:
+/// step 3 writes row by row and needs its nested loops.
+#[tokio::test]
+async fn the_source_cleanup_switches_nested_loops_off_for_itself_and_hands_the_setting_back(
+) -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    let before: String = sqlx::query_scalar("SELECT current_setting('enable_nestloop')")
+        .fetch_one(&mut *tx)
+        .await?;
+
+    // The statement fails with a division by zero unless nested loops are off while it runs (`random()` keeps the planner from folding the constant)
+    super::run_without_nested_loops(
+        &mut tx,
+        "SELECT CASE WHEN current_setting('enable_nestloop') = 'off' THEN 1 ELSE 1 / (random() * 0)::int END, $1::uuid",
+        Uuid::now_v7(),
+    )
+    .await?;
+
+    let after: String = sqlx::query_scalar("SELECT current_setting('enable_nestloop')")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(after, before);
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// With nested loops off the cleanup keeps and deletes the same sources: a source whose statement died is deleted, a source whose typed row died is
+/// deleted (and the pair is rebuilt on a fresh row in step 3), a source that still holds stays.
+#[tokio::test]
+async fn the_source_cleanup_deletes_the_sources_that_no_longer_hold_and_keeps_the_rest(
+) -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await?;
+    let [org, ws, kb, class, kept, dead_statement, dead_row, place, property, binding, s_kept, s_dead, s_row] =
+        std::array::from_fn(|_| Uuid::now_v7());
+    let run = async {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES ('{org}','cleanup-sources');
+             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','cleanup-sources');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','cleanup-sources');
+             INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{class}','{kb}','thing','Thing');
+             INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES
+                  ('{kept}','{kb}','{class}','Harbor Bakery'),
+                  ('{dead_statement}','{kb}','{class}','Hill Mill'),
+                  ('{dead_row}','{kb}','{class}','Dock Brewery'),
+                  ('{place}','{kb}','{class}','Port Ellen');
+             INSERT INTO relation_types (id,kb_id,key,label,temporal)
+                  VALUES ('{property}','{kb}','based_in','based in','state');
+             INSERT INTO phrase_bindings
+                  (id,kb_id,phrase,subject_type_id,object_type_id,object_is_value,
+                   relation_type_id,direction,status)
+                  VALUES ('{binding}','{kb}','is based in','{class}','{class}',false,
+                          '{property}','forward','bound');
+             INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase,confidence) VALUES
+                  ('{s_kept}','{kb}','{kept}','{place}','open','is based in',0.9),
+                  ('{s_dead}','{kb}','{dead_statement}','{place}','open','is based in',0.9),
+                  ('{s_row}','{kb}','{dead_row}','{place}','open','is based in',0.9);"
+        ))
+        .execute(&pool)
+        .await?;
+        materialize(&pool, kb).await?;
+        let typed_of = |statement: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT fact_id FROM typed_fact_sources WHERE statement_id = $1",
+                )
+                .bind(statement)
+                .fetch_optional(&pool)
+                .await
+            }
+        };
+        let (Some(row_kept), Some(_), Some(row_old)) = (
+            typed_of(s_kept).await?,
+            typed_of(s_dead).await?,
+            typed_of(s_row).await?,
+        ) else {
+            anyhow::bail!("the bound statements were not typed");
+        };
+
+        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1 OR id = $2")
+            .bind(s_dead)
+            .bind(row_old)
+            .execute(&pool)
+            .await?;
+        materialize(&pool, kb).await?;
+
+        assert_eq!(typed_of(s_kept).await?, Some(row_kept), "a source that still holds stays on its row");
+        assert_eq!(typed_of(s_dead).await?, None, "a source whose statement died is deleted");
+        let rebuilt = typed_of(s_row).await?;
+        assert!(
+            rebuilt.is_some() && rebuilt != Some(row_old),
+            "a source whose typed row died is deleted and the pair is rebuilt on a new row"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    sqlx::query("DELETE FROM jobs WHERE payload->>'kb_id' = $1")
+        .bind(kb.to_string())
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    run
+}

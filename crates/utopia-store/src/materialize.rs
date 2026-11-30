@@ -190,11 +190,11 @@ async fn materialize_in_tx(
     .rows_affected();
 
     // 1. Delete sources that no longer hold: the statement is dead, the row is dead, the signature no longer binds, the attribute or direction changed, or the statement now carries a mood
-    sqlx::query(&source_cleanup_sql())
-        .persistent(false)
-        .bind(kb_id)
-        .execute(&mut **tx)
-        .await?;
+    //    On a large base the planner estimates the set of sources that still hold as one row and picks index nested loops that probe `facts` and `entities`
+    //    once per source; on cold pages that is millions of random reads (lore-security: ~2M sources, about an hour per run). With nested loops off for this
+    //    one statement it joins whole tables in a single pass instead (lab with 2.1M sources: 74 s → 17 s, the same rows kept). The setting is
+    //    transaction-local and put back right after, so the per-row statements of step 3 keep their nested loops.
+    run_without_nested_loops(tx, &source_cleanup_sql(), kb_id).await?;
 
     // 1b. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word:
     //     delete the source; same rule as 1, only the source table is different (implied_fact_sources)
@@ -924,6 +924,34 @@ fn due_sql() -> String {
         NORM = kind_word_sql("s.phrase"),
         NO_MOOD = no_mood_spoken(),
     )
+}
+
+/// Runs one whole-base statement with the planner's nested loops switched off, then restores what the transaction had before (`set_config(.., true)` is
+/// transaction-local; an error rolls the transaction back, which restores it as well).
+async fn run_without_nested_loops(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sql: &str,
+    kb_id: Uuid,
+) -> AppResult<()> {
+    let before: String = sqlx::query_scalar("SELECT current_setting('enable_nestloop')")
+        .persistent(false)
+        .fetch_one(&mut **tx)
+        .await?;
+    sqlx::query("SELECT set_config('enable_nestloop', 'off', true)")
+        .persistent(false)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(sql)
+        .persistent(false)
+        .bind(kb_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT set_config('enable_nestloop', $1, true)")
+        .persistent(false)
+        .bind(before)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// The statement for step 1: sources that still hold are computed once (a CTE), then the rest are deleted by an anti-join.
