@@ -48,7 +48,7 @@ env:
 database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
   image: ghcr.io/cloudnative-pg/postgresql:16-bookworm
-  size: 80Gi
+  size: 160Gi
   backup:
     objectStore:
       destinationPath: gs://utopia-db-backups-re-cinq-internal/
