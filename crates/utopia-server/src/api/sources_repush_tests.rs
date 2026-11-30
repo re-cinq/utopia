@@ -382,6 +382,59 @@ async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn compact_entity_keys_remain_representable_in_the_legacy_index() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("wide-key", &[("visited", "Oslo")]), "created").await?;
+    let (chunk, entity): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT h.chunk_id, h.entity_id FROM pushed_entity_memos h
+         JOIN chunks c ON c.id = h.chunk_id WHERE c.document_id = $1 LIMIT 1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let mut tx = f.pool.begin().await?;
+    sqlx::query("UPDATE pushed_memo_storage SET compact_writes = true WHERE singleton")
+        .execute(&mut *tx)
+        .await?;
+    let page: i32 = sqlx::query_scalar("SELECT current_setting('block_size')::int")
+        .fetch_one(&mut *tx)
+        .await?;
+    let compressible = "a".repeat(page as usize);
+    sqlx::query("SELECT remember_pushed_entity($1, $2, $3)")
+        .bind(chunk)
+        .bind(&compressible)
+        .bind(entity)
+        .execute(&mut *tx)
+        .await?;
+    let stored: Uuid = sqlx::query_scalar(
+        "SELECT entity_id FROM pushed_entity_handles WHERE chunk_id = $1 AND key = $2",
+    )
+    .bind(chunk)
+    .bind(&compressible)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(stored, entity);
+    let error = sqlx::query(
+        "SELECT remember_pushed_entity($1,
+            (SELECT string_agg(md5(i::text), '' ORDER BY i) FROM generate_series(1,$2) i), $3)",
+    )
+    .bind(chunk)
+    .bind(page / 32)
+    .bind(entity)
+    .execute(&mut *tx)
+    .await
+    .expect_err("an uncompressible page-sized key exceeds the original index limit");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("54000")
+    );
+    tx.rollback().await?;
+    f.cleanup().await
+}
+
+#[tokio::test]
 async fn concurrent_memo_purges_release_the_same_keys_in_either_order() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
@@ -444,6 +497,160 @@ async fn concurrent_memo_purges_release_the_same_keys_in_either_order() -> anyho
             .fetch_one(&f.pool)
             .await?;
     assert_eq!(remaining, 0);
+    f.cleanup().await
+}
+
+async fn wait_for_memo_lock(pool: &sqlx::PgPool, waiter: i32, holder: i32) -> anyhow::Result<()> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+                .bind(waiter)
+                .bind(holder)
+                .fetch_one(pool)
+                .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_and_a_purge_lock_shared_memo_keys_in_the_same_order() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("key-order", &[("visited", "Oslo")]), "created").await?;
+    let (chunk, fact): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, m.fact_id FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id = c.id
+         WHERE c.document_id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let a = format!("a-{doc}");
+    let b = format!("b-{doc}");
+    // Seed the dictionary in reverse lexical order, exactly as independent imports can.
+    for (offset, key) in [(1, &b), (2, &a)] {
+        sqlx::query("INSERT INTO compact_pushed_statement_writes VALUES ($1, $2, intern_pushed_memo_key($3), $4)")
+            .bind(chunk).bind(offset).bind(key).bind(fact).execute(&f.pool).await?;
+    }
+    let store = "SELECT remember_pushed_statement($1, $2, $3, $4)";
+    let mut writer = f.pool.begin().await?;
+    let original_flag: bool = sqlx::query_scalar(
+        "SELECT compact_writes FROM pushed_memo_storage WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut *writer)
+    .await?;
+    sqlx::query("UPDATE pushed_memo_storage SET compact_writes = true WHERE singleton")
+        .execute(&mut *writer)
+        .await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    sqlx::query(store)
+        .bind(chunk)
+        .bind(3)
+        .bind(&a)
+        .bind(fact)
+        .execute(&mut *writer)
+        .await?;
+
+    let mut purge = f.pool.begin().await?;
+    let purge_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *purge)
+        .await?;
+    sqlx::query(
+        "DELETE FROM compact_pushed_statement_writes WHERE chunk_id = $1 AND ord IN (1, 2)",
+    )
+    .bind(chunk)
+    .execute(&mut *purge)
+    .await?;
+    let pruning = tokio::spawn(purge.commit());
+    wait_for_memo_lock(&f.pool, purge_pid, writer_pid).await?;
+    // A purge in numeric ID order now holds B and waits for A; the next write deadlocks.
+    sqlx::query(store)
+        .bind(chunk)
+        .bind(4)
+        .bind(&b)
+        .bind(fact)
+        .execute(&mut *writer)
+        .await?;
+    sqlx::query("UPDATE pushed_memo_storage SET compact_writes = $1 WHERE singleton")
+        .bind(original_flag)
+        .execute(&mut *writer)
+        .await?;
+    writer.commit().await?;
+    pruning.await??;
+    let remaining: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT ord, key FROM pushed_statement_memos WHERE chunk_id = $1 AND ord > 0 ORDER BY ord",
+    )
+    .bind(chunk)
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(remaining, vec![(3, a), (4, b)]);
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_deleted_chunk_rejects_a_compact_write_without_blocking_its_purge() -> anyhow::Result<()>
+{
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(
+        &f,
+        &item("purged-parent", &[("visited", "Oslo")]),
+        "created",
+    )
+    .await?;
+    let (chunk, fact): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, m.fact_id FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id = c.id
+         WHERE c.document_id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let key = format!("purged-{doc}");
+    sqlx::query("INSERT INTO compact_pushed_statement_writes VALUES ($1, 1, intern_pushed_memo_key($2), $3)")
+        .bind(chunk).bind(&key).bind(fact).execute(&f.pool).await?;
+    let mut purge = f.pool.begin().await?;
+    let purge_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *purge)
+        .await?;
+    sqlx::query("DELETE FROM chunks WHERE id = $1")
+        .bind(chunk)
+        .execute(&mut *purge)
+        .await?;
+
+    let mut writer = f.pool.begin().await?;
+    sqlx::query("UPDATE pushed_memo_storage SET compact_writes = true WHERE singleton")
+        .execute(&mut *writer)
+        .await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    let writing = tokio::spawn(async move {
+        let result = sqlx::query("SELECT remember_pushed_statement($1, 2, $2, $3)")
+            .bind(chunk)
+            .bind(key)
+            .bind(fact)
+            .execute(&mut *writer)
+            .await;
+        writer.rollback().await?;
+        result
+    });
+    wait_for_memo_lock(&f.pool, writer_pid, purge_pid).await?;
+    purge.commit().await?;
+    let error = writing.await?.expect_err("storage requires a live chunk");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23503")
+    );
     f.cleanup().await
 }
 

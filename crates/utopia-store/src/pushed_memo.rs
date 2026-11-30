@@ -124,6 +124,14 @@ pub async fn carry_over(
     let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
     let mut tx = pool.begin().await?;
     sqlx::query(
+        "SELECT lock_pushed_statement_parents($1, $2)
+         FROM pushed_memo_storage WHERE singleton AND compact_writes",
+    )
+    .bind(chunk_id)
+    .bind(&fact_ids)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
                                     doc_version, quote_start, quote_end)
          SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id, c.doc_version,

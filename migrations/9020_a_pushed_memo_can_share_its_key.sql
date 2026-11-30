@@ -101,10 +101,13 @@ LANGUAGE plpgsql AS $$
 DECLARE
     queued_key bigint;
 BEGIN
-    -- Other deferred events for this transaction find an empty queue.
+    -- Match carry_over's UTF-8 byte order. Key IDs reflect insertion order,
+    -- which can be the reverse of the order used by a concurrent import.
     FOR queued_key IN
-        SELECT key_id FROM pushed_memo_prune_queue
-        WHERE transaction_id = NEW.transaction_id ORDER BY key_id
+        SELECT q.key_id FROM pushed_memo_prune_queue q
+        JOIN pushed_memo_keys k ON k.id = q.key_id
+        WHERE q.transaction_id = NEW.transaction_id
+        ORDER BY convert_to(k.key, 'UTF8'), q.key_id
     LOOP
         PERFORM prune_pushed_memo_key(queued_key);
     END LOOP;
@@ -126,6 +129,16 @@ CREATE CONSTRAINT TRIGGER prune_queued_pushed_memo_keys
 AFTER INSERT ON pushed_memo_prune_queue DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW EXECUTE FUNCTION prune_queued_pushed_memo_keys();
 
+-- A cascading purge locks the referenced rows before pruning dictionary keys.
+-- An import that will write several statements locks its entire parent set first.
+CREATE OR REPLACE FUNCTION lock_pushed_statement_parents(memo_chunk uuid, memo_facts uuid[])
+RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM 1 FROM chunks WHERE id = memo_chunk FOR KEY SHARE;
+    PERFORM 1 FROM facts WHERE id = ANY(memo_facts) ORDER BY id FOR KEY SHARE;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION remember_pushed_statement(
     memo_chunk uuid, memo_ord int, memo_key text, memo_fact uuid
 ) RETURNS void LANGUAGE plpgsql AS $$
@@ -138,6 +151,7 @@ BEGIN
     END IF;
 
     IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+        PERFORM lock_pushed_statement_parents(memo_chunk, ARRAY[memo_fact]);
         compact_key := intern_pushed_memo_key(memo_key);
         INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
         VALUES (memo_chunk, memo_ord, compact_key, memo_fact)
@@ -166,7 +180,13 @@ BEGIN
     THEN RETURN;
     END IF;
 
-    IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+    -- Keep wide keys subject to the original (chunk_id, key) B-tree constraint.
+    -- The legacy index can accept some long, compressible strings. Let it decide
+    -- for these keys so every compact reference can still be expanded on rollback.
+    IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton)
+       AND octet_length(memo_key) <= current_setting('block_size')::int / 8 THEN
+        PERFORM 1 FROM chunks WHERE id = memo_chunk FOR KEY SHARE;
+        PERFORM 1 FROM entities WHERE id = memo_entity FOR KEY SHARE;
         INSERT INTO compact_pushed_entity_handles (chunk_id, key_id, entity_id)
         VALUES (memo_chunk, intern_pushed_memo_key(memo_key), memo_entity)
         ON CONFLICT (chunk_id, key_id) DO NOTHING;

@@ -32,6 +32,11 @@ writes, turn them off and keep the read support for both formats until compact
 rows have been expanded into the original tables and validated with import
 workers stopped.
 
+Entity keys larger than one eighth of a PostgreSQL page still go through the
+original table. Its index can store long compressible text and rejects text
+that cannot fit. Compact mode therefore preserves the same input and rollback
+behavior for wide keys. Statement keys have no legacy text-index limit.
+
 Recovering space from the existing mappings requires a separate, batched
 backfill and physical space reclamation plan. Deleting the last mapping also
 deletes the unused dictionary key, including when a document or graph is purged.
