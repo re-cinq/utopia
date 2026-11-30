@@ -53,6 +53,15 @@ spec:
             matchLabels: { cnpg.io/cluster: utopia-db }
       ports:
         - { protocol: TCP, port: 5432 }
+    {{- range .Values.network.allowTo }}
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ .namespace }} }
+          podSelector:
+            matchLabels: {{ toJson .podLabels }}
+      ports:
+        - { protocol: TCP, port: {{ .port }} }
+    {{- end }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
