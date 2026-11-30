@@ -101,3 +101,78 @@ async fn a_pushed_item_closes_only_the_facts_its_new_version_alone_stopped_stati
     .await?;
     run
 }
+
+/// The two answers that close nothing: an item whose new version still states everything has no
+/// candidate at all, and an item whose only dropped fact starts after its last evidence was
+/// superseded has one that cannot be closed and is counted for a person.
+#[tokio::test]
+async fn an_item_with_nothing_to_close_reports_none_and_one_it_cannot_close_reports_it_skipped(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let [org, ws, kb, class, ada, port, source] = std::array::from_fn(|_| Uuid::now_v7());
+    let [settled, late_doc, settled_old, settled_fresh, late_old, late_fresh] =
+        std::array::from_fn(|_| Uuid::now_v7());
+    let [kept, late] = std::array::from_fn(|_| Uuid::now_v7());
+    let run = async {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES ('{org}','nothing-to-close');
+             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','nothing-to-close');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','nothing-to-close');
+             INSERT INTO entity_types(id,kb_id,key,label) VALUES ('{class}','{kb}','thing','Thing');
+             INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES
+                  ('{ada}','{kb}','{class}','Ada'), ('{port}','{kb}','{class}','Port Ellen');
+             INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','statements','mirror');
+             INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES
+                  ('{settled}','{kb}','a.md','sha-a','{source}'),
+                  ('{late_doc}','{kb}','b.md','sha-b','{source}');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text,doc_version,superseded_at,extracted_at) VALUES
+                  ('{settled_old}','{kb}','{settled}',0,'v1','1','2025-06-01T12:34:56Z','2025-06-01T12:00:00Z'),
+                  ('{settled_fresh}','{kb}','{settled}',1,'v2','2',NULL,'2025-06-01T12:40:00Z'),
+                  ('{late_old}','{kb}','{late_doc}',0,'v1','1','2025-06-01T12:34:56Z','2025-06-01T12:00:00Z'),
+                  ('{late_fresh}','{kb}','{late_doc}',1,'v2','2',NULL,'2025-06-01T12:40:00Z');
+             INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase,confidence) VALUES
+                  ('{kept}','{kb}','{ada}','{port}','open','is based in',0.9);
+             INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase,confidence,
+                                valid_from,valid_from_precision) VALUES
+                  ('{late}','{kb}','{ada}','{port}','open','moved to',0.9,
+                   '2025-07-01T00:00:00Z','day');
+             INSERT INTO fact_evidence (fact_id,chunk_id,document_id,quote) VALUES
+                  ('{kept}','{settled_old}','{settled}','q'), ('{kept}','{settled_fresh}','{settled}','q'),
+                  ('{late}','{late_old}','{late_doc}','q');"
+        ))
+        .execute(&pool)
+        .await?;
+
+        let nothing = unconfirmed::close_of_document(&pool, kb, settled).await?;
+        assert_eq!(
+            (nothing.closed, nothing.skipped, nothing.remaining),
+            (0, 0, 0)
+        );
+        let unclosable = unconfirmed::close_of_document(&pool, kb, late_doc).await?;
+        assert_eq!(
+            (unclosable.closed, unclosable.skipped, unclosable.remaining),
+            (0, 1, 0),
+            "a fact that starts after its evidence ended is left for a person, and counted"
+        );
+        let untouched: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM facts WHERE kb_id = $1 AND invalidated_at IS NULL AND valid_to IS NULL",
+        )
+        .bind(kb)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(untouched, 2);
+        anyhow::Ok(())
+    }
+    .await;
+    sqlx::raw_sql(&format!(
+        "DELETE FROM jobs WHERE payload->>'kb_id' = '{kb}';
+         DELETE FROM knowledge_bases WHERE id = '{kb}';
+         DELETE FROM organizations WHERE id = '{org}';"
+    ))
+    .execute(&pool)
+    .await?;
+    run
+}
