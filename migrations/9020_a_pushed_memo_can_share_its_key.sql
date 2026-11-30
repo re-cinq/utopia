@@ -52,7 +52,9 @@ UNION ALL
 SELECT h.chunk_id, k.key, h.entity_id
 FROM compact_pushed_entity_handles h JOIN pushed_memo_keys k ON k.id = h.key_id;
 
-CREATE OR REPLACE FUNCTION intern_pushed_memo_key(memo_key text) RETURNS bigint
+CREATE OR REPLACE FUNCTION find_or_add_pushed_memo_key(
+    memo_key text, OUT key_id bigint, OUT created boolean
+)
 LANGUAGE plpgsql AS $$
 DECLARE
     key_digest bytea := sha256(convert_to(memo_key, 'UTF8'));
@@ -62,15 +64,23 @@ BEGIN
         SELECT * INTO existing FROM pushed_memo_keys WHERE digest = key_digest FOR KEY SHARE;
         EXIT WHEN FOUND;
         INSERT INTO pushed_memo_keys (digest, key) VALUES (key_digest, memo_key)
-        ON CONFLICT (digest) DO NOTHING;
+        ON CONFLICT (digest) DO NOTHING RETURNING id INTO key_id;
+        IF FOUND THEN
+            created := true;
+            RETURN;
+        END IF;
         -- READ COMMITTED sees the winning insertion on the next statement.
     END LOOP;
     IF convert_to(existing.key, 'UTF8') <> convert_to(memo_key, 'UTF8') THEN
         RAISE EXCEPTION 'pushed memo key digest collision';
     END IF;
-    RETURN existing.id;
+    key_id := existing.id;
+    created := false;
 END;
 $$;
+
+CREATE OR REPLACE FUNCTION intern_pushed_memo_key(memo_key text) RETURNS bigint
+LANGUAGE sql AS $$ SELECT key_id FROM find_or_add_pushed_memo_key(memo_key) $$;
 
 CREATE OR REPLACE FUNCTION prune_pushed_memo_key(memo_key_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
@@ -144,6 +154,7 @@ CREATE OR REPLACE FUNCTION remember_pushed_statement(
 ) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     compact_key bigint;
+    created_key boolean;
 BEGIN
     IF EXISTS (SELECT 1 FROM pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
         OR EXISTS (SELECT 1 FROM compact_pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
@@ -152,11 +163,13 @@ BEGIN
 
     IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
         PERFORM lock_pushed_statement_parents(memo_chunk, ARRAY[memo_fact]);
-        compact_key := intern_pushed_memo_key(memo_key);
+        SELECT key_id, created INTO compact_key, created_key FROM find_or_add_pushed_memo_key(memo_key);
         INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
         VALUES (memo_chunk, memo_ord, compact_key, memo_fact)
         ON CONFLICT (chunk_id, ord) DO NOTHING;
-        IF NOT FOUND THEN
+        -- Retry losers can share an existing key lock. Trying to prune that
+        -- key would make them upgrade their compatible locks against each other.
+        IF NOT FOUND AND created_key THEN
             INSERT INTO pushed_memo_prune_queue VALUES (pg_current_xact_id(), compact_key)
             ON CONFLICT DO NOTHING;
         END IF;

@@ -30,7 +30,9 @@ After applying 9020, a rollback build must still include that migration so
 startup accepts the database's migration history. If there have been compact
 writes, turn them off and keep the read support for both formats until compact
 rows have been expanded into the original tables and validated with import
-workers stopped.
+workers stopped. Allow disk and WAL headroom for both copies during expansion.
+Compare the full tuples in both directions (including multiplicity) before
+removing compact mappings. Disabling compact writes alone does not copy rows.
 
 Entity keys larger than one eighth of a PostgreSQL page still go through the
 original table. Its index can store long compressible text and rejects text

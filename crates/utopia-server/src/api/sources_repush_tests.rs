@@ -220,10 +220,18 @@ async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Re
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    let doc = push_and_extract(&f, &item("memo-layout", &[("visited", "Oslo")]), "created").await?;
+    let doc = push_and_extract(
+        &f,
+        &item("memo-layout", &[("memo layout visit", "Oslo")]),
+        "created",
+    )
+    .await?;
     push_and_extract(
         &f,
-        &item("memo-layout", &[("visited", "Oslo"), ("likes", "Oslo")]),
+        &item(
+            "memo-layout",
+            &[("memo layout visit", "Oslo"), ("likes", "Oslo")],
+        ),
         "updated",
     )
     .await?;
@@ -357,7 +365,11 @@ async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Re
         &f,
         &item(
             "memo-layout",
-            &[("visited", "Oslo"), ("likes", "Oslo"), ("knows", "Oslo")],
+            &[
+                ("memo layout visit", "Oslo"),
+                ("likes", "Oslo"),
+                ("knows", "Oslo"),
+            ],
         ),
         "updated",
     )
@@ -651,6 +663,145 @@ async fn a_deleted_chunk_rejects_a_compact_write_without_blocking_its_purge() ->
         error.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("23503")
     );
+    f.cleanup().await
+}
+
+// Turn on compact writes for a single test connection, leaving other imports alone.
+async fn compact_writer_pool() -> anyhow::Result<sqlx::PgPool> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&utopia_store::test_db::url().expect("fixture has a database"))
+        .await?;
+    sqlx::query(
+        "CREATE TEMP TABLE pushed_memo_storage AS SELECT true AS singleton, true AS compact_writes",
+    )
+    .execute(&pool)
+    .await?;
+    Ok(pool)
+}
+
+#[tokio::test]
+async fn a_repush_retry_copies_evidence_before_locking_the_purged_facts() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let body = item("purged-evidence", &[("visited", "Oslo")]);
+    let doc = push_and_extract(&f, &body, "created").await?;
+    push_and_extract(
+        &f,
+        &item("purged-evidence", &[("visited", "Oslo"), ("left", "Oslo")]),
+        "updated",
+    )
+    .await?;
+    let (chunk, key): (Uuid, String) = sqlx::query_as(
+        "SELECT c.id, m.key FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id = c.id
+         WHERE c.document_id = $1 AND c.superseded_at IS NULL AND m.ord = 0",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let writer = compact_writer_pool().await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer)
+        .await?;
+    let mut purge = f.pool.begin().await?;
+    let purge_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *purge)
+        .await?;
+    // Stop purge_graph just before deleting the facts, while it holds their evidence tuples.
+    sqlx::query(
+        "DELETE FROM fact_evidence WHERE fact_id IN (SELECT id FROM facts WHERE kb_id = $1)",
+    )
+    .bind(f.kb)
+    .execute(&mut *purge)
+    .await?;
+    let retry = tokio::spawn(async move {
+        utopia_store::pushed_memo::carry_over(&writer, doc, chunk, &[key]).await
+    });
+    wait_for_memo_lock(&f.pool, writer_pid, purge_pid).await?;
+    sqlx::query("DELETE FROM facts WHERE kb_id = $1")
+        .bind(f.kb)
+        .execute(&mut *purge)
+        .await?;
+    purge.commit().await?;
+    let Err(utopia_core::AppError::Db(error)) = retry.await? else {
+        anyhow::bail!("the purged fact must reject the retried evidence");
+    };
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23503")
+    );
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn two_losing_retries_do_not_upgrade_a_shared_dictionary_lock() -> anyhow::Result<()> {
+    use std::{sync::Arc, time::Duration};
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("retry-slot", &[("visited", "Oslo")]), "created").await?;
+    let (chunk, fact): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, m.fact_id FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id = c.id
+         WHERE c.document_id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let insert =
+        "INSERT INTO compact_pushed_statement_writes VALUES ($1,$2,intern_pushed_memo_key($3),$4)";
+    let shared = format!("shared-{doc}");
+    sqlx::query(insert)
+        .bind(chunk)
+        .bind(1)
+        .bind(&shared)
+        .bind(fact)
+        .execute(&f.pool)
+        .await?;
+    let mut winner = f.pool.begin().await?;
+    sqlx::query(insert)
+        .bind(chunk)
+        .bind(2)
+        .bind(format!("winner-{doc}"))
+        .bind(fact)
+        .execute(&mut *winner)
+        .await?;
+    let winner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *winner)
+        .await?;
+    let together = Arc::new(tokio::sync::Barrier::new(2));
+    let mut retries = Vec::new();
+    for _ in 0..2 {
+        let pool = compact_writer_pool().await?;
+        let mut retry = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *retry)
+            .await?;
+        let key = shared.clone();
+        let together = Arc::clone(&together);
+        retries.push(tokio::spawn(async move {
+            sqlx::query("SELECT remember_pushed_statement($1,2,$2,$3)")
+                .bind(chunk)
+                .bind(key)
+                .bind(fact)
+                .execute(&mut *retry)
+                .await?;
+            tokio::time::timeout(Duration::from_secs(10), together.wait()).await?;
+            retry.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        }));
+        wait_for_memo_lock(&f.pool, pid, winner_pid).await?;
+    }
+    winner.commit().await?;
+    for retry in retries {
+        retry.await??;
+    }
+    let key: String =
+        sqlx::query_scalar("SELECT key FROM pushed_statement_memos WHERE chunk_id=$1 AND ord=2")
+            .bind(chunk)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(key, format!("winner-{doc}"));
     f.cleanup().await
 }
 
