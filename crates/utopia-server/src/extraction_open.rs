@@ -1300,7 +1300,11 @@ pub(crate) async fn run_open(
                     chunk.id,
                     &PushedRaw::parse(&chunk.text).statements,
                 )
-                .await?,
+                .await
+                .map_err(|err| match err {
+                    utopia_core::AppError::Other(reason) => reason,
+                    other => other.into(),
+                })?,
                 entities: utopia_store::pushed_memo::carried_entities(pool, document_id, chunk.id)
                     .await?,
             }

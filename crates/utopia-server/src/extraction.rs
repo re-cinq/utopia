@@ -181,6 +181,7 @@ pub async fn extract_document(
 ) -> anyhow::Result<()> {
     match run(state, document_id, proposer).await {
         Ok(()) => Ok(()),
+        Err(e) if utopia_core::is_deferred(&e).is_some() => Err(e),
         Err(e) => {
             // The reason is stored with the status: an error that only goes to the log is no error at all
             let _ = utopia_store::documents::set_graph_failed(

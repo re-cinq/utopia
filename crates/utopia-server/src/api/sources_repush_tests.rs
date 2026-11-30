@@ -812,18 +812,14 @@ async fn a_graph_rebuild_and_a_compact_multi_fact_repush_take_turns() -> anyhow:
     };
     let pairs = [("visited", "Oslo"), ("left", "Oslo")];
     let doc = push_and_extract(&f, &item("rebuild-batch", &pairs), "created").await?;
-    let next = [pairs[0], pairs[1], ("returned to", "Oslo")];
-    push_and_extract(&f, &item("rebuild-batch", &next), "updated").await?;
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT c.id, m.key FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id=c.id
-         WHERE c.document_id=$1 AND c.superseded_at IS NULL AND m.ord < 2 ORDER BY m.ord",
-    )
-    .bind(doc)
-    .fetch_all(&f.pool)
-    .await?;
-    assert_eq!(rows.len(), 2);
-    let chunk = rows[0].0;
-    let keys: Vec<_> = rows.into_iter().map(|(_, key)| key).collect();
+    let next = item(
+        "rebuild-batch",
+        &[pairs[0], pairs[1], ("returned to", "Oslo")],
+    );
+    let (status, reply) = f.push(f.source, &f.token, &next).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["action"], "updated");
+    crate::pipeline::process_document(&f.state, doc).await?;
 
     let mut blocker = f.pool.begin().await?;
     sqlx::query("SELECT id FROM facts WHERE kb_id=$1 ORDER BY id DESC LIMIT 1 FOR UPDATE")
@@ -842,29 +838,92 @@ async fn a_graph_rebuild_and_a_compact_multi_fact_repush_take_turns() -> anyhow:
         tokio::spawn(async move { utopia_store::graph::purge_graph(&reset, kb).await });
     wait_for_memo_lock(&f.pool, reset_pid, blocker_pid).await?;
 
+    let mut extracting = f.state.clone();
+    extracting.pool = compact_writer_pool().await?;
+    let extract = || crate::extraction::extract_document(&extracting, doc, Proposer::default());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), extract())
+        .await?
+        .expect_err("an active graph rebuild should defer extraction");
+    assert_eq!(
+        utopia_core::is_deferred(&error),
+        Some(std::time::Duration::from_secs(10))
+    );
+
+    // Use the writer's single connection while the rebuild is still blocked.
+    let (status, reason): (String, Option<String>) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query_as("SELECT graph_status, graph_error FROM documents WHERE id=$1")
+            .bind(doc)
+            .fetch_one(&extracting.pool),
+    )
+    .await??;
+    assert_ne!(status, "failed");
+    assert!(reason.is_none());
+
+    blocker.rollback().await?;
+    assert!(rebuilding.await??.1 >= 2);
+    tokio::time::timeout(std::time::Duration::from_secs(10), extract()).await??;
+    let (status, count): (String, i64) = sqlx::query_as(
+        "SELECT d.graph_status, (SELECT count(*) FROM chunks c
+         JOIN compact_pushed_statement_writes m ON m.chunk_id=c.id
+         WHERE c.document_id=d.id AND c.superseded_at IS NULL AND c.extracted_at IS NOT NULL)
+         FROM documents d WHERE d.id=$1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!((status.as_str(), count), ("done", 3));
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_retry_restores_a_mapping_deleted_by_an_overlapping_transaction() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc =
+        push_and_extract(&f, &item("removed-memo", &[("visited", "Oslo")]), "created").await?;
+    let (chunk, fact): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, m.fact_id FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id=c.id
+         WHERE c.document_id=$1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let key = format!("removed-{doc}");
+    sqlx::query("INSERT INTO pushed_statement_writes VALUES ($1,10,$2,$3)")
+        .bind(chunk)
+        .bind(&key)
+        .bind(fact)
+        .execute(&f.pool)
+        .await?;
+    let mut deleting = f.pool.begin().await?;
+    let deleting_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *deleting)
+        .await?;
+    sqlx::query("DELETE FROM pushed_statement_writes WHERE chunk_id=$1 AND ord=10")
+        .bind(chunk)
+        .execute(&mut *deleting)
+        .await?;
+
     let writer = compact_writer_pool().await?;
     let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&writer)
         .await?;
-    let retry = tokio::spawn(async move {
-        utopia_store::pushed_memo::carry_over(&writer, doc, chunk, &keys).await
+    let original = key.clone();
+    let saving = tokio::spawn(async move {
+        utopia_store::pushed_memo::remember(&writer, chunk, 10, &original, fact).await
     });
-    wait_for_memo_lock(&f.pool, writer_pid, reset_pid).await?;
-    let lock_kind: String =
-        sqlx::query_scalar("SELECT wait_event FROM pg_stat_activity WHERE pid=$1")
-            .bind(writer_pid)
-            .fetch_one(&f.pool)
-            .await?;
-    assert_eq!(lock_kind, "advisory");
-    blocker.rollback().await?;
-    assert!(rebuilding.await??.1 >= 2);
-    let Err(utopia_core::AppError::Db(error)) = retry.await? else {
-        anyhow::bail!("the previous facts were removed by the rebuild");
-    };
-    assert_eq!(
-        error.as_database_error().and_then(|e| e.code()).as_deref(),
-        Some("23503")
-    );
+    wait_for_memo_lock(&f.pool, writer_pid, deleting_pid).await?;
+    deleting.commit().await?;
+    saving.await??;
+    let saved: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT key, fact_id FROM pushed_statement_memos WHERE chunk_id=$1 AND ord=10",
+    )
+    .bind(chunk)
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(saved, vec![(key, fact)]);
     f.cleanup().await
 }
 

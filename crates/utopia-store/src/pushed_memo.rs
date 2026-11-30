@@ -93,6 +93,19 @@ pub async fn carry_over(
     let Some(previous) = previous_chunk(pool, document_id, chunk_id).await? else {
         return Ok(HashMap::new());
     };
+    // Read candidate facts only after the rebuild lock. A completed rebuild
+    // may have removed facts belonging to the previous chunk.
+    let mut tx = pool.begin().await?;
+    let graph_available: Option<bool> =
+        sqlx::query_scalar("SELECT lock_pushed_memo_graph(kb_id, false) FROM chunks WHERE id = $1")
+            .bind(chunk_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if graph_available == Some(false) {
+        tx.rollback().await?;
+        let delay = utopia_core::Deferred::new(std::time::Duration::from_secs(10));
+        return Err(anyhow::anyhow!("knowledge base graph is being rebuilt").context(delay).into());
+    }
     let remembered: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT w.key, w.fact_id FROM pushed_statement_memos w
          JOIN facts f ON f.id = w.fact_id
@@ -100,7 +113,7 @@ pub async fn carry_over(
          ORDER BY w.ord",
     )
     .bind(previous)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let mut available: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
     for (key, fact_id) in &remembered {
@@ -116,17 +129,13 @@ pub async fn carry_over(
         }
     }
     if reused.is_empty() {
+        tx.commit().await?;
         return Ok(HashMap::new());
     }
     // Concurrent re-pushes may intern several shared keys in one transaction.
     // Use a common lock order while keeping each statement's original ordinal.
     reused.sort_unstable_by(|left, right| left.1.cmp(right.1).then(left.0.cmp(&right.0)));
     let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT lock_pushed_memo_graph(kb_id, false) FROM chunks WHERE id = $1")
-        .bind(chunk_id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
                                     doc_version, quote_start, quote_end)

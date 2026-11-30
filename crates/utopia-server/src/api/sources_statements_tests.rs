@@ -253,10 +253,22 @@ impl Fixture {
     }
 
     pub(super) async fn cleanup(self) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        // Jobs name their owner in JSON, so cascading the fixture's organization
+        // alone leaves work for the next test's real worker.
+        sqlx::query(
+            "DELETE FROM jobs WHERE payload->>'kb_id' = $1::uuid::text
+             OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $1)
+             OR payload->>'source_id' IN (SELECT id::text FROM sources WHERE kb_id = $1)",
+        )
+        .bind(self.kb)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM organizations WHERE id = $1")
             .bind(self.org)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         self.pool.close().await;
         Ok(())
     }

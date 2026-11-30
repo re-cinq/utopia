@@ -168,15 +168,16 @@ FOR EACH ROW EXECUTE FUNCTION prune_queued_pushed_memo_keys();
 -- A graph rebuild can delete many facts in heap order. Separate it from
 -- compact multi-fact imports in the same knowledge base, before either writes.
 CREATE OR REPLACE FUNCTION lock_pushed_memo_graph(memo_kb uuid, rebuilding boolean)
-RETURNS void LANGUAGE plpgsql AS $$
+RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
     lock_id bigint := hashtextextended('utopia:pushed-memo-graph:' || memo_kb::text, 0);
 BEGIN
     IF rebuilding THEN
         PERFORM pg_advisory_xact_lock(lock_id);
     ELSIF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
-        PERFORM pg_advisory_xact_lock_shared(lock_id);
+        RETURN pg_try_advisory_xact_lock_shared(lock_id);
     END IF;
+    RETURN true;
 END;
 $$;
 
@@ -195,12 +196,18 @@ DECLARE
     compact_key bigint;
     created_key boolean;
 BEGIN
-    IF EXISTS (SELECT 1 FROM pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
-        OR EXISTS (SELECT 1 FROM compact_pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
+    -- A purge can have deleted the visible tuple in an uncommitted transaction.
+    -- Wait for its outcome before treating the mapping as already stored.
+    IF EXISTS (SELECT 1 FROM compact_pushed_statement_writes
+               WHERE chunk_id = memo_chunk AND ord = memo_ord FOR KEY SHARE)
     THEN RETURN;
     END IF;
 
     IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+        IF EXISTS (SELECT 1 FROM pushed_statement_writes
+                   WHERE chunk_id = memo_chunk AND ord = memo_ord FOR KEY SHARE) THEN
+            RETURN;
+        END IF;
         PERFORM lock_pushed_statement_parents(memo_chunk, ARRAY[memo_fact]);
         SELECT key_id, created INTO compact_key, created_key FROM find_or_add_pushed_memo_key(memo_key);
         INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
@@ -223,10 +230,10 @@ CREATE OR REPLACE FUNCTION remember_pushed_entity(
     memo_chunk uuid, memo_key text, memo_entity uuid
 ) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pushed_entity_handles WHERE chunk_id = memo_chunk AND key = memo_key)
-        OR EXISTS (
+    IF EXISTS (
             SELECT 1 FROM compact_pushed_entity_handles h JOIN pushed_memo_keys k ON k.id = h.key_id
             WHERE h.chunk_id = memo_chunk AND k.digest = sha256(convert_to(memo_key, 'UTF8')) AND k.key = memo_key
+            FOR KEY SHARE OF h
         )
     THEN RETURN;
     END IF;
@@ -236,6 +243,10 @@ BEGIN
     -- for these keys so every compact reference can still be expanded on rollback.
     IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton)
        AND octet_length(memo_key) <= current_setting('block_size')::int / 8 THEN
+        IF EXISTS (SELECT 1 FROM pushed_entity_handles
+                   WHERE chunk_id = memo_chunk AND key = memo_key FOR KEY SHARE) THEN
+            RETURN;
+        END IF;
         PERFORM 1 FROM chunks WHERE id = memo_chunk FOR KEY SHARE;
         PERFORM 1 FROM entities WHERE id = memo_entity FOR KEY SHARE;
         INSERT INTO compact_pushed_entity_handles (chunk_id, key_id, entity_id)
