@@ -105,21 +105,26 @@ fn job_rows_read(node: &serde_json::Value) -> u64 {
 }
 
 /// Rows the plan read from `relation`, counting what filters threw away, over all loops.
+/// Counts are read as numbers with a fraction too: PostgreSQL 18 reports per-loop rows that way.
 fn rows_read(node: &serde_json::Value, relation: &str) -> u64 {
+    plan_rows(node, relation).round() as u64
+}
+
+fn plan_rows(node: &serde_json::Value, relation: &str) -> f64 {
     let own_rows = if node["Relation Name"].as_str() == Some(relation) {
         ["Actual Rows", "Rows Removed by Filter"]
             .iter()
-            .map(|field| node[*field].as_u64().unwrap_or(0))
-            .sum::<u64>()
-            * node["Actual Loops"].as_u64().unwrap_or(0)
+            .map(|field| node[*field].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+            * node["Actual Loops"].as_f64().unwrap_or(0.0)
     } else {
-        0
+        0.0
     };
     own_rows
-        + node["Plans"].as_array().map_or(0, |children| {
+        + node["Plans"].as_array().map_or(0.0, |children| {
             children
                 .iter()
-                .map(|child| rows_read(child, relation))
+                .map(|child| plan_rows(child, relation))
                 .sum()
         })
 }
