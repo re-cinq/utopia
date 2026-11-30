@@ -49,6 +49,14 @@ database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
   image: ghcr.io/cloudnative-pg/postgresql:16-bookworm
   size: 160Gi
+  # On 2026-11-30 one bulk insert into fact_evidence wrote 64 GB of WAL in 40 minutes and filled the
+  # volume: 97% of it was full-page images, because a checkpoint came about every 30 seconds
+  # (max_wal_size 1GB) and each one makes the next write to a page log the whole page. Fewer
+  # checkpoints and compressed page images cut that volume; all three reload without a restart.
+  parameters:
+    wal_compression: lz4
+    max_wal_size: 8GB
+    checkpoint_timeout: 15min
   backup:
     objectStore:
       destinationPath: gs://utopia-db-backups-re-cinq-internal/
@@ -59,7 +67,8 @@ database:
         jobs: 2
       wal:
         compression: gzip
-        maxParallel: 2
+        # Two at a time archived about 12 MB/s while the database wrote 25 to 37 MB/s.
+        maxParallel: 8
     serviceAccount: utopia-db-backup@re-cinq-internal.iam.gserviceaccount.com
     serverName: utopia-db-internal
   # Migration from n8n-cluster: born from its utopia-db primary, exposed on
