@@ -181,6 +181,14 @@ jobs:
             --show-only templates/deployment.yaml | grep -A6 '^          resources:')
           expected=$'          resources:\n            limits:\n              cpu: "2"\n              memory: 8Gi\n            requests:\n              cpu: 500m\n              memory: 2Gi'
           [ "$resources" = "$expected" ] || { echo "$resources"; exit 1; }
+      - name: The internal cluster provisions 160Gi of database storage
+        run: |
+          size=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
+            --show-only templates/database.yaml | ruby -ryaml -e 'puts YAML.safe_load(STDIN.read).dig("spec", "storage", "size")')
+          if [ "$size" != "160Gi" ]; then
+            echo "Expected utopia-db storage to be 160Gi, got ${size:-<missing>}"
+            exit 1
+          fi
 
   web:
     runs-on: ubuntu-latest
