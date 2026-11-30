@@ -722,17 +722,22 @@ async fn persist_outcome(
             .bind(target.document_id)
             .fetch_optional(&mut *tx)
             .await?;
+        // With two running extractions for this revision, the newer one owns the retry.
+        // Enqueue allocates their job ids under this same document lock.
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM documents d
                WHERE d.id=$1 AND d.extract_epoch=$2 AND d.graph_status='extracting'
                  AND d.deleted_at IS NULL AND d.purged_at IS NULL
                  AND (SELECT coalesce(max(v.version), 1) FROM document_versions v WHERE v.document_id=d.id)=$3)
              AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind IN ('extract_document', 'extract_statements')
-               AND status='queued' AND payload->>'document_id'=$1::uuid::text)",
+               AND status='queued' AND payload->>'document_id'=$1::uuid::text)
+             AND NOT EXISTS (SELECT 1 FROM jobs WHERE id > $4 AND status='running'
+               AND kind IN ('extract_document', 'extract_statements') AND payload->>'document_id'=$1::uuid::text)",
         )
         .bind(target.document_id)
         .bind(target.epoch)
         .bind(target.version)
+        .bind(job.id)
         .fetch_one(&mut *tx)
         .await?;
         if !current {
@@ -1137,6 +1142,10 @@ pub async fn run_worker<M, F, Fut>(
 #[cfg(test)]
 #[path = "jobs_writeback_tests.rs"]
 mod writeback_tests;
+
+#[cfg(test)]
+#[path = "jobs_deferred_replacement_tests.rs"]
+mod deferred_replacement_tests;
 
 #[cfg(test)]
 #[path = "jobs_claim_tests.rs"]

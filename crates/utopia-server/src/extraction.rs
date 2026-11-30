@@ -386,8 +386,20 @@ async fn run(state: &AppState, document_id: Uuid, proposer: Proposer) -> anyhow:
     };
 
     // Ownership token: re-extraction bumps the epoch, and the task detects it has been taken over (see the chunk loop in `run_open`)
-    let my_epoch = utopia_store::documents::extract_epoch(&state.pool, document_id).await?;
-    utopia_store::documents::set_graph_status(&state.pool, document_id, "extracting").await?;
+    let my_epoch = if pushed {
+        match utopia_store::documents::start_pushed_extraction(&state.pool, &doc).await? {
+            Some((epoch, true)) => epoch,
+            Some((_, false)) => {
+                state.emit_document(doc.kb_id, document_id);
+                return Ok(());
+            }
+            None => return Ok(()),
+        }
+    } else {
+        let epoch = utopia_store::documents::extract_epoch(&state.pool, document_id).await?;
+        utopia_store::documents::set_graph_status(&state.pool, document_id, "extracting").await?;
+        epoch
+    };
     state.emit_document(doc.kb_id, document_id);
     let await_nod = utopia_store::memory::is_memory_document(&state.pool, document_id).await?;
     let result = crate::extraction_open::run_open(

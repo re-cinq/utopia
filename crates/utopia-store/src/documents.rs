@@ -1902,6 +1902,32 @@ pub async fn set_graph_status(pool: &PgPool, id: Uuid, status: &str) -> AppResul
     Ok(())
 }
 
+/// Start only on the current, processed statement input. A queued retry can outlive a re-push.
+/// Legacy documents with directly stored chunks can still be pending and have no version rows.
+pub async fn start_pushed_extraction(
+    pool: &PgPool,
+    doc: &Document,
+) -> AppResult<Option<(i32, bool)>> {
+    Ok(sqlx::query_as(
+        "UPDATE documents d
+            SET graph_status = CASE WHEN s.config->'extract' = 'false'::jsonb THEN 'skipped' ELSE 'extracting' END,
+                graph_error = NULL, updated_at = now()
+           FROM sources s
+          WHERE d.id=$1 AND d.sha256=$2 AND d.source_id=$3 AND s.id=d.source_id AND s.kind='statements'
+            AND d.deleted_at IS NULL AND d.purged_at IS NULL AND d.graph_status<>'skipped'
+            AND (d.status='ready' OR (d.status='pending' AND NOT EXISTS
+                (SELECT 1 FROM document_versions v WHERE v.document_id=d.id)))
+            AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.document_id=d.id AND c.superseded_at IS NULL
+                AND c.doc_version<>(SELECT coalesce(max(v.version),1) FROM document_versions v WHERE v.document_id=d.id))
+          RETURNING d.extract_epoch, d.graph_status='extracting'",
+    )
+    .bind(doc.id)
+    .bind(&doc.sha256)
+    .bind(doc.source_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// Chunks of this document that do not yet have an embedding (id + text).
 pub async fn chunks_pending_embedding(
     pool: &PgPool,

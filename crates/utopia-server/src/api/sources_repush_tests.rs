@@ -1226,6 +1226,91 @@ async fn an_exhausted_rebuild_wait_fails_only_its_current_document_revision() ->
 }
 
 #[tokio::test]
+async fn a_deferred_extraction_cannot_restart_a_failed_or_skipped_repush() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let mut worker = f.state.clone();
+    worker.pool = compact_writer_pool().await?;
+    for skip in [false, true] {
+        let key = if skip {
+            "replaced-skip"
+        } else {
+            "replaced-fail"
+        };
+        let doc = push_and_extract(&f, &item(key, &[("visited", "Oslo")]), "created").await?;
+        let v2 = item(key, &[("visited", "Oslo"), ("left", "Oslo")]);
+        assert_eq!(
+            f.push(f.source, &f.token, &v2).await?.1["action"],
+            "updated"
+        );
+        crate::pipeline::process_document(&f.state, doc).await?;
+        let old = claim_waiting_extraction(&f.pool, doc, 0, 1).await?;
+        let mut rebuilding = f.pool.begin().await?;
+        sqlx::query("SELECT lock_pushed_memo_graph($1, true)")
+            .bind(f.kb)
+            .execute(&mut *rebuilding)
+            .await?;
+        let err = crate::dispatch(&worker, &old)
+            .await
+            .expect_err("V2 must wait for the rebuild");
+        assert!(utopia_core::is_deferred(&err).is_some());
+        utopia_store::jobs::mark_failed(&f.pool, &old, &err).await?;
+        rebuilding.rollback().await?;
+
+        let v3 = item(key, &[("returned to", "Oslo")]);
+        assert_eq!(
+            f.push(f.source, &f.token, &v3).await?.1["action"],
+            "updated"
+        );
+        if skip {
+            sqlx::query("UPDATE sources SET config=config || jsonb_build_object('extract', false) WHERE id=$1")
+                .bind(f.source).execute(&f.pool).await?;
+            crate::pipeline::process_document(&f.state, doc).await?;
+        } else {
+            let current = documents::get(&f.pool, doc).await?;
+            f.state.blob.delete(&current.sha256).await?;
+            assert!(crate::pipeline::process_document(&f.state, doc)
+                .await
+                .is_err());
+        }
+        let before = documents::get(&f.pool, doc).await?;
+        assert_eq!(
+            (before.status.as_str(), before.graph_status.as_str()),
+            if skip {
+                ("ready", "skipped")
+            } else {
+                ("failed", "none")
+            }
+        );
+        let retry = claim_waiting_extraction(&f.pool, doc, 0, 1).await?;
+        assert_eq!(retry.id, old.id);
+        let mut events = worker.events.subscribe();
+        crate::dispatch(&worker, &retry).await?;
+        let after = documents::get(&f.pool, doc).await?;
+        assert_eq!(
+            (
+                after.status,
+                after.graph_status,
+                after.error,
+                after.graph_error
+            ),
+            (
+                before.status,
+                before.graph_status,
+                before.error,
+                before.graph_error
+            )
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+    f.cleanup().await
+}
+
+#[tokio::test]
 async fn a_repush_keeps_the_time_of_a_statement_it_did_not_change() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
