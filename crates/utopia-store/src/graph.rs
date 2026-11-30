@@ -2363,6 +2363,10 @@ pub async fn fact_evidence(
 /// Returns (number of entities deleted, number of facts deleted).
 pub async fn purge_graph(pool: &PgPool, kb_id: Uuid) -> AppResult<(i64, i64)> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_pushed_memo_graph($1, true)")
+        .bind(kb_id)
+        .execute(&mut *tx)
+        .await?;
     let (entity_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM entities WHERE kb_id = $1")
         .bind(kb_id)
         .fetch_one(&mut *tx)

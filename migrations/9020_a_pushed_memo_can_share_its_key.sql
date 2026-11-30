@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS pushed_memo_prune_queue (
     PRIMARY KEY (transaction_id, key_id)
 );
 
+-- Schedule one deferred drain per transaction, regardless of its number of keys.
+CREATE TABLE IF NOT EXISTS pushed_memo_prune_batches (
+    transaction_id xid8 PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS compact_pushed_statement_writes (
     chunk_id uuid NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
     ord int NOT NULL,
@@ -93,6 +98,25 @@ BEGIN
         WHERE k.id = memo_key_id
           AND NOT EXISTS (SELECT 1 FROM compact_pushed_statement_writes WHERE key_id = k.id)
           AND NOT EXISTS (SELECT 1 FROM compact_pushed_entity_handles WHERE key_id = k.id);
+        IF NOT FOUND THEN
+            -- Publish a row version even when another reference still exists.
+            -- A concurrent fixed-snapshot purge must retry on 40001 instead of
+            -- overlooking our deletion when it checks the last reference.
+            UPDATE pushed_memo_keys SET digest = digest WHERE id = memo_key_id;
+        END IF;
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION enqueue_pushed_memo_prune(memo_key_id bigint) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    current_tx xid8 := pg_current_xact_id();
+BEGIN
+    INSERT INTO pushed_memo_prune_queue VALUES (current_tx, memo_key_id)
+    ON CONFLICT DO NOTHING;
+    IF FOUND THEN
+        INSERT INTO pushed_memo_prune_batches VALUES (current_tx) ON CONFLICT DO NOTHING;
     END IF;
 END;
 $$;
@@ -100,8 +124,7 @@ $$;
 CREATE OR REPLACE FUNCTION queue_unused_pushed_memo_key() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO pushed_memo_prune_queue VALUES (pg_current_xact_id(), OLD.key_id)
-    ON CONFLICT DO NOTHING;
+    PERFORM enqueue_pushed_memo_prune(OLD.key_id);
     RETURN NULL;
 END;
 $$;
@@ -122,6 +145,7 @@ BEGIN
         PERFORM prune_pushed_memo_key(queued_key);
     END LOOP;
     DELETE FROM pushed_memo_prune_queue WHERE transaction_id = NEW.transaction_id;
+    DELETE FROM pushed_memo_prune_batches WHERE transaction_id = NEW.transaction_id;
     RETURN NULL;
 END;
 $$;
@@ -134,13 +158,28 @@ CREATE OR REPLACE TRIGGER queue_unused_pushed_memo_key
 AFTER DELETE ON compact_pushed_entity_handles
 FOR EACH ROW EXECUTE FUNCTION queue_unused_pushed_memo_key();
 
-DROP TRIGGER IF EXISTS prune_queued_pushed_memo_keys ON pushed_memo_prune_queue;
+DROP TRIGGER IF EXISTS prune_queued_pushed_memo_keys ON pushed_memo_prune_batches;
 CREATE CONSTRAINT TRIGGER prune_queued_pushed_memo_keys
-AFTER INSERT ON pushed_memo_prune_queue DEFERRABLE INITIALLY DEFERRED
+AFTER INSERT ON pushed_memo_prune_batches DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW EXECUTE FUNCTION prune_queued_pushed_memo_keys();
 
 -- A cascading purge locks the referenced rows before pruning dictionary keys.
 -- An import that will write several statements locks its entire parent set first.
+-- A graph rebuild can delete many facts in heap order. Separate it from
+-- compact multi-fact imports in the same knowledge base, before either writes.
+CREATE OR REPLACE FUNCTION lock_pushed_memo_graph(memo_kb uuid, rebuilding boolean)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    lock_id bigint := hashtextextended('utopia:pushed-memo-graph:' || memo_kb::text, 0);
+BEGIN
+    IF rebuilding THEN
+        PERFORM pg_advisory_xact_lock(lock_id);
+    ELSIF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+        PERFORM pg_advisory_xact_lock_shared(lock_id);
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION lock_pushed_statement_parents(memo_chunk uuid, memo_facts uuid[])
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -170,8 +209,7 @@ BEGIN
         -- Retry losers can share an existing key lock. Trying to prune that
         -- key would make them upgrade their compatible locks against each other.
         IF NOT FOUND AND created_key THEN
-            INSERT INTO pushed_memo_prune_queue VALUES (pg_current_xact_id(), compact_key)
-            ON CONFLICT DO NOTHING;
+            PERFORM enqueue_pushed_memo_prune(compact_key);
         END IF;
     ELSE
         INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)

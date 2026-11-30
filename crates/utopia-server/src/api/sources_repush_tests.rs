@@ -805,6 +805,69 @@ async fn two_losing_retries_do_not_upgrade_a_shared_dictionary_lock() -> anyhow:
     f.cleanup().await
 }
 
+#[tokio::test]
+async fn a_graph_rebuild_and_a_compact_multi_fact_repush_take_turns() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let pairs = [("visited", "Oslo"), ("left", "Oslo")];
+    let doc = push_and_extract(&f, &item("rebuild-batch", &pairs), "created").await?;
+    let next = [pairs[0], pairs[1], ("returned to", "Oslo")];
+    push_and_extract(&f, &item("rebuild-batch", &next), "updated").await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT c.id, m.key FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id=c.id
+         WHERE c.document_id=$1 AND c.superseded_at IS NULL AND m.ord < 2 ORDER BY m.ord",
+    )
+    .bind(doc)
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(rows.len(), 2);
+    let chunk = rows[0].0;
+    let keys: Vec<_> = rows.into_iter().map(|(_, key)| key).collect();
+
+    let mut blocker = f.pool.begin().await?;
+    sqlx::query("SELECT id FROM facts WHERE kb_id=$1 ORDER BY id DESC LIMIT 1 FOR UPDATE")
+        .bind(f.kb)
+        .execute(&mut *blocker)
+        .await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let reset = compact_writer_pool().await?;
+    let reset_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&reset)
+        .await?;
+    let kb = f.kb;
+    let rebuilding =
+        tokio::spawn(async move { utopia_store::graph::purge_graph(&reset, kb).await });
+    wait_for_memo_lock(&f.pool, reset_pid, blocker_pid).await?;
+
+    let writer = compact_writer_pool().await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer)
+        .await?;
+    let retry = tokio::spawn(async move {
+        utopia_store::pushed_memo::carry_over(&writer, doc, chunk, &keys).await
+    });
+    wait_for_memo_lock(&f.pool, writer_pid, reset_pid).await?;
+    let lock_kind: String =
+        sqlx::query_scalar("SELECT wait_event FROM pg_stat_activity WHERE pid=$1")
+            .bind(writer_pid)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(lock_kind, "advisory");
+    blocker.rollback().await?;
+    assert!(rebuilding.await??.1 >= 2);
+    let Err(utopia_core::AppError::Db(error)) = retry.await? else {
+        anyhow::bail!("the previous facts were removed by the rebuild");
+    };
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23503")
+    );
+    f.cleanup().await
+}
+
 /// `item` with one unnamed (described) place the statements can point at
 fn item_with_harbour(external_id: &str, statements: &[(&str, &str)]) -> Value {
     let mut body = item(external_id, statements);
@@ -847,6 +910,74 @@ async fn a_repush_keeps_the_fact_of_a_statement_it_did_not_change() -> anyhow::R
         (second_fact, is_live, evidence_on_new_chunk),
         (first_fact, true, 1)
     );
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn fixed_snapshot_purges_release_the_last_shared_key_after_retry() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("snapshot", &[("visited", "Oslo")]), "created").await?;
+    let (chunk, fact): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT c.id, m.fact_id FROM chunks c JOIN pushed_statement_memos m ON m.chunk_id = c.id
+         WHERE c.document_id = $1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?;
+    let repeatable = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+    let delete = "DELETE FROM compact_pushed_statement_writes WHERE key_id = $1 AND ord = $2";
+    for first_level in [repeatable, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"] {
+        let id: i64 = sqlx::query_scalar("SELECT intern_pushed_memo_key($1)")
+            .bind(format!("purge-{doc}-{first_level}"))
+            .fetch_one(&f.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
+             VALUES ($1, 1, $2, $3), ($1, 2, $2, $3)",
+        )
+        .bind(chunk)
+        .bind(id)
+        .bind(fact)
+        .execute(&f.pool)
+        .await?;
+
+        let mut first = f.pool.begin().await?;
+        let mut second = f.pool.begin().await?;
+        sqlx::query(first_level).execute(&mut *first).await?;
+        sqlx::query(repeatable).execute(&mut *second).await?;
+        for (tx, ord) in [(&mut first, 1), (&mut second, 2)] {
+            let removed = sqlx::query(delete)
+                .bind(id)
+                .bind(ord)
+                .execute(&mut **tx)
+                .await?;
+            assert_eq!(removed.rows_affected(), 1);
+        }
+        // Both deletes have a snapshot that still sees the other reference.
+        first.commit().await?;
+        if let Err(error) = second.commit().await {
+            if error.as_database_error().and_then(|e| e.code()).as_deref() != Some("40001") {
+                return Err(error.into());
+            }
+            let retried = sqlx::query(delete)
+                .bind(id)
+                .bind(2)
+                .execute(&f.pool)
+                .await?;
+            assert_eq!(retried.rows_affected(), 1);
+        }
+        let remains: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pushed_memo_keys WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&f.pool)
+                .await?;
+        assert!(
+            !remains,
+            "the last reference was deleted but key {id} remains"
+        );
+    }
     f.cleanup().await
 }
 

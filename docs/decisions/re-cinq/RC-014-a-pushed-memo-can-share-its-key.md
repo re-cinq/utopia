@@ -30,7 +30,7 @@ After applying 9020, a rollback build must still include that migration so
 startup accepts the database's migration history. If there have been compact
 writes, turn them off and keep the read support for both formats until compact
 rows have been expanded into the original tables and validated with import
-workers stopped. Allow disk and WAL headroom for both copies during expansion.
+workers and purges stopped. Allow disk and WAL headroom for both copies during expansion.
 Compare the full tuples in both directions (including multiplicity) before
 removing compact mappings. Disabling compact writes alone does not copy rows.
 
@@ -42,3 +42,6 @@ behavior for wide keys. Statement keys have no legacy text-index limit.
 Recovering space from the existing mappings requires a separate, batched
 backfill and physical space reclamation plan. Deleting the last mapping also
 deletes the unused dictionary key, including when a document or graph is purged.
+The purge checks its accumulated keys once per transaction. Under PostgreSQL's
+fixed-snapshot isolation, concurrent purges may receive a serialization failure
+and must retry the whole transaction.

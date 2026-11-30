@@ -120,9 +120,13 @@ pub async fn carry_over(
     }
     // Concurrent re-pushes may intern several shared keys in one transaction.
     // Use a common lock order while keeping each statement's original ordinal.
-    reused.sort_unstable_by(|left, right| left.1.cmp(right.1));
+    reused.sort_unstable_by(|left, right| left.1.cmp(right.1).then(left.0.cmp(&right.0)));
     let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_pushed_memo_graph(kb_id, false) FROM chunks WHERE id = $1")
+        .bind(chunk_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
                                     doc_version, quote_start, quote_end)
