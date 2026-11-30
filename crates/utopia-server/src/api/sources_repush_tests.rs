@@ -381,6 +381,72 @@ async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Re
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_memo_purges_release_the_same_keys_in_either_order() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let body = item(
+        "memo-purge",
+        &[("covers memo purge", "Oslo"), ("tests memo purge", "Oslo")],
+    );
+    let left = push_and_extract(&f, &body, "created").await?;
+    let mut other = body.clone();
+    other["external_id"] = json!("memo-purge-peer");
+    let right = push_and_extract(&f, &other, "created").await?;
+
+    let mut chunks = Vec::new();
+    for doc in [left, right] {
+        let chunk: Uuid = sqlx::query_scalar("SELECT id FROM chunks WHERE document_id = $1")
+            .bind(doc)
+            .fetch_one(&f.pool)
+            .await?;
+        sqlx::query(
+            "WITH moved AS (
+                DELETE FROM pushed_statement_writes WHERE chunk_id = $1 RETURNING *
+             )
+             INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
+             SELECT chunk_id, ord, intern_pushed_memo_key(key), fact_id FROM moved",
+        )
+        .bind(chunk)
+        .execute(&f.pool)
+        .await?;
+        chunks.push(chunk);
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT key_id FROM compact_pushed_statement_writes WHERE chunk_id = $1 ORDER BY ord",
+    )
+    .bind(chunks[0])
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(ids.len(), 2);
+
+    let mut first = f.pool.begin().await?;
+    let mut second = f.pool.begin().await?;
+    for (tx, chunk, orders) in [
+        (&mut first, chunks[0], [0, 1]),
+        (&mut second, chunks[1], [1, 0]),
+    ] {
+        for ord in orders {
+            sqlx::query(
+                "DELETE FROM compact_pushed_statement_writes WHERE chunk_id = $1 AND ord = $2",
+            )
+            .bind(chunk)
+            .bind(ord)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    tokio::try_join!(first.commit(), second.commit())?;
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pushed_memo_keys WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_one(&f.pool)
+            .await?;
+    assert_eq!(remaining, 0);
+    f.cleanup().await
+}
+
 /// `item` with one unnamed (described) place the statements can point at
 fn item_with_harbour(external_id: &str, statements: &[(&str, &str)]) -> Value {
     let mut body = item(external_id, statements);

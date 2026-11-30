@@ -11,6 +11,12 @@ CREATE TABLE IF NOT EXISTS pushed_memo_keys (
     key text NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pushed_memo_prune_queue (
+    transaction_id xid8 NOT NULL,
+    key_id bigint NOT NULL,
+    PRIMARY KEY (transaction_id, key_id)
+);
+
 CREATE TABLE IF NOT EXISTS compact_pushed_statement_writes (
     chunk_id uuid NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
     ord int NOT NULL,
@@ -81,23 +87,44 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION delete_unused_pushed_memo_key() RETURNS trigger
+CREATE OR REPLACE FUNCTION queue_unused_pushed_memo_key() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    PERFORM prune_pushed_memo_key(OLD.key_id);
+    INSERT INTO pushed_memo_prune_queue VALUES (pg_current_xact_id(), OLD.key_id)
+    ON CONFLICT DO NOTHING;
     RETURN NULL;
 END;
 $$;
 
-DROP TRIGGER IF EXISTS delete_unused_pushed_memo_key ON compact_pushed_statement_writes;
-CREATE CONSTRAINT TRIGGER delete_unused_pushed_memo_key
-AFTER DELETE ON compact_pushed_statement_writes DEFERRABLE INITIALLY DEFERRED
-FOR EACH ROW EXECUTE FUNCTION delete_unused_pushed_memo_key();
+CREATE OR REPLACE FUNCTION prune_queued_pushed_memo_keys() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    queued_key bigint;
+BEGIN
+    -- Other deferred events for this transaction find an empty queue.
+    FOR queued_key IN
+        SELECT key_id FROM pushed_memo_prune_queue
+        WHERE transaction_id = NEW.transaction_id ORDER BY key_id
+    LOOP
+        PERFORM prune_pushed_memo_key(queued_key);
+    END LOOP;
+    DELETE FROM pushed_memo_prune_queue WHERE transaction_id = NEW.transaction_id;
+    RETURN NULL;
+END;
+$$;
 
-DROP TRIGGER IF EXISTS delete_unused_pushed_memo_key ON compact_pushed_entity_handles;
-CREATE CONSTRAINT TRIGGER delete_unused_pushed_memo_key
-AFTER DELETE ON compact_pushed_entity_handles DEFERRABLE INITIALLY DEFERRED
-FOR EACH ROW EXECUTE FUNCTION delete_unused_pushed_memo_key();
+CREATE OR REPLACE TRIGGER queue_unused_pushed_memo_key
+AFTER DELETE ON compact_pushed_statement_writes
+FOR EACH ROW EXECUTE FUNCTION queue_unused_pushed_memo_key();
+
+CREATE OR REPLACE TRIGGER queue_unused_pushed_memo_key
+AFTER DELETE ON compact_pushed_entity_handles
+FOR EACH ROW EXECUTE FUNCTION queue_unused_pushed_memo_key();
+
+DROP TRIGGER IF EXISTS prune_queued_pushed_memo_keys ON pushed_memo_prune_queue;
+CREATE CONSTRAINT TRIGGER prune_queued_pushed_memo_keys
+AFTER INSERT ON pushed_memo_prune_queue DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION prune_queued_pushed_memo_keys();
 
 CREATE OR REPLACE FUNCTION remember_pushed_statement(
     memo_chunk uuid, memo_ord int, memo_key text, memo_fact uuid
@@ -116,7 +143,8 @@ BEGIN
         VALUES (memo_chunk, memo_ord, compact_key, memo_fact)
         ON CONFLICT (chunk_id, ord) DO NOTHING;
         IF NOT FOUND THEN
-            PERFORM prune_pushed_memo_key(compact_key);
+            INSERT INTO pushed_memo_prune_queue VALUES (pg_current_xact_id(), compact_key)
+            ON CONFLICT DO NOTHING;
         END IF;
     ELSE
         INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
