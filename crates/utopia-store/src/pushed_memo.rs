@@ -15,16 +15,13 @@ pub async fn remember(
     key: &str,
     fact_id: Uuid,
 ) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
-         VALUES ($1, $2, $3, $4) ON CONFLICT (chunk_id, ord) DO NOTHING",
-    )
-    .bind(chunk_id)
-    .bind(ord)
-    .bind(key)
-    .bind(fact_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("SELECT remember_pushed_statement($1, $2, $3, $4)")
+        .bind(chunk_id)
+        .bind(ord)
+        .bind(key)
+        .bind(fact_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -35,15 +32,12 @@ pub async fn remember_entity(
     key: &str,
     entity_id: Uuid,
 ) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO pushed_entity_handles (chunk_id, key, entity_id)
-         VALUES ($1, $2, $3) ON CONFLICT (chunk_id, key) DO NOTHING",
-    )
-    .bind(chunk_id)
-    .bind(key)
-    .bind(entity_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("SELECT remember_pushed_entity($1, $2, $3)")
+        .bind(chunk_id)
+        .bind(key)
+        .bind(entity_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -57,7 +51,8 @@ async fn previous_chunk(
         "SELECT c.id FROM chunks c
          WHERE c.document_id = $1 AND c.id <> $2
            AND c.superseded_at IS NOT NULL AND c.extracted_at IS NOT NULL
-           AND EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = c.id)
+           AND (EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = c.id)
+                OR EXISTS (SELECT 1 FROM compact_pushed_statement_writes w WHERE w.chunk_id = c.id))
          ORDER BY c.superseded_at DESC LIMIT 1",
     )
     .bind(document_id)
@@ -76,7 +71,7 @@ pub async fn carried_entities(
         return Ok(HashMap::new());
     };
     let remembered: Vec<(String, Uuid)> = sqlx::query_as(
-        "SELECT h.key, h.entity_id FROM pushed_entity_handles h
+        "SELECT h.key, h.entity_id FROM pushed_entity_memos h
          JOIN entities e ON e.id = h.entity_id
          WHERE h.chunk_id = $1 AND e.merged_into IS NULL",
     )
@@ -99,7 +94,7 @@ pub async fn carry_over(
         return Ok(HashMap::new());
     };
     let remembered: Vec<(String, Uuid)> = sqlx::query_as(
-        "SELECT w.key, w.fact_id FROM pushed_statement_writes w
+        "SELECT w.key, w.fact_id FROM pushed_statement_memos w
          JOIN facts f ON f.id = w.fact_id
          WHERE w.chunk_id = $1 AND f.invalidated_at IS NULL
          ORDER BY w.ord",
@@ -123,6 +118,9 @@ pub async fn carry_over(
     if reused.is_empty() {
         return Ok(HashMap::new());
     }
+    // Concurrent re-pushes may intern several shared keys in one transaction.
+    // Use a common lock order while keeping each statement's original ordinal.
+    reused.sort_unstable_by(|left, right| left.1.cmp(right.1));
     let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -151,16 +149,13 @@ pub async fn carry_over(
     .execute(&mut *tx)
     .await?;
     for (raw_index, key, fact_id) in &reused {
-        sqlx::query(
-            "INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
-             VALUES ($1, $2, $3, $4) ON CONFLICT (chunk_id, ord) DO NOTHING",
-        )
-        .bind(chunk_id)
-        .bind(*raw_index as i32)
-        .bind(*key)
-        .bind(fact_id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("SELECT remember_pushed_statement($1, $2, $3, $4)")
+            .bind(chunk_id)
+            .bind(*raw_index as i32)
+            .bind(*key)
+            .bind(fact_id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(reused

@@ -51,7 +51,7 @@ async fn standing(
 /// The fact the live version of `doc` remembers for the statement with this memo key
 async fn remembered_fact(f: &Fixture, doc: Uuid, key: &str) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(
-        "SELECT w.fact_id FROM pushed_statement_writes w
+        "SELECT w.fact_id FROM pushed_statement_memos w
          JOIN chunks c ON c.id = w.chunk_id
          WHERE c.document_id = $1 AND c.superseded_at IS NULL AND w.key = $2",
     )
@@ -64,7 +64,7 @@ async fn remembered_fact(f: &Fixture, doc: Uuid, key: &str) -> anyhow::Result<Uu
 /// The entity the live version of `doc` remembers for the name with this memo key
 async fn remembered_entity(f: &Fixture, doc: Uuid, key: &str) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(
-        "SELECT h.entity_id FROM pushed_entity_handles h
+        "SELECT h.entity_id FROM pushed_entity_memos h
          JOIN chunks c ON c.id = h.chunk_id
          WHERE c.document_id = $1 AND c.superseded_at IS NULL AND h.key = $2",
     )
@@ -152,7 +152,7 @@ async fn an_extracted_item_remembers_the_fact_of_each_statement() -> anyhow::Res
 
     let rows: Vec<(i32, String, String)> = sqlx::query_as(
         "SELECT w.ord, w.key, f.phrase
-         FROM pushed_statement_writes w
+         FROM pushed_statement_memos w
          JOIN chunks c ON c.id = w.chunk_id
          JOIN facts f ON f.id = w.fact_id
          WHERE c.document_id = $1 AND c.superseded_at IS NULL AND f.invalidated_at IS NULL
@@ -189,7 +189,7 @@ async fn an_extracted_item_remembers_the_entity_of_each_name() -> anyhow::Result
 
     let mut rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT h.key, e.canonical_name
-         FROM pushed_entity_handles h
+         FROM pushed_entity_memos h
          JOIN chunks c ON c.id = h.chunk_id
          JOIN entities e ON e.id = h.entity_id
          WHERE c.document_id = $1 AND c.superseded_at IS NULL",
@@ -212,6 +212,82 @@ async fn an_extracted_item_remembers_the_entity_of_each_name() -> anyhow::Result
         .collect();
     expected.sort();
     assert_eq!(rows, expected);
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn compact_memos_share_keys_and_keep_each_versions_mapping() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let doc = push_and_extract(&f, &item("memo-layout", &[("visited", "Oslo")]), "created").await?;
+    push_and_extract(
+        &f,
+        &item("memo-layout", &[("visited", "Oslo"), ("likes", "Oslo")]),
+        "updated",
+    )
+    .await?;
+    let mut tx = f.pool.begin().await?;
+    sqlx::query("UPDATE pushed_memo_storage SET compact_writes = true WHERE singleton")
+        .execute(&mut *tx)
+        .await?;
+
+    let statements: Vec<(Uuid, i32, String, Uuid)> = sqlx::query_as(
+        "SELECT w.chunk_id, w.ord, w.key, w.fact_id FROM pushed_statement_memos w
+         JOIN chunks c ON c.id = w.chunk_id WHERE c.document_id = $1
+         ORDER BY c.doc_version, w.ord",
+    )
+    .bind(doc)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(statements.len(), 3);
+    assert_eq!(statements[0].2, statements[1].2);
+    assert_eq!(statements[0].3, statements[1].3);
+
+    // Leave v1 in the old format and move v2's copies to the new one in this transaction.
+    for (chunk, ord, key, fact) in &statements[1..] {
+        sqlx::query("DELETE FROM pushed_statement_writes WHERE chunk_id = $1 AND ord = $2")
+            .bind(chunk)
+            .bind(ord)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT remember_pushed_statement($1, $2, $3, $4)")
+            .bind(chunk)
+            .bind(ord)
+            .bind(key)
+            .bind(fact)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let (chunk, ord, key, fact) = &statements[1];
+    sqlx::query("SELECT remember_pushed_statement($1, $2, $3, $4)")
+        .bind(chunk)
+        .bind(ord + 2)
+        .bind(key)
+        .bind(fact)
+        .execute(&mut *tx)
+        .await?;
+    let key_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT key_id FROM compact_pushed_statement_writes WHERE chunk_id = $1 ORDER BY ord",
+    )
+    .bind(chunk)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(key_ids.len(), 3);
+    assert_eq!(key_ids[0], key_ids[2]);
+    assert_ne!(key_ids[0], key_ids[1]);
+
+    let mixed: Vec<(Uuid, i32, String, Uuid)> = sqlx::query_as(
+        "SELECT w.chunk_id, w.ord, w.key, w.fact_id FROM pushed_statement_memos w
+         JOIN chunks c ON c.id = w.chunk_id WHERE c.document_id = $1
+         ORDER BY c.doc_version, w.ord",
+    )
+    .bind(doc)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(&mixed[..3], statements.as_slice());
+    assert_eq!(mixed[3], (*chunk, ord + 2, key.clone(), *fact));
+    tx.rollback().await?;
     f.cleanup().await
 }
 

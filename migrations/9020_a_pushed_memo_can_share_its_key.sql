@@ -1,0 +1,106 @@
+-- Keep compact writes opt-in until all import workers can read both formats.
+CREATE TABLE IF NOT EXISTS pushed_memo_storage (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    compact_writes boolean NOT NULL DEFAULT false
+);
+INSERT INTO pushed_memo_storage (singleton) VALUES (true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS pushed_memo_keys (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    digest bytea NOT NULL UNIQUE,
+    key text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS compact_pushed_statement_writes (
+    chunk_id uuid NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    ord int NOT NULL,
+    key_id bigint NOT NULL REFERENCES pushed_memo_keys(id),
+    fact_id uuid NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    PRIMARY KEY (chunk_id, ord)
+);
+CREATE INDEX IF NOT EXISTS compact_pushed_statement_writes_fact
+    ON compact_pushed_statement_writes (fact_id);
+
+CREATE TABLE IF NOT EXISTS compact_pushed_entity_handles (
+    chunk_id uuid NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    key_id bigint NOT NULL REFERENCES pushed_memo_keys(id),
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    PRIMARY KEY (chunk_id, key_id)
+);
+
+CREATE OR REPLACE VIEW pushed_statement_memos AS
+SELECT chunk_id, ord, key, fact_id FROM pushed_statement_writes
+UNION ALL
+SELECT w.chunk_id, w.ord, k.key, w.fact_id
+FROM compact_pushed_statement_writes w JOIN pushed_memo_keys k ON k.id = w.key_id;
+
+CREATE OR REPLACE VIEW pushed_entity_memos AS
+SELECT chunk_id, key, entity_id FROM pushed_entity_handles
+UNION ALL
+SELECT h.chunk_id, k.key, h.entity_id
+FROM compact_pushed_entity_handles h JOIN pushed_memo_keys k ON k.id = h.key_id;
+
+CREATE OR REPLACE FUNCTION intern_pushed_memo_key(memo_key text) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE
+    key_digest bytea := sha256(convert_to(memo_key, 'UTF8'));
+    existing pushed_memo_keys%ROWTYPE;
+BEGIN
+    SELECT * INTO existing FROM pushed_memo_keys WHERE digest = key_digest;
+    IF NOT FOUND THEN
+        INSERT INTO pushed_memo_keys (digest, key) VALUES (key_digest, memo_key)
+        ON CONFLICT (digest) DO NOTHING;
+        -- Separate statement so READ COMMITTED can see a concurrent inserter's row.
+        SELECT * INTO STRICT existing FROM pushed_memo_keys WHERE digest = key_digest;
+    END IF;
+    IF convert_to(existing.key, 'UTF8') <> convert_to(memo_key, 'UTF8') THEN
+        RAISE EXCEPTION 'pushed memo key digest collision';
+    END IF;
+    RETURN existing.id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION remember_pushed_statement(
+    memo_chunk uuid, memo_ord int, memo_key text, memo_fact uuid
+) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
+        OR EXISTS (SELECT 1 FROM compact_pushed_statement_writes WHERE chunk_id = memo_chunk AND ord = memo_ord)
+    THEN RETURN;
+    END IF;
+
+    IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+        INSERT INTO compact_pushed_statement_writes (chunk_id, ord, key_id, fact_id)
+        VALUES (memo_chunk, memo_ord, intern_pushed_memo_key(memo_key), memo_fact)
+        ON CONFLICT (chunk_id, ord) DO NOTHING;
+    ELSE
+        INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
+        VALUES (memo_chunk, memo_ord, memo_key, memo_fact)
+        ON CONFLICT (chunk_id, ord) DO NOTHING;
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION remember_pushed_entity(
+    memo_chunk uuid, memo_key text, memo_entity uuid
+) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pushed_entity_handles WHERE chunk_id = memo_chunk AND key = memo_key)
+        OR EXISTS (
+            SELECT 1 FROM compact_pushed_entity_handles h JOIN pushed_memo_keys k ON k.id = h.key_id
+            WHERE h.chunk_id = memo_chunk AND k.digest = sha256(convert_to(memo_key, 'UTF8')) AND k.key = memo_key
+        )
+    THEN RETURN;
+    END IF;
+
+    IF (SELECT compact_writes FROM pushed_memo_storage WHERE singleton) THEN
+        INSERT INTO compact_pushed_entity_handles (chunk_id, key_id, entity_id)
+        VALUES (memo_chunk, intern_pushed_memo_key(memo_key), memo_entity)
+        ON CONFLICT (chunk_id, key_id) DO NOTHING;
+    ELSE
+        INSERT INTO pushed_entity_handles (chunk_id, key, entity_id)
+        VALUES (memo_chunk, memo_key, memo_entity)
+        ON CONFLICT (chunk_id, key) DO NOTHING;
+    END IF;
+END;
+$$;
