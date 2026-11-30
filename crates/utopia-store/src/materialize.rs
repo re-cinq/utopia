@@ -431,44 +431,56 @@ pub(crate) async fn copy_provenance(
             return Ok(copied);
         };
         after = last;
-        copied += sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
-                                        proposed_predicate, quote_start, quote_end)
-             SELECT src.fact_id, e.chunk_id, e.quote, e.document_id, e.doc_version,
-                    e.proposed_predicate, e.quote_start, e.quote_end
-               FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
-                      UNION ALL
-                     SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
-               JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
-               JOIN fact_evidence e ON e.fact_id = src.statement_id
-              WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
-                                 WHERE h.fact_id = src.fact_id AND h.chunk_id = e.chunk_id)
-             ON CONFLICT DO NOTHING",
-        )
-        .persistent(false)
-        .bind(&rows)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-        copied += sqlx::query(
-            "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-             SELECT src.fact_id, q.role, q.value, q.entity_id, q.chunk_id
-               FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
-                      UNION ALL
-                     SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
-               JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
-               JOIN statement_qualifiers q ON q.fact_id = src.statement_id
-              WHERE NOT EXISTS (SELECT 1 FROM statement_qualifiers h
-                                 WHERE h.fact_id = src.fact_id AND h.role = q.role
-                                   AND h.chunk_id = q.chunk_id)
-             ON CONFLICT DO NOTHING",
-        )
-        .persistent(false)
-        .bind(&rows)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
+        copied += copy_batch(tx, &rows).await?;
     }
+}
+
+/// One batch of [`copy_provenance`]: the given typed rows, each checked again to be live, and
+/// every lookup bound to their keys.
+async fn copy_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[Uuid],
+) -> AppResult<u64> {
+    let mut copied = 0;
+    copied += sqlx::query(
+        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
+                                    proposed_predicate, quote_start, quote_end)
+         SELECT src.fact_id, e.chunk_id, e.quote, e.document_id, e.doc_version,
+                e.proposed_predicate, e.quote_start, e.quote_end
+           FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
+                  UNION ALL
+                 SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
+           JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
+           JOIN fact_evidence e ON e.fact_id = src.statement_id
+          WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
+                             WHERE h.fact_id = ANY($1) AND h.fact_id = src.fact_id
+                               AND h.chunk_id = e.chunk_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .persistent(false)
+    .bind(rows)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    copied += sqlx::query(
+        "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+         SELECT src.fact_id, q.role, q.value, q.entity_id, q.chunk_id
+           FROM (SELECT fact_id, statement_id FROM typed_fact_sources WHERE fact_id = ANY($1)
+                  UNION ALL
+                 SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
+           JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
+           JOIN statement_qualifiers q ON q.fact_id = src.statement_id
+          WHERE NOT EXISTS (SELECT 1 FROM statement_qualifiers h
+                             WHERE h.fact_id = ANY($1) AND h.fact_id = src.fact_id AND h.role = q.role
+                               AND h.chunk_id = q.chunk_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .persistent(false)
+    .bind(rows)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(copied)
 }
 
 /// Which typed rows a witness sync touches.

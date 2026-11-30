@@ -1,6 +1,6 @@
 //! A typed row copies its statements' evidence and role words a batch of rows at a time, superseded
 //! chunks included, and a second pass copies nothing twice.
-use super::{copy_provenance, materialize};
+use super::{copy_batch, copy_provenance, materialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -108,7 +108,7 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
         assert_eq!(copy_provenance(&mut tx, kb, 1).await?, 0);
         tx.commit().await?;
 
-        // A row retired after the batch was chosen gets nothing: the copy checks it again
+        // A row retired after its batch was chosen gets nothing: the copy checks it again
         let of_bea = typed.iter().find(|(_, subject)| *subject == bea).unwrap().0;
         sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
             .bind(of_bea)
@@ -119,8 +119,9 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
             .execute(&pool)
             .await?;
         let mut tx = pool.begin().await?;
-        assert_eq!(copy_provenance(&mut tx, kb, 1).await?, 0);
+        assert_eq!(copy_batch(&mut tx, &[of_bea]).await?, 0);
         tx.commit().await?;
+        assert_eq!(copied(of_bea).await?.0, Vec::<Uuid>::new());
         anyhow::Ok(())
     }
     .await;
