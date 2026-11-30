@@ -57,6 +57,9 @@ database:
     wal_compression: lz4
     max_wal_size: 8GB
     checkpoint_timeout: 15min
+    # One recompute of materialize_typed wrote 8 GB of temporary files on 2026-11-30 and, with the WAL
+    # backlog, filled the volume. A query that needs more than this fails on its own instead.
+    temp_file_limit: 4GB
   backup:
     objectStore:
       destinationPath: gs://utopia-db-backups-re-cinq-internal/
