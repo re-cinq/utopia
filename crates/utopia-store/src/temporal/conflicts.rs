@@ -82,11 +82,13 @@ async fn resolve(
     // pair afterwards: a rewrite may have carried this conflict to different rows.
     let timelines = timelines_of(&mut *tx, kb_id, &[old, new], None).await?;
     lock_timelines(&mut tx, kb_id, &timelines).await?;
-    sqlx::query("SELECT id FROM facts WHERE kb_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(kb_id)
-        .bind([old, new])
-        .fetch_all(&mut *tx)
-        .await?;
+    sqlx::query(
+        "SELECT id FROM facts WHERE kb_id = $1 AND id = ANY($2) ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(kb_id)
+    .bind([old, new])
+    .fetch_all(&mut *tx)
+    .await?;
     let current: Option<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT c.old_fact_id, c.new_fact_id FROM fact_conflicts c
          JOIN facts a ON a.id = c.old_fact_id JOIN facts b ON b.id = c.new_fact_id

@@ -304,7 +304,7 @@ async fn load_timeline(
          WHERE f.kb_id = $1 AND {holder_column} = $2 AND f.predicate_id = $3
            AND f.invalidated_at IS NULL
          ORDER BY f.recorded_at
-         FOR UPDATE OF f"
+         FOR NO KEY UPDATE OF f"
     ))
     .bind(kb_id)
     .bind(timeline.holder)
@@ -889,7 +889,7 @@ pub async fn close_superseded<'a>(
     let mut tx = pool.begin().await?;
     let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
         "SELECT valid_from, valid_from_precision FROM facts
-         WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE",
+         WHERE id = $1 AND invalidated_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(fact_id)
     .fetch_optional(&mut *tx)
@@ -978,7 +978,7 @@ pub async fn state_derived_end<'a>(
     };
     let mut tx = pool.begin().await?;
     let derived: Option<bool> = sqlx::query_scalar(
-        "SELECT end_derived FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE",
+        "SELECT end_derived FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(fact_id)
     .fetch_optional(&mut *tx)
@@ -1015,7 +1015,7 @@ pub(crate) async fn mark_end_after_period<'a>(
               WHERE f.id = $1 AND f.invalidated_at IS NULL
                 AND f.valid_to_precision = $2 AND NOT f.end_after_period
                 AND (f.corrected_ends IS NULL OR f.corrected_ends = 'start')
-              FOR UPDATE OF f",
+              FOR NO KEY UPDATE OF f",
         )
         .bind(fact_id)
         .bind(precision)
@@ -1039,9 +1039,10 @@ pub(crate) async fn mark_end_after_period<'a>(
 /// timeline later; `require_open`: change only rows that are still open; `after_period`: the end is the moment just after the period the source stated
 /// (#994).
 ///
-/// First `FOR UPDATE` lock on the old row: of two parallel rewrites, only one sees it still alive, and the other gets `None`,
-/// so they do not each insert a correction row; anyone adding evidence to this row must also wait for it (`graph::add_evidence`), so evidence does not land
-/// on the old row just voided. Conflicts not yet judged move over to the correction row: the problem remains, only this row has a new end
+/// First `FOR NO KEY UPDATE` lock on the old row: of two parallel rewrites, only one sees it still alive, and the other gets `None`,
+/// so they do not each insert a correction row; anyone adding evidence to this row must also wait for it (`graph::add_evidence`, `FOR SHARE`), so evidence does not land
+/// on the old row just voided. Not `FOR UPDATE`: that also waits for every foreign key check on the row, and a recompute copying evidence
+/// onto a whole base holds those for hours (RC-017). A rewrite changes neither `id` nor `kb_id`, so it needs nothing stronger. Conflicts not yet judged move over to the correction row: the problem remains, only this row has a new end
 async fn rewrite_end_tx(
     tx: &mut Transaction<'_, Postgres>,
     fact_id: Uuid,
@@ -1054,7 +1055,7 @@ async fn rewrite_end_tx(
         "SELECT valid_from, predicate_id FROM facts
          WHERE id = $1 AND invalidated_at IS NULL
            AND (NOT $2 OR (valid_to IS NULL AND valid_to_precision IS NULL))
-         FOR UPDATE",
+         FOR NO KEY UPDATE",
     )
     .bind(fact_id)
     .bind(require_open)
@@ -1167,11 +1168,12 @@ pub async fn rehome_tx(
     subject_id: Option<Uuid>,
     object_id: Option<Uuid>,
 ) -> AppResult<Option<Uuid>> {
-    let alive: Option<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE")
-            .bind(fact_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let alive: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(fact_id)
+    .fetch_optional(&mut **tx)
+    .await?;
     if alive.is_none() {
         return Ok(None);
     }
