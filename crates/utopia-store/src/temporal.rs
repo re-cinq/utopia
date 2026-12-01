@@ -916,7 +916,7 @@ pub async fn close_superseded<'a>(
     Ok(corrected)
 }
 
-/// The lock a rewrite takes on its row before it voids it (RC-017).
+/// The lock a rewrite takes on its row before it voids it (RC-018).
 ///
 /// A statement (`open` layer) is locked `FOR NO KEY UPDATE`. A rewrite changes neither `id` nor
 /// `kb_id`, so it needs nothing stronger, and this lock does not wait for the `FOR KEY SHARE` that a

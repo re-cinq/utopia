@@ -1,5 +1,5 @@
 //! Closing a statement does not wait for a transaction that only links or writes evidence onto it
-//! (RC-017).
+//! (RC-018).
 //!
 //! A foreign key check takes `FOR KEY SHARE` on the referenced row. A `materialize` run links its
 //! typed rows to their statements inside one transaction (RC-015), so on a large base it holds that

@@ -1,4 +1,4 @@
-# RC-017 · Closing a statement does not wait for a recompute
+# RC-018 · Closing a statement does not wait for a recompute
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed.
 

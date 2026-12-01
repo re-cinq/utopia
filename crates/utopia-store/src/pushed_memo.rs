@@ -118,7 +118,7 @@ pub async fn carry_over(
     let mut tx = pool.begin().await?;
     // Lock the statements to reuse `FOR SHARE` and keep only those still live: a close in progress
     // locks a statement `FOR NO KEY UPDATE` and no longer waits for this transaction's foreign key
-    // checks (RC-017), so without this the evidence and memo copied here could land on a statement
+    // checks (RC-018), so without this the evidence and memo copied here could land on a statement
     // the close voided meanwhile. `SKIP LOCKED`: a statement another transaction is closing or
     // moving (an entity merge) is not reused rather than waited for, so this never waits while
     // holding another statement's lock. A statement dropped here is written anew by the extraction.
