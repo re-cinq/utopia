@@ -34,14 +34,19 @@ use uuid::Uuid;
 const DATED_AT: &str = "f.attested_from";
 
 /// Whether this row's source includes text described from a picture, projected through the `facts` alias `f` (0040 decision 4).
-/// A typed row has no source of its own; its source is that of the statements that materialized it (0044 slice 2)
+/// A typed row has no source of its own; its source is that of the statements that materialized it (0044 slice 2), or that a rule read it from.
+/// The statements are read directly, not through the copy on the row, so a row whose copy after the recompute has not reached it yet reads the same (RC-019)
 const DESCRIBED: &str = "(EXISTS (SELECT 1 FROM fact_evidence fe
                                     JOIN chunks ch ON ch.id = fe.chunk_id
                                    WHERE fe.fact_id = f.id AND ch.origin = 'described')
                           OR EXISTS (SELECT 1 FROM typed_fact_sources ts
                                        JOIN fact_evidence fe ON fe.fact_id = ts.statement_id
                                        JOIN chunks ch ON ch.id = fe.chunk_id
-                                      WHERE ts.fact_id = f.id AND ch.origin = 'described'))";
+                                      WHERE ts.fact_id = f.id AND ch.origin = 'described')
+                          OR EXISTS (SELECT 1 FROM implied_fact_sources i
+                                       JOIN fact_evidence fe ON fe.fact_id = i.statement_id
+                                       JOIN chunks ch ON ch.id = fe.chunk_id
+                                      WHERE i.fact_id = f.id AND ch.origin = 'described'))";
 
 /// Replace [`DESCRIBED`] with another alias: when reading, find the successor of a row that was closed (#970), the same rows the engine excludes
 pub(crate) fn described_sql(alias: &str) -> String {

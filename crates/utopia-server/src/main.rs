@@ -668,6 +668,10 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     }
                     // The queue card shows status by binding; only once the recompute is done is this decision "landed"
                     st.emit_review(kb_id);
+                    // The recompute committed and was reported above; the copy for the rest of the base did not finish: retry the job for it (RC-019)
+                    if typed.provenance_pending {
+                        anyhow::bail!("provenance copy failed after the recompute committed");
+                    }
                     Ok(())
                 }
                 None => Err(anyhow::anyhow!("typed projection busy").context(

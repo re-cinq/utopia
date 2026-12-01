@@ -31,8 +31,13 @@ lacks after the run commits, one transaction per batch.**
   merged and implied), so they commit, and are reconciled, together with their evidence.
 - After commit and reconciliation, `copy_provenance` walks the base's live typed rows by id, 2,000
   at a time, each batch in its own transaction. A lock is held for one batch.
-- Each batch takes the base's `typed_materialize` advisory lock without waiting. When a recompute
-  holds it, the copy stops; that recompute runs its own copy once it commits.
+- Each batch first waits for the base's `typed_materialize` advisory lock, before it touches a row,
+  so no recompute runs during a batch, and a batch waiting for one holds no row lock. The copy does
+  not stop when another run holds the base: a row it walked past can gain evidence meanwhile, and
+  only a copy that walks the whole base is sure to reach it (Codex round 1).
+- Whether a typed row is described from a picture (`temporal::DESCRIBED`, ADR 0040) is read from
+  the statements behind it, for rows a rule implied too, not from the copy on the row. A row the copy
+  has not reached yet reads the same during reconciliation (Codex round 1).
 
 RC-015 dropped "committing each batch after the recompute" for three reasons. Each is answered by the
 split above:
@@ -44,9 +49,9 @@ split above:
 - *An overlapping run retiring a row before its batch.* A batch holds the base's advisory lock, so no
   recompute runs during it, and it checks every row to be live again (as before).
 - *The run's outcome lost when a batch fails.* The recompute and its reconciliation have committed
-  before the copy starts, and a failed copy does not fail the recompute (it is logged): the job
-  reports the run's outcome as before. A failed or stopped copy keeps what it committed, and the
-  next run copies what is still missing.
+  before the copy starts. A failed copy does not undo them: the job records the run's outcome as
+  before and then fails with `provenance_pending`, so it is retried for the rest (Codex round 1). A
+  copied batch stays copied, and the retry skips what is there.
 
 ## Consequences
 

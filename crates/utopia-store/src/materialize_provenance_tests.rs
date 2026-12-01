@@ -133,8 +133,8 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
 
 /// The copy for the whole base commits batch by batch (RC-019): between two batches nobody waits
 /// to lock a typed row, a chunk or a document it copied evidence onto; while a recompute holds the
-/// base the copy stops and copies nothing; and `materialize` fills in, after commit, a row it did
-/// not write.
+/// base a batch waits for it without holding a row; and `materialize` fills in, after commit, a row
+/// it did not write.
 #[tokio::test]
 async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
@@ -244,17 +244,40 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
         assert_eq!(*checks.lock().unwrap(), vec![String::new(); 3]);
         assert_eq!(evidence_of_typed().await?, 3);
 
-        // While a recompute holds the base, the copy stops without copying or waiting
+        // While a recompute holds the base, a batch waits for it, holding no row lock, and copies
+        // once the recompute is done
         forget().await?;
         let mut recompute = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))")
             .bind(kb.to_string())
             .execute(&mut *recompute)
             .await?;
-        assert_eq!(copy_provenance(&pool, kb, 1).await?, 0);
+        let copy = tokio::spawn({
+            let pool = pool.clone();
+            async move { copy_provenance(&pool, kb, 1).await }
+        });
+        let waiting = || {
+            let pool = pool.clone();
+            async move {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                )
+                .fetch_one(&pool)
+                .await?;
+                anyhow::Ok(n)
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while waiting().await? == 0 {
+            anyhow::ensure!(std::time::Instant::now() < deadline, "the copy never waited");
+            tokio::task::yield_now().await;
+        }
         assert_eq!(evidence_of_typed().await?, 0);
         recompute.rollback().await?;
+        assert_eq!(copy.await??, 3);
+        assert_eq!(evidence_of_typed().await?, 3);
 
+        forget().await?;
         // A recompute that writes no row still fills in, after it commits, the rows it did not write
         materialize(&pool, kb).await?;
         assert_eq!(evidence_of_typed().await?, 3);
@@ -264,6 +287,75 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
     sqlx::raw_sql(&format!(
         "DELETE FROM jobs WHERE payload->>'kb_id' = '{kb}';
          DELETE FROM knowledge_bases WHERE id = '{kb}';
+         DELETE FROM organizations WHERE id = '{org}';"
+    ))
+    .execute(&pool)
+    .await?;
+    run
+}
+
+/// A row a rule implied reads as described from a picture through its rule's statements, before
+/// the copy after the recompute has given it that evidence (RC-019): reconciliation must not let it
+/// close an earlier state on its own.
+#[tokio::test]
+async fn a_rule_row_is_described_before_its_evidence_is_copied() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let [org, ws, kb, person, town, based_in, rule, doc, picture] =
+        std::array::from_fn(|_| Uuid::now_v7());
+    let [ada, port, says, implied] = std::array::from_fn(|_| Uuid::now_v7());
+    let run = async {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES ('{org}','described-rule');
+             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','described-rule');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','described-rule');
+             INSERT INTO entity_types(id,kb_id,key,label,color,shape) VALUES
+                  ('{person}','{kb}','person','person','#7fd0ff','circle'),
+                  ('{town}','{kb}','town','town','#7fd0ff','circle');
+             INSERT INTO relation_types(id,kb_id,key,label,temporal)
+                  VALUES ('{based_in}','{kb}','based_in','based in','state');
+             INSERT INTO entities(id,kb_id,type_id,canonical_name) VALUES
+                  ('{ada}','{kb}','{person}','Ada'), ('{port}','{kb}','{town}','Port Ellen');
+             INSERT INTO implication_rules
+                  (id,kb_id,trigger,phrase,subject_type_id,object_type_id,object_is_value,
+                   conclude_property_id,status,decided_by)
+                  VALUES ('{rule}','{kb}','phrase','moved to','{person}','{town}',false,
+                          '{based_in}','approved','person');
+             INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','map.png','sha-map');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text,origin,origin_model,anchor)
+                  VALUES ('{picture}','{kb}','{doc}',0,'Ada moved to Port Ellen','described','vision',
+                          '{{\"page\":1,\"figure\":1}}');
+             INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase,confidence)
+                  VALUES ('{says}','{kb}','{ada}','{port}','open','moved to',0.9);
+             INSERT INTO fact_evidence(fact_id,chunk_id,document_id,quote)
+                  VALUES ('{says}','{picture}','{doc}','q');
+             INSERT INTO facts(id,kb_id,subject_id,object_id,predicate_id,layer,implied)
+                  VALUES ('{implied}','{kb}','{ada}','{port}','{based_in}','typed',true);
+             INSERT INTO implied_fact_sources(fact_id,rule_id,statement_id)
+                  VALUES ('{implied}','{rule}','{says}');"
+        ))
+        .execute(&pool)
+        .await?;
+        let own: i64 = sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE fact_id = $1")
+            .bind(implied)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(own, 0, "the copy has not reached the row");
+        let described: bool = sqlx::query_scalar(&format!(
+            "SELECT {} FROM facts f WHERE f.id = $1",
+            crate::temporal::described_sql("f")
+        ))
+        .bind(implied)
+        .fetch_one(&pool)
+        .await?;
+        assert!(described);
+        anyhow::Ok(())
+    }
+    .await;
+    sqlx::raw_sql(&format!(
+        "DELETE FROM knowledge_bases WHERE id = '{kb}';
          DELETE FROM organizations WHERE id = '{org}';"
     ))
     .execute(&pool)
