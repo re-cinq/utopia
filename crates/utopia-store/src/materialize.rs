@@ -57,9 +57,22 @@ pub struct Outcome {
     pub corrected: u64,
     /// The number of conflicts reconciliation could not decide and handed to a human
     pub conflicts: u32,
-    /// The copy for the whole base after commit failed: the rows and the outcome above are
-    /// committed, the copy is not done yet. A job retries it (RC-019).
-    pub provenance_pending: bool,
+    /// How the copy for the whole base after commit ended (RC-019). The rows and the outcome above
+    /// are committed however it ended.
+    pub provenance: ProvenanceCopy,
+}
+
+/// How the copy of evidence and role words for the whole base ended, after the recompute
+/// committed (RC-019).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProvenanceCopy {
+    /// Every live typed row of the base was walked
+    #[default]
+    Done,
+    /// Another run held the base, so the copy stopped and gave its connection back: run it again later
+    Busy,
+    /// A batch failed; the batches before it stay copied: run it again
+    Failed,
 }
 
 /// A (statement, binding) pair to materialize, plus what to copy from the statement.
@@ -107,7 +120,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
     let mut outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
-    outcome.provenance_pending = !copy_provenance_after(pool, kb_id).await;
+    outcome.provenance = copy_provenance_after(pool, kb_id).await;
     Ok(outcome)
 }
 
@@ -150,20 +163,21 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
     let mut outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
-    outcome.provenance_pending = !copy_provenance_after(pool, kb_id).await;
+    outcome.provenance = copy_provenance_after(pool, kb_id).await;
     Ok(Some(outcome))
 }
 
-/// The copy for the whole base once the recompute and its reconciliation committed; `false` when
-/// it failed. A failure does not undo the recompute: its rows, their evidence and its outcome are
-/// committed and a copied batch stays copied. The caller reports it as
-/// [`Outcome::provenance_pending`] and the job is retried for the rest (RC-019).
-async fn copy_provenance_after(pool: &PgPool, kb_id: Uuid) -> bool {
+/// The copy for the whole base once the recompute and its reconciliation committed. Neither a busy
+/// base nor a failure undoes the recompute: its rows, their evidence and its outcome are committed
+/// and a copied batch stays copied. The caller reports how it ended
+/// ([`Outcome::provenance`]) and the copy is run again until it walks the whole base (RC-019).
+async fn copy_provenance_after(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
     match copy_provenance(pool, kb_id, PROVENANCE_BATCH).await {
-        Ok(_) => true,
+        Ok(Some(_)) => ProvenanceCopy::Done,
+        Ok(None) => ProvenanceCopy::Busy,
         Err(e) => {
             tracing::warn!(%kb_id, error = %e, "provenance copy failed after the recompute committed");
-            false
+            ProvenanceCopy::Failed
         }
     }
 }
@@ -406,7 +420,7 @@ async fn materialize_in_tx(
             implied,
             corrected: 0,
             conflicts: 0,
-            provenance_pending: false,
+            provenance: ProvenanceCopy::Done,
         },
         written,
     ))
@@ -442,12 +456,16 @@ async fn copy_written(
 /// re-pushing a document) waited for the whole run, the pool filled up and the queue stopped
 /// (2026-12-01, twice). A batch now commits on its own, so a lock is held for one batch.
 ///
-/// Each batch first waits for the base's `typed_materialize` lock, before it touches a row, so no
-/// recompute runs during a batch and a batch waiting for one holds no row lock. A copy does not stop
-/// when another run holds the base: a row it walked past may get evidence later, and only a copy
-/// that walks the whole base is sure to reach it. A copied row stays copied, so a failed copy loses
-/// nothing, and the next run skips what is there.
-pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> AppResult<u64> {
+/// Each batch first tries the base's `typed_materialize` lock, before it touches a row, so no
+/// recompute runs during a batch. When another run holds the base, the copy stops at once and
+/// returns `None`, giving its connection back instead of waiting with it (0051): a row it walked
+/// past may still gain evidence, so a stopped copy is run again until one walks the whole base and
+/// returns the number copied. A copied row stays copied, and the next run skips what is there.
+pub(crate) async fn copy_provenance(
+    pool: &PgPool,
+    kb_id: Uuid,
+    batch: i64,
+) -> AppResult<Option<u64>> {
     copy_provenance_between(pool, kb_id, batch, || async { Ok(()) }).await
 }
 
@@ -458,7 +476,7 @@ pub(crate) async fn copy_provenance_between<F, Fut>(
     kb_id: Uuid,
     batch: i64,
     mut between: F,
-) -> AppResult<u64>
+) -> AppResult<Option<u64>>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
@@ -467,11 +485,16 @@ where
     let mut after = Uuid::nil();
     loop {
         let mut tx = pool.begin().await?;
-        // Taken first, so a batch waiting for a recompute holds no row lock while it waits
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))")
-            .bind(kb_id.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
+        )
+        .bind(kb_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !acquired {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let rows: Vec<Uuid> = sqlx::query_scalar(
             // Keyed as `(kb_id, id)` so the scan stays on `facts_kb_id_key`: written as `id > $2`
             // Postgres walked `facts_pkey` through every other base's rows first (over a minute
@@ -489,7 +512,7 @@ where
         .await?;
         let Some(&last) = rows.last() else {
             tx.commit().await?;
-            return Ok(copied);
+            return Ok(Some(copied));
         };
         after = last;
         copied += copy_batch(&mut tx, &rows).await?;

@@ -194,7 +194,7 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
         // sources moved over), the third merges in (merged 1) — final: one row, three sources, two pieces of evidence; the one with a mood
         // does not count
         let first = materialize(&pool, kb).await?;
-        assert_eq!(first, Outcome { retired: 0, added: 2, merged: 1, implied: 0, corrected: 0, conflicts: 0, provenance_pending: false });
+        assert_eq!(first, Outcome { retired: 0, added: 2, merged: 1, implied: 0, corrected: 0, conflicts: 0, provenance: utopia_store::materialize::ProvenanceCopy::Done });
         let live = |pool: PgPool| async move {
             sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, Uuid, Option<chrono::DateTime<chrono::Utc>>, Option<String>)>(
                 "SELECT id, subject_id, object_id, predicate_id, from_statement_id, valid_from,
@@ -266,7 +266,7 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
             .execute(&pool)
             .await?;
         // All sources of the old row no longer hold: 1 voided; on the reverse recompute the bare one becomes a row first, and the timed one then supersedes it: 2 created
-        assert_eq!(materialize(&pool, kb).await?, Outcome { retired: 1, added: 2, merged: 0, implied: 0, corrected: 0, conflicts: 0, provenance_pending: false });
+        assert_eq!(materialize(&pool, kb).await?, Outcome { retired: 1, added: 2, merged: 0, implied: 0, corrected: 0, conflicts: 0, provenance: utopia_store::materialize::ProvenanceCopy::Done });
         let rows = live(pool.clone()).await?;
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].1, rows[0].2), (port, bakery), "reversed direction swaps subject and object");
@@ -286,7 +286,7 @@ async fn a_bound_statement_becomes_a_typed_fact() -> anyhow::Result<()> {
         .bind(kb)
         .execute(&pool)
         .await?;
-        assert_eq!(materialize(&pool, kb).await?, Outcome { retired: 1, added: 0, merged: 0, implied: 0, corrected: 0, conflicts: 0, provenance_pending: false });
+        assert_eq!(materialize(&pool, kb).await?, Outcome { retired: 1, added: 0, merged: 0, implied: 0, corrected: 0, conflicts: 0, provenance: utopia_store::materialize::ProvenanceCopy::Done });
         assert_eq!(utopia_store::materialize::count(&pool, kb).await?, 0);
 
         // The statement with a mood is re-pushed, and the new chunk no longer states the mood: the mood on the old chunk no longer blocks it, and it becomes a row (0070 decision 2)

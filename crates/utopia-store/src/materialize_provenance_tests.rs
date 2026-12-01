@@ -96,13 +96,13 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
             .bind(&ids)
             .execute(&pool)
             .await?;
-        assert_eq!(copy_provenance(&pool, kb, 1).await?, 6);
+        assert_eq!(copy_provenance(&pool, kb, 1).await?, Some(6));
         for (id, subject) in &typed {
             let evidence = sorted(copied(*id).await?.0);
             let want = if *subject == ada { both.clone() } else { vec![live] };
             assert_eq!(evidence, want);
         }
-        assert_eq!(copy_provenance(&pool, kb, 1).await?, 0);
+        assert_eq!(copy_provenance(&pool, kb, 1).await?, Some(0));
 
         // A row retired after its batch was chosen gets nothing: the copy checks it again
         let of_bea = typed.iter().find(|(_, subject)| *subject == bea).unwrap().0;
@@ -133,8 +133,8 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
 
 /// The copy for the whole base commits batch by batch (RC-019): between two batches nobody waits
 /// to lock a typed row, a chunk or a document it copied evidence onto; while a recompute holds the
-/// base a batch waits for it without holding a row; and `materialize` fills in, after commit, a row
-/// it did not write.
+/// base the copy stops without waiting; and `materialize` fills in, after commit, a row it did not
+/// write.
 #[tokio::test]
 async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
@@ -240,44 +240,27 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
             }
         })
         .await?;
-        assert_eq!(copied, 3);
+        assert_eq!(copied, Some(3));
         assert_eq!(*checks.lock().unwrap(), vec![String::new(); 3]);
         assert_eq!(evidence_of_typed().await?, 3);
 
-        // While a recompute holds the base, a batch waits for it, holding no row lock, and copies
-        // once the recompute is done
+        // While a recompute holds the base, the copy stops at once, copies nothing and gives its
+        // connection back (`None`, 0051); it does not wait for the recompute
         forget().await?;
         let mut recompute = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))")
             .bind(kb.to_string())
             .execute(&mut *recompute)
             .await?;
-        let copy = tokio::spawn({
-            let pool = pool.clone();
-            async move { copy_provenance(&pool, kb, 1).await }
-        });
-        let waiting = || {
-            let pool = pool.clone();
-            async move {
-                let n: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
-                )
-                .fetch_one(&pool)
-                .await?;
-                anyhow::Ok(n)
-            }
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while waiting().await? == 0 {
-            anyhow::ensure!(std::time::Instant::now() < deadline, "the copy never waited");
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(evidence_of_typed().await?, 0);
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            copy_provenance(&pool, kb, 1),
+        )
+        .await??;
+        assert_eq!(stopped, None);
         recompute.rollback().await?;
-        assert_eq!(copy.await??, 3);
-        assert_eq!(evidence_of_typed().await?, 3);
+        assert_eq!(evidence_of_typed().await?, 0);
 
-        forget().await?;
         // A recompute that writes no row still fills in, after it commits, the rows it did not write
         materialize(&pool, kb).await?;
         assert_eq!(evidence_of_typed().await?, 3);
