@@ -567,3 +567,101 @@ async fn dropping_identity_vectors_leaves_another_bases_vectors_alone() -> anyho
     })
     .await
 }
+
+async fn skips(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT fact_id FROM name_vector_skips WHERE kb_id = $1 ORDER BY fact_id",
+    )
+    .bind(kb)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// RC-017: a batch writes down the identity names it skips, and the next batch starts after them
+/// instead of checking their evidence again.
+#[tokio::test]
+async fn a_backfill_batch_remembers_identity_names_and_starts_after_them() -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let (_, prose) = chunk(&pool, kb, None).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+        let written = holder(&pool, kb, Some(project), "acme/b.ts").await?;
+        let written_name = named(&pool, kb, written, "acme/b.ts", &[prose]).await?;
+        let later = holder(&pool, kb, Some(project), "acme/c.ts").await?;
+        let later_name = named(&pool, kb, later, "acme/c.ts", &[prose]).await?;
+
+        let first = name_vectors::next_batch(&pool, kb, 2).await?;
+        assert_eq!(first.skipped, 1);
+        assert_eq!(
+            first.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>(),
+            vec![written_name]
+        );
+        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+
+        name_vectors::set(&pool, kb, &[(written_name, written, vec![1.0, 0.0, 0.0])]).await?;
+        let second = name_vectors::next_batch(&pool, kb, 2).await?;
+        assert_eq!(second.skipped, 0, "the identity name is not checked again");
+        assert_eq!(
+            second.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>(),
+            vec![later_name]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// RC-017: a skip row only says "had identity evidence when checked". When that evidence is
+/// deleted, the row goes and the next batch checks the name again.
+#[tokio::test]
+async fn a_skipped_name_is_checked_again_when_its_identity_evidence_goes() -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+        assert_eq!(name_vectors::next_batch(&pool, kb, 10).await?.skipped, 1);
+        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+
+        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
+            .bind(pushed_name)
+            .execute(&pool)
+            .await?;
+        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
+        let again = name_vectors::next_batch(&pool, kb, 10).await?;
+        assert_eq!(
+            (
+                again.skipped,
+                again.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>()
+            ),
+            (0, vec![pushed_name])
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// RC-017: a source that stops being an identity source drops the base's skip rows; a config
+/// change that keeps it one leaves them.
+#[tokio::test]
+async fn a_source_leaving_identity_drops_the_skips_of_its_base() -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (source, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+        name_vectors::next_batch(&pool, kb, 10).await?;
+        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+
+        let set_config = |config: serde_json::Value| {
+            sqlx::query("UPDATE sources SET config = $2 WHERE id = $1")
+                .bind(source)
+                .bind(config)
+                .execute(&pool)
+        };
+        set_config(json!({"names": "identity", "note": "still"})).await?;
+        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+        set_config(json!({})).await?;
+        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
+        Ok(())
+    })
+    .await
+}
