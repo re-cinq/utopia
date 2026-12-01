@@ -16,6 +16,11 @@
 --     the rows of the whole base (cheap to rebuild, and no lookup of which names it touched).
 -- The fact going away takes the row with it (foreign key).
 --
+-- A backfill batch and these triggers take an advisory lock on the base (class 9020): the batch the
+-- shared side for its whole transaction, a trigger the exclusive side before it deletes. Whichever
+-- comes second waits for the first to commit, so a batch never records a name whose evidence a
+-- concurrent transaction is removing, and a trigger always sees the rows a batch wrote.
+--
 -- An operational record like `pushed_statement_writes` (9012), not part of the semantic ledger:
 -- it is not exported and carries none of 0070's same-base mechanisms. `kb_id` is copied from the
 -- fact when the row is written (a fact never changes base) so the source trigger can drop a base's
@@ -31,6 +36,13 @@ CREATE INDEX IF NOT EXISTS name_vector_skips_kb_idx ON name_vector_skips (kb_id)
 CREATE OR REPLACE FUNCTION name_vector_skips_forget_lost_evidence() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
+    -- Wait for a backfill batch of the same base that may still be writing a skip row for these
+    -- facts (it holds the shared side of this lock), so the delete below sees that row.
+    PERFORM pg_advisory_xact_lock(9020, hashtext(x.kb_id::text))
+       FROM (SELECT DISTINCT f.kb_id
+               FROM (SELECT DISTINCT fact_id FROM gone) g
+               JOIN facts f ON f.id = g.fact_id
+              ORDER BY f.kb_id) x;
     DELETE FROM name_vector_skips k
      USING (SELECT DISTINCT fact_id FROM gone) g
      WHERE k.fact_id = g.fact_id;
@@ -47,6 +59,7 @@ CREATE TRIGGER fact_evidence_delete_forgets_name_vector_skips
 CREATE OR REPLACE FUNCTION name_vector_skips_forget_for_source() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM pg_advisory_xact_lock(9020, hashtext(OLD.kb_id::text));
     DELETE FROM name_vector_skips WHERE kb_id = OLD.kb_id;
     RETURN NULL;
 END

@@ -665,3 +665,44 @@ async fn a_source_leaving_identity_drops_the_skips_of_its_base() -> anyhow::Resu
     })
     .await
 }
+
+/// RC-017: a batch that starts while another transaction is deleting a name's identity evidence
+/// waits for it, and then sees the name without that evidence: it records no skip row that would
+/// keep the name from its vector.
+#[tokio::test]
+async fn a_batch_waits_for_an_evidence_delete_in_flight_and_records_no_stale_skip(
+) -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+
+        let mut deleting = pool.begin().await?;
+        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
+            .bind(pushed_name)
+            .execute(&mut *deleting)
+            .await?;
+        let batch = tokio::spawn({
+            let pool = pool.clone();
+            async move { name_vectors::next_batch(&pool, kb, 10).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !batch.is_finished(),
+            "the batch waits for the delete to commit"
+        );
+        deleting.commit().await?;
+
+        let batch = batch.await??;
+        assert_eq!(
+            (
+                batch.skipped,
+                batch.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>()
+            ),
+            (0, vec![pushed_name])
+        );
+        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
+        Ok(())
+    })
+    .await
+}

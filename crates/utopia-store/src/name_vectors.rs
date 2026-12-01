@@ -126,12 +126,21 @@ pub struct Batch {
 /// The ones with identity evidence are recorded as skipped in the same statement (RC-017); the
 /// others come back to be embedded.
 pub async fn next_batch(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Batch> {
+    let mut tx = pool.begin().await?;
+    // The shared side of the lock the skip triggers take (migration 9020), in a statement of its
+    // own: when an evidence delete or a source change of this base is in flight, the batch query
+    // below takes its snapshot only after that transaction committed.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(9020, hashtext($1::text))")
+        .bind(kb_id)
+        .execute(&mut *tx)
+        .await?;
     let rows: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(NEXT_BATCH_SQL)
         .bind(kb_id)
         .bind(crate::names::KNOWN_AS)
         .bind(limit)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
     let mut batch = Batch::default();
     for (fact_id, entity_id, name, identity) in rows {
         if identity {

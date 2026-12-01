@@ -42,6 +42,12 @@ stop being true, and the name is checked again by the next batch:
   `sources` drops the skip rows of the whole base. Rebuilding them costs one pass; finding the names
   that source touched would cost the lookup this record removes.
 
+The batch and the triggers take an advisory lock on the base (class 9020): the batch the shared
+side for its transaction, taken before its query, a trigger the exclusive side before it deletes.
+Whichever comes second waits for the first to commit. So a batch never records a name whose
+evidence a concurrent transaction is removing (its snapshot comes after that commit), and a trigger
+always sees the skip rows a running batch wrote.
+
 Adding identity evidence needs nothing: the name had no vector to begin with, or
 `drop_for_document` / `drop_for_source` / `drop_with_identity_evidence` remove it as before, and the
 next batch records the skip.
@@ -52,10 +58,11 @@ next batch records the skip.
   4 ms per evidence check. The first pass over lore-security's backlog is about 400 batches, some
   20 minutes; after that a run only checks names written since.
 - No model calls are added. The batches of skipped names call no embedding at all.
-- A skip row and an evidence delete that race can leave a row whose evidence is gone: the delete
-  does not see a row inserted by a transaction that has not committed. The name then stays without
-  a vector until its base's identity source changes. Before this record it would have been picked up
-  by the next run. Channel 1 (literal names) still finds it.
+- An evidence delete or source change waits for a running batch of its base (a few seconds), and a
+  batch waits for them. A hard delete of a fact that a running batch is recording can deadlock
+  against it (the batch's foreign-key check waits for the fact, the delete's trigger for the batch);
+  Postgres aborts one of them after `deadlock_timeout` and the job runs again. Facts are hard-deleted
+  only by a base reset or a purge of the fact itself.
 - The statement trigger on `fact_evidence` runs on every delete from that table. Deletes there are
   rare (purges, merge reverts, base resets); a purge's cascade builds one transition table and
   deletes from `name_vector_skips` by its key.
