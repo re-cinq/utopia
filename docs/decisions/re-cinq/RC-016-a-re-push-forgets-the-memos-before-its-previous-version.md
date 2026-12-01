@@ -7,7 +7,7 @@
 A pushed statements item remembers, per chunk, which fact each statement wrote and which entity each
 name resolved to (migration 9012, `pushed_statement_writes` and `pushed_entity_handles`). A re-push reads that memo to carry unchanged statements over.
 
-It reads the memo of **one** chunk: `pushed_memo::previous_chunk` returns the most recently
+It reads the memo of **one** chunk: `pushed_memo::PREVIOUS_CHUNK_SQL` picks the most recently
 superseded chunk of the document that was extracted and had statements recorded. `carry_over` copies
 what it reuses onto the new chunk, so the new chunk's memo is complete and the next re-push reads
 that one. The memos of every version before the previous one are read by nothing, and nothing
@@ -25,7 +25,7 @@ up to 200 statements and get a new version whenever a covered line moves. One it
 
 - `pushed_memo::forget_older(document)` deletes the memo rows of every superseded
   chunk that has a later superseded chunk which was extracted and had statements recorded. That later
-  chunk is the only one `previous_chunk` can return, so the next carry-over reads what it read before.
+  chunk is the only one `PREVIOUS_CHUNK_SQL` can pick, so the next carry-over reads what it read before.
 - The extraction of a pushed item calls it after the carry-over. A failure there is logged and does
   not fail the extraction.
 - The daily `prune_superseded` job calls `forget_older_in_base` for its base: one pass over the
@@ -42,6 +42,9 @@ for a purge (instead of meeting it halfway through its cascade). It picks only c
 hold a memo, so a re-push does not hand the already forgotten versions to the deletes again, and
 deletes from the two tables in the order a chunk's deletion cascades into them.
 
+A re-push picks the previous version and reads its memo in one statement, so a forget that
+commits meanwhile cannot empty what it read.
+
 No migration. Nothing is rewritten: a row is deleted or left as it was.
 
 ## Consequences
@@ -51,7 +54,7 @@ No migration. Nothing is rewritten: a row is deleted or left as it was.
   the volume takes `VACUUM FULL` or `pg_repack`.
 - The first daily pass on a base with a large backlog deletes many rows, a document per
   transaction. On the base measured above that is about 35 million rows.
-- If every fact of the previous version's statements is deleted, `previous_chunk` falls back to an
+- If every fact of the previous version's statements is deleted, `PREVIOUS_CHUNK_SQL` falls back to an
   older version, whose memo is now gone. The re-push then carries nothing over and writes its
   statements as new ones. Before this change it would have reused the older version's facts, where
   they still lived.
