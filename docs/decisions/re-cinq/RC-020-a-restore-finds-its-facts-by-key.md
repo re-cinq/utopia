@@ -29,28 +29,35 @@ On the internal cluster on 2026-12-01 (re.64, `facts` 17.9 million rows, 4.1 GB)
 
 ## Decision
 
-**The statement names every fact it may revive, so the rows are found by primary key.**
+**The restore names every fact it may revive, so the rows are found by primary key, and it locks
+only the rows it revives, in id order.**
 
-`REVIVE_FACTS_SQL` adds `id = ANY($5)`, where `$5` is the delete's own list and the shared list
-together. The two conditions that decide whether a candidate is revived (voided at the delete's
-time, or at the time the delete it is shared with left) are unchanged, so the same rows are
-revived as before.
+`REVIVED_FACTS_SQL` selects the facts to revive with `id = ANY($5)` added, where `$5` is the delete's
+own list and the shared list together, and locks them `FOR NO KEY UPDATE` in id order. The update
+then clears `invalidated_at` on exactly those rows. The two conditions that decide whether a
+candidate is revived (voided at the delete's time, or at the time the delete it is shared with
+left) are unchanged, so the same rows are revived as before.
 
-Before the update, the restore locks its candidates `FOR UPDATE` in id order, after its timeline
-locks, as `temporal::conflicts` does. With the key lookup the update locks rows in the order the
-plan visits them (the candidate list's order, or the table's order for a bitmap scan), so two
-restores of documents in different sources that share facts could take them in opposite orders and
-deadlock. A sequential scan visited them in one order.
+- The lock is the one the update took before (`FOR NO KEY UPDATE`), so a transaction that holds a
+  fact through a foreign key (a recompute linking a statement, RC-018) does not hold up a restore
+  any more than it did.
+- Only the rows that are revived are locked: a candidate already live again, or voided again by
+  something else, is left alone, as the update left it before.
+- With the key lookup the plan visits rows in the order of the candidate list or of the table, so
+  two restores of documents in different sources that share facts could take them in opposite
+  orders. Locking in id order gives them one order. The old sequential scan visited them in one
+  order too.
 
 The lock on the source row stays as it is. With the scan gone a restore holds it for the time its
 own rows take, not for the size of the store.
 
 ## Consequences
 
-- On the cluster the same statement with the added condition plans as a nested loop over
-  `facts_pkey`, cost 17 (read with `EXPLAIN`, not run).
-- A plan test seeds 200,000 facts, a tenth of them voided, and fails when the statement reads more
-  than 100 of them; without the added condition it reads all 20,003 voided ones.
+- On the cluster the old update with the added condition plans as a nested loop over `facts_pkey`,
+  cost 17 (read with `EXPLAIN`, not run).
+- A plan test seeds 200,000 facts, a tenth of them voided, and fails when the selection reads more
+  than 100 of them; without the added condition it reads all 20,003 voided ones. The same test
+  checks which rows it returns.
 - A restore of a document with very many facts still holds its source's row for as long as it
   runs, and pushes to that source still wait for it. Taking the source row with a weaker lock, or
   only for RSS sources, was left out: a push also writes the source row at the end

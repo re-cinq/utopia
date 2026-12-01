@@ -4,7 +4,7 @@
 //!
 //! The plan targets a temp copy of facts (statistics come only from seeding), so concurrent writes in the
 //! shared database cannot flip it. `LIKE ... INCLUDING ALL` copies the indexes the migrations made.
-use super::REVIVE_FACTS_SQL;
+use super::REVIVED_FACTS_SQL;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -82,7 +82,7 @@ async fn a_restore_revives_its_facts_without_reading_every_fact() -> anyhow::Res
     let shared_ids = vec![shared];
     let restored: Vec<Uuid> = fact_ids.iter().chain(&shared_ids).copied().collect();
     let plan: serde_json::Value = sqlx::query_scalar(&format!(
-        "EXPLAIN (ANALYZE, FORMAT JSON) {REVIVE_FACTS_SQL}"
+        "EXPLAIN (ANALYZE, FORMAT JSON) {REVIVED_FACTS_SQL}"
     ))
     .persistent(false)
     .bind(&fact_ids)
@@ -92,21 +92,25 @@ async fn a_restore_revives_its_facts_without_reading_every_fact() -> anyhow::Res
     .bind(&restored)
     .fetch_one(&mut *tx)
     .await?;
-    let alive: Vec<bool> = sqlx::query_scalar(
-        "SELECT f.invalidated_at IS NULL FROM unnest($1::uuid[]) WITH ORDINALITY AS p(id, ord)
-           JOIN facts f ON f.id = p.id ORDER BY p.ord",
-    )
-    .bind(vec![own, voided_since, shared, live])
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut revived: Vec<Uuid> = sqlx::query_scalar(REVIVED_FACTS_SQL)
+        .persistent(false)
+        .bind(&fact_ids)
+        .bind(&shared_ids)
+        .bind(vec![other_delete])
+        .bind(deleted_at)
+        .bind(&restored)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.rollback().await?;
 
     let read = fact_rows_read(&plan[0]["Plan"]);
     assert!(read < 100.0, "{read} fact rows read: {plan:#}");
+    let mut expected = vec![own, shared];
+    expected.sort();
+    revived.sort();
     assert_eq!(
-        alive,
-        vec![true, false, true, true],
-        "its own fact and the shared one are revived; the one voided since stays voided"
+        revived, expected,
+        "its own fact and the shared one are revived; the one voided since and the live one are not"
     );
     Ok(())
 }

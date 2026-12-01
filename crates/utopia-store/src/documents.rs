@@ -1465,18 +1465,16 @@ async fn restore_tx(
     // Revived facts return to their own timelines; facts that reference this document still have their ordering dates restored.
     // Lock first, then revive, then recompute (same as delete); if a fact is voided again while waiting for the lock, do not overwrite the new decision.
     let (cited, _timelines) = lock_cited_timelines(tx, kb_id, id, &restored).await?;
-    // Candidates by key, locked in id order first: two restores that share facts take them in one order (RC-020).
-    sqlx::query("SELECT id FROM facts WHERE kb_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(kb_id)
-        .bind(&restored)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(REVIVE_FACTS_SQL)
+    let revived: Vec<Uuid> = sqlx::query_scalar(REVIVED_FACTS_SQL)
         .bind(&fact_ids)
         .bind(&shared_ids)
         .bind(&shared_stamps)
         .bind(deleted_at)
         .bind(&restored)
+        .fetch_all(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = ANY($1)")
+        .bind(&revived)
         .execute(&mut **tx)
         .await?;
     let touched: Vec<Uuid> = cited.iter().chain(&restored).copied().collect();
@@ -1500,14 +1498,16 @@ pub struct PurgeReport {
     pub chunks: u64,
 }
 
-/// Revives the facts one delete voided: `$1` its own list at the delete's time `$4`, `$2`/`$3` the facts it shares with another
-/// delete, each at the time that delete left. `$5` names every candidate (`$1` and `$2` together), so the rows are found by
-/// primary key: without it the `OR` over a subquery read every fact of every base while the restore held its source's row,
-/// and every push to that source waited for it (RC-020).
-pub(crate) const REVIVE_FACTS_SQL: &str = "UPDATE facts SET invalidated_at = NULL
+/// The facts one delete voided that a restore revives, locked: `$1` its own list at the delete's time `$4`, `$2`/`$3`
+/// the facts it shares with another delete, each at the time that delete left. `$5` names every candidate, so the rows
+/// are found by primary key; without it the `OR` over a subquery read every fact of every base while the restore held
+/// its source's row, and every push to that source waited for it. Only the rows to revive are locked, in id order and
+/// no stronger than the update needs, so two restores sharing facts take them in one order (RC-020).
+pub(crate) const REVIVED_FACTS_SQL: &str = "SELECT id FROM facts
           WHERE id = ANY($5) AND invalidated_at IS NOT NULL
             AND ((id = ANY($1) AND invalidated_at = $4) OR (id, invalidated_at) IN
-                 (SELECT * FROM unnest($2::uuid[], $3::timestamptz[])))";
+                 (SELECT * FROM unnest($2::uuid[], $3::timestamptz[])))
+          ORDER BY id FOR NO KEY UPDATE";
 
 async fn lock_document_source_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResult<()> {
     // Match RSS ordering: source, then activation/entry/document, never reverse it.
