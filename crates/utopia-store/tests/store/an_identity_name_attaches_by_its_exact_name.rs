@@ -706,3 +706,30 @@ async fn a_batch_waits_for_an_evidence_delete_in_flight_and_records_no_stale_ski
     })
     .await
 }
+
+/// RC-017: evidence moved off its document by an update forgets the skip row too; an edit that
+/// keeps fact and document (the quote) forgets nothing.
+#[tokio::test]
+async fn evidence_moved_off_its_document_forgets_the_skip_and_a_quote_edit_does_not(
+) -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+        name_vectors::next_batch(&pool, kb, 10).await?;
+        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+
+        sqlx::query("UPDATE fact_evidence SET quote = 'edited' WHERE fact_id = $1")
+            .bind(pushed_name)
+            .execute(&pool)
+            .await?;
+        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+        sqlx::query("UPDATE fact_evidence SET document_id = NULL WHERE fact_id = $1")
+            .bind(pushed_name)
+            .execute(&pool)
+            .await?;
+        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
+        Ok(())
+    })
+    .await
+}

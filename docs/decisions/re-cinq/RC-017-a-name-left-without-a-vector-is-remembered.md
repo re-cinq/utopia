@@ -22,9 +22,12 @@ that time, which also holds back vacuum, so the rows RC-016 deletes stayed on di
 
 **The backfill writes down a name it skips for identity evidence, and the next batch starts after it.**
 
-- Migration 9020 adds `name_vector_skips (fact_id, kb_id)`, an operational record like
-  `pushed_statement_writes`: a foreign key to the fact (`ON DELETE CASCADE`), `kb_id` copied from
-  the fact, not exported and outside 0070's semantic ledger.
+- Migration 9020 adds `name_vector_skips (fact_id, kb_id)`, an operational record: `kb_id` copied
+  from the fact, not exported and outside 0070's semantic ledger. It has **no foreign key to the
+  fact**: the check would make a batch wait for the fact's row lock while it holds the base lock
+  below, and a transaction holding that row lock (a reverted merge rehoming the name, a delete) waits
+  for the base lock in its trigger, a deadlock. A skip row implies identity evidence on its fact, and
+  deleting the fact cascades to that evidence, so the evidence trigger removes the row anyway.
 - `name_vectors::next_batch` takes the next names with neither a vector nor a skip row, checks each
   one's identity evidence in the select list (a lookup by the name's key, not an anti-join), inserts
   the identity ones into `name_vector_skips` in the same statement, and returns the others to embed.
@@ -36,8 +39,10 @@ that time, which also holds back vacuum, so the rows RC-016 deletes stayed on di
 **A skip row only says "had identity evidence when it was checked".** It is dropped where that may
 stop being true, and the name is checked again by the next batch:
 
-- evidence of the name is deleted (a purge, a reverted merge, a base reset): a statement trigger on
-  `fact_evidence` with a transition table drops the rows of the facts it touched;
+- evidence of the name is deleted (a purge, a reverted merge, a base reset, the fact going away) or
+  an update moves it to another fact or document: statement triggers on `fact_evidence` with
+  transition tables drop the rows of the facts it took evidence from (an attestation or quote edit
+  forgets nothing);
 - a source stops being an identity source, or an identity source is deleted: a row trigger on
   `sources` drops the skip rows of the whole base. Rebuilding them costs one pass; finding the names
   that source touched would cost the lookup this record removes.
@@ -58,13 +63,13 @@ next batch records the skip.
   4 ms per evidence check. The first pass over lore-security's backlog is about 400 batches, some
   20 minutes; after that a run only checks names written since.
 - No model calls are added. The batches of skipped names call no embedding at all.
-- An evidence delete or source change waits for a running batch of its base (a few seconds), and a
-  batch waits for them. A hard delete of a fact that a running batch is recording can deadlock
-  against it (the batch's foreign-key check waits for the fact, the delete's trigger for the batch);
-  Postgres aborts one of them after `deadlock_timeout` and the job runs again. Facts are hard-deleted
-  only by a base reset or a purge of the fact itself.
-- The statement trigger on `fact_evidence` runs on every delete from that table. Deletes there are
-  rare (purges, merge reverts, base resets); a purge's cascade builds one transition table and
-  deletes from `name_vector_skips` by its key.
-</content>
-</invoke>
+- An evidence delete or move, or a source change, waits for a running batch of its base (a few
+  seconds), and a batch waits for them. The batch takes no row lock while it holds the base lock, so
+  the two cannot deadlock.
+- A batch that records a fact while another transaction deletes that fact can leave a row that
+  points at nothing (the deleting trigger finds no base to wait for). It matches no name and is
+  harmless.
+- The statement triggers on `fact_evidence` run on every delete and update of that table. Deletes
+  are rare (purges, merge reverts, base resets); a purge's cascade builds one transition table and
+  deletes from `name_vector_skips` by its key. Updates (attestations, quote edits) compare old and new
+  rows and, keeping fact and document, forget nothing and take no lock.
