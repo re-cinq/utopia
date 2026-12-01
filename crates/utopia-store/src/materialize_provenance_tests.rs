@@ -209,33 +209,39 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
         // Between two batches, the rows a batch pointed its evidence at lock at once: `NOWAIT`
         // fails with `lock_not_available` while a transaction still holds their key share
         forget().await?;
-        let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let copied = copy_provenance_between(&pool, kb, 1, || {
             let (pool, typed, checks) = (pool.clone(), typed.clone(), checks.clone());
             async move {
-                let mut other = pool.begin().await?;
-                sqlx::query("SELECT id FROM facts WHERE id = ANY($1) FOR UPDATE NOWAIT")
-                    .bind(&typed)
-                    .execute(&mut *other)
-                    .await?;
-                sqlx::query("SELECT id FROM chunks WHERE id = $1 FOR UPDATE NOWAIT")
-                    .bind(live)
-                    .execute(&mut *other)
-                    .await?;
-                sqlx::query(
-                    "SELECT id FROM documents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE NOWAIT",
-                )
-                .bind(doc)
-                .execute(&mut *other)
-                .await?;
-                other.rollback().await?;
-                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Each row kind on its own, so a failure names every kind still held
+                let held = [
+                    ("typed row", "SELECT id FROM facts WHERE id = ANY($1) FOR UPDATE NOWAIT"),
+                    ("chunk", "SELECT id FROM chunks WHERE id = ANY($1) FOR UPDATE NOWAIT"),
+                    (
+                        "document",
+                        "SELECT id FROM documents WHERE id = ANY($1) AND deleted_at IS NULL FOR UPDATE NOWAIT",
+                    ),
+                ];
+                let mut found = Vec::new();
+                for ((kind, sql), ids) in held.into_iter().zip([typed, vec![live], vec![doc]]) {
+                    let mut other = pool.begin().await?;
+                    let locked = sqlx::query(sql).bind(&ids).execute(&mut *other).await;
+                    other.rollback().await?;
+                    match locked {
+                        Ok(_) => {}
+                        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => {
+                            found.push(format!("{kind} still locked"))
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                checks.lock().unwrap().push(found.join(", "));
                 Ok(())
             }
         })
         .await?;
         assert_eq!(copied, 3);
-        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(*checks.lock().unwrap(), vec![String::new(); 3]);
         assert_eq!(evidence_of_typed().await?, 3);
 
         // While a recompute holds the base, the copy stops without copying or waiting
