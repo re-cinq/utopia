@@ -1970,7 +1970,8 @@ mod tests {
     fn the_described_check_takes_another_alias() {
         let n = described_sql("n");
         assert!(!n.contains("= f.id"), "{n}");
-        assert_eq!(n.matches("= n.id").count(), 2, "{n}");
+        // the row's own evidence, the statements it was materialized from, the statements a rule implied it from
+        assert_eq!(n.matches("= n.id").count(), 3, "{n}");
     }
 
     /// A successor that is a figure description may not close its predecessor on its own; that pair is handed to a person (0040 decision 4);
