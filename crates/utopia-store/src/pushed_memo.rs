@@ -115,61 +115,47 @@ pub async fn carry_over(
     if reused.is_empty() {
         return Ok(HashMap::new());
     }
-    // One statement per transaction, locked `FOR SHARE` before anything is copied onto it: a close
-    // in progress locks a statement `FOR NO KEY UPDATE` and no longer waits for this transaction's
-    // foreign key checks (RC-018), so the lock is what makes this wait for it; a statement the close
-    // voided is not reused and is written anew by the extraction. A transaction that holds one
-    // statement's lock never waits for another's, so this cannot deadlock with an entity merge,
-    // which moves statements in its own order; a statement locked only briefly is reused once free.
+    // One statement at a time, locked `FOR SHARE` before anything is copied onto it: a close in
+    // progress locks a statement `FOR NO KEY UPDATE` and no longer waits for the foreign key checks
+    // of the copy (RC-018), so the lock is what makes this wait for it; a statement the close
+    // voided is not reused and is written anew by the extraction. One SQL statement per statement
+    // to reuse, holding one statement's lock at a time, so it never waits for a second one and
+    // cannot deadlock with an entity merge, which moves statements in its own order.
     let mut carried = HashMap::new();
     for (raw_index, key, fact_id) in &reused {
-        let mut tx = pool.begin().await?;
-        let live: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR SHARE",
-        )
-        .bind(fact_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if live.is_none() {
-            continue;
-        }
-        sqlx::query(
-            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
-                                        doc_version, quote_start, quote_end)
-             SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id, c.doc_version,
-                    fe.quote_start, fe.quote_end
-             FROM fact_evidence fe JOIN chunks c ON c.id = $1
-             WHERE fe.chunk_id = $2 AND fe.fact_id = $3
-             ON CONFLICT (fact_id, chunk_id) DO NOTHING",
-        )
-        .bind(chunk_id)
-        .bind(previous)
-        .bind(fact_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-             SELECT fact_id, role, value, entity_id, $1
-             FROM statement_qualifiers WHERE chunk_id = $2 AND fact_id = $3
-             ON CONFLICT (fact_id, role, chunk_id) DO NOTHING",
+        let reused_it: bool = sqlx::query_scalar(
+            "WITH live AS (
+                 SELECT id FROM facts WHERE id = $3 AND invalidated_at IS NULL FOR SHARE
+             ), evidence AS (
+                 INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate,
+                                            document_id, doc_version, quote_start, quote_end)
+                 SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id,
+                        c.doc_version, fe.quote_start, fe.quote_end
+                   FROM live JOIN fact_evidence fe ON fe.fact_id = live.id AND fe.chunk_id = $2
+                   JOIN chunks c ON c.id = $1
+                 ON CONFLICT (fact_id, chunk_id) DO NOTHING
+             ), roles AS (
+                 INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+                 SELECT q.fact_id, q.role, q.value, q.entity_id, $1
+                   FROM live JOIN statement_qualifiers q ON q.fact_id = live.id AND q.chunk_id = $2
+                 ON CONFLICT (fact_id, role, chunk_id) DO NOTHING
+             ), memo AS (
+                 INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
+                 SELECT $1, $4, $5, live.id FROM live
+                 ON CONFLICT (chunk_id, ord) DO NOTHING
+             )
+             SELECT EXISTS (SELECT 1 FROM live)",
         )
         .bind(chunk_id)
         .bind(previous)
         .bind(fact_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
-             VALUES ($1, $2, $3, $4) ON CONFLICT (chunk_id, ord) DO NOTHING",
-        )
-        .bind(chunk_id)
         .bind(*raw_index as i32)
         .bind(*key)
-        .bind(fact_id)
-        .execute(&mut *tx)
+        .fetch_one(pool)
         .await?;
-        tx.commit().await?;
-        carried.insert(*raw_index, *fact_id);
+        if reused_it {
+            carried.insert(*raw_index, *fact_id);
+        }
     }
     Ok(carried)
 }
