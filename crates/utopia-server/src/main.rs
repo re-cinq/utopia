@@ -782,9 +782,6 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .ok_or_else(|| anyhow::anyhow!("payload is missing days"))?;
             let vectors_cleared =
                 utopia_store::retention::prune_superseded(&st.pool, kb_id, days).await?;
-            // The memos of versions no re-push reads again go on the same daily pass, whatever the window (RC-016)
-            let memos_forgotten =
-                utopia_store::pushed_memo::forget_older_in_base(&st.pool, kb_id).await?;
             let mut files_deleted = 0;
             let mut after = String::new();
             loop {
@@ -797,6 +794,19 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 }
                 files_deleted += shas.len();
             }
+            // The memos of versions no re-push reads again go on the same daily pass, whatever the window (RC-016).
+            // Last, and a failure is only logged: it must not hold back or skip the blob cleanup
+            let memos_forgotten = match utopia_store::pushed_memo::forget_older_in_base(
+                &st.pool, kb_id,
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(%kb_id, error = %e, "failed to forget the memos of older versions");
+                    0
+                }
+            };
             tracing::info!(
                 %kb_id,
                 days,

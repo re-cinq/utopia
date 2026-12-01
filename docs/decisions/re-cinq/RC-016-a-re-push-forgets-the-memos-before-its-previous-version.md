@@ -26,10 +26,11 @@ up to 200 statements and get a new version whenever a covered line moves. One it
 - `pushed_memo::forget_older(document)` deletes the memo rows of every superseded
   chunk that has a later superseded chunk which was extracted and had statements recorded. That later
   chunk is the only one `PREVIOUS_CHUNK_SQL` can pick, so the next carry-over reads what it read before.
-- The extraction of a pushed item calls it after the carry-over. A failure there is logged and does
-  not fail the extraction.
+- The extraction of a pushed item calls it after its writes, so the lock never holds them back past
+  a concurrent delete. A failure there is logged and does not fail the extraction.
 - The daily `prune_superseded` job calls `forget_older_in_base` for its base: one pass over the
-  base's superseded chunks, oldest first, a document at a time. It reaches the documents no push
+  base's superseded chunks, oldest first, a document at a time. It runs after the blob cleanup, and a
+  failure is logged, so it never holds back or skips that cleanup. It reaches the documents no push
   reaches any more, and clears what was written before this change.
 - **A deleted document is left whole.** A restore makes its chunks live again, and RC-007 leaves it
   whole for the same reason.
