@@ -36,6 +36,12 @@ together. The two conditions that decide whether a candidate is revived (voided 
 time, or at the time the delete it is shared with left) are unchanged, so the same rows are
 revived as before.
 
+Before the update, the restore locks its candidates `FOR UPDATE` in id order, after its timeline
+locks, as `temporal::conflicts` does. With the key lookup the update locks rows in the order the
+plan visits them (the candidate list's order, or the table's order for a bitmap scan), so two
+restores of documents in different sources that share facts could take them in opposite orders and
+deadlock. A sequential scan visited them in one order.
+
 The lock on the source row stays as it is. With the scan gone a restore holds it for the time its
 own rows take, not for the size of the store.
 

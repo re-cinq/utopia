@@ -1465,6 +1465,12 @@ async fn restore_tx(
     // Revived facts return to their own timelines; facts that reference this document still have their ordering dates restored.
     // Lock first, then revive, then recompute (same as delete); if a fact is voided again while waiting for the lock, do not overwrite the new decision.
     let (cited, _timelines) = lock_cited_timelines(tx, kb_id, id, &restored).await?;
+    // Candidates by key, locked in id order first: two restores that share facts take them in one order (RC-020).
+    sqlx::query("SELECT id FROM facts WHERE kb_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(kb_id)
+        .bind(&restored)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(REVIVE_FACTS_SQL)
         .bind(&fact_ids)
         .bind(&shared_ids)
