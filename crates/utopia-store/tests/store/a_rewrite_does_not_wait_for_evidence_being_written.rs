@@ -9,8 +9,9 @@
 //! `FOR NO KEY UPDATE`; a typed row keeps `FOR UPDATE`, because a recompute writes typed rows after
 //! it took `FOR KEY SHARE` on them.
 //!
-//! What the stronger lock also did still holds: `graph::add_evidence` and `pushed_memo::carry_over`
-//! lock `FOR SHARE`, wait for a close in progress, and do not leave evidence on the voided row.
+//! What the stronger lock also did still holds: `graph::add_evidence` locks `FOR SHARE` and waits
+//! for a close in progress; `pushed_memo::carry_over` skips a statement a close is voiding. Neither
+//! leaves evidence on the voided row.
 
 use std::time::Duration;
 
@@ -163,25 +164,20 @@ async fn closing_a_statement_does_not_wait_for_its_foreign_key_checks() -> anyho
             "the evidence landed on the row the close wrote"
         );
 
-        // 4. A re-push carrying a statement over waits for a close in progress and then does not
-        //    reuse it: no evidence and no memo lands on the voided statement.
+        // 4. A re-push does not reuse a statement a close is voiding: it neither waits for the
+        //    close nor puts evidence or a memo row on the statement.
         let mut closing = pool.begin().await?;
-        let closing_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *closing)
-            .await?;
         utopia_store::temporal::close_superseded(&mut *closing, reused, day("2024-01-01"), "day")
             .await?
             .expect("the live statement was closed");
-        let carrying = tokio::spawn({
-            let pool = pool.clone();
-            async move {
-                utopia_store::pushed_memo::carry_over(&pool, doc, new_chunk, &["k".to_string()])
-                    .await
-            }
-        });
-        until_blocked_by(&pool, closing_pid).await?;
+        let carried = tokio::time::timeout(
+            Duration::from_secs(5),
+            utopia_store::pushed_memo::carry_over(&pool, doc, new_chunk, &["k".to_string()]),
+        )
+        .await;
         closing.commit().await?;
-        let carried = tokio::time::timeout(Duration::from_secs(5), carrying).await???;
+        let carried =
+            carried.map_err(|_| anyhow::anyhow!("the re-push waited for the close"))??;
         assert!(carried.is_empty(), "the voided statement was not reused");
         let landed: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM fact_evidence WHERE chunk_id = $1)

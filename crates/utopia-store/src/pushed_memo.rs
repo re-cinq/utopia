@@ -119,10 +119,12 @@ pub async fn carry_over(
     // Lock the statements to reuse `FOR SHARE` and keep only those still live: a close in progress
     // locks a statement `FOR NO KEY UPDATE` and no longer waits for this transaction's foreign key
     // checks (RC-017), so without this the evidence and memo copied here could land on a statement
-    // the close voided meanwhile. A statement dropped here is written anew by the extraction.
+    // the close voided meanwhile. `SKIP LOCKED`: a statement another transaction is closing or
+    // moving (an entity merge) is not reused rather than waited for, so this never waits while
+    // holding another statement's lock. A statement dropped here is written anew by the extraction.
     let candidates: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
     let live: HashSet<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM facts WHERE id = ANY($1) AND invalidated_at IS NULL ORDER BY id FOR SHARE",
+        "SELECT id FROM facts WHERE id = ANY($1) AND invalidated_at IS NULL FOR SHARE SKIP LOCKED",
     )
     .bind(&candidates)
     .fetch_all(&mut *tx)

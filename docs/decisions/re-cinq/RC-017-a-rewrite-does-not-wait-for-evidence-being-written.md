@@ -29,10 +29,11 @@ reported 3,885 `pool timed out while waiting for an open connection` in 30 minut
 - A typed row stays on `FOR UPDATE`. A recompute writes typed rows (witness sync) after it took
   `FOR KEY SHARE` on them; a rewrite holding one typed row and waiting for another could otherwise
   deadlock with it. Every other lock on `facts` in `temporal` stays as it was.
-- Writers of evidence onto a statement outside a recompute lock it `FOR SHARE` first, which still
-  waits for a close in progress: `graph::add_evidence` did already; `pushed_memo::carry_over` does
-  now and reuses only the statements still live under that lock. A statement it drops is written
-  anew by the extraction.
+- Writers of evidence onto a statement outside a recompute lock it `FOR SHARE` first.
+  `graph::add_evidence` did already and waits for a close in progress. `pushed_memo::carry_over`
+  now locks the statements it reuses `FOR SHARE SKIP LOCKED` and reuses only those it locked and
+  found live: a statement being closed or moved by an entity merge is written anew by the
+  extraction instead, and the carry-over never waits while it holds another statement's lock.
 
 ## Consequences
 
