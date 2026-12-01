@@ -423,13 +423,25 @@ pub async fn patch_config(
 
 /// Deletes a source; its documents are kept (source_id set to NULL, falling back to the Uploads group).
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    // The base lock of the name-vector skips (RC-017), taken before the delete takes any row lock:
+    // the delete's trigger drops the base's skip rows, and a backfill batch of the base waits for it.
+    // Taken here rather than in the trigger, where a base delete would hold it while its cascade
+    // still waits for document rows a purge holds.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(9020, hashtext(kb_id::text)) FROM sources WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let res = sqlx::query("DELETE FROM sources WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    tx.commit().await?;
     Ok(())
 }
 

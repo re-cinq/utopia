@@ -103,9 +103,21 @@ CREATE TRIGGER sources_leaving_identity_forget_name_vector_skips
           AND NOT (NEW.kind = 'statements' AND NEW.config->>'names' IS NOT DISTINCT FROM 'identity'))
     EXECUTE FUNCTION name_vector_skips_forget_for_source();
 
+-- A deleted source takes no lock here: `sources::delete` takes the base lock before its delete,
+-- ahead of any row lock. In the trigger, a base delete would hold it while its cascade still waits
+-- for document rows a concurrent purge holds, and that purge waits for it in its evidence trigger.
+-- A base delete needs none: its facts go, and with them every name a skip row could stand for.
+CREATE OR REPLACE FUNCTION name_vector_skips_forget_for_deleted_source() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM name_vector_skips WHERE kb_id = OLD.kb_id;
+    RETURN NULL;
+END
+$$;
+
 DROP TRIGGER IF EXISTS sources_deleted_forget_name_vector_skips ON sources;
 CREATE TRIGGER sources_deleted_forget_name_vector_skips
     AFTER DELETE ON sources
     FOR EACH ROW
     WHEN (OLD.kind = 'statements' AND OLD.config->>'names' = 'identity')
-    EXECUTE FUNCTION name_vector_skips_forget_for_source();
+    EXECUTE FUNCTION name_vector_skips_forget_for_deleted_source();

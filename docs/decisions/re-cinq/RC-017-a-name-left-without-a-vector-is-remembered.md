@@ -49,6 +49,10 @@ stop being true, and the name is checked again by the next batch:
 
 The batch and the triggers take an advisory lock on the base (class 9020): the batch the shared
 side for its transaction, taken before its query, a trigger the exclusive side before it deletes.
+Deleting a source takes it in `sources::delete`, before its delete takes any row lock, not in the
+trigger: a base delete cascading into its sources would otherwise hold it while still waiting for
+document rows a concurrent purge holds, and the purge waits for it in its evidence trigger. A base
+delete needs no lock, since its facts go and with them every name a skip row could stand for.
 Whichever comes second waits for the first to commit. So a batch never records a name whose
 evidence a concurrent transaction is removing (its snapshot comes after that commit), and a trigger
 always sees the skip rows a running batch wrote.
