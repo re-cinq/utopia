@@ -1,6 +1,6 @@
 # RC-015 · A typed row copies its provenance in batches
 
-> re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+> re:cinq fork only. Status: proposed, revised by [RC-019](RC-019-the-provenance-copy-commits-batch-by-batch.md) (the batches now commit after the recompute). Upstream: not yet proposed.
 
 ## Context
 

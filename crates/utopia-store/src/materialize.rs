@@ -103,7 +103,9 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
         .await?;
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
-    reconcile_written(pool, kb_id, outcome, &written).await
+    let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
+    copy_provenance(pool, kb_id, PROVENANCE_BATCH).await?;
+    Ok(outcome)
 }
 
 /// The typed rows written by this round (newly created or merged) are reconciled along their own uniqueness timelines (#899). Only state rows and
@@ -144,9 +146,9 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     }
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
-    Ok(Some(
-        reconcile_written(pool, kb_id, outcome, &written).await?,
-    ))
+    let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
+    copy_provenance(pool, kb_id, PROVENANCE_BATCH).await?;
+    Ok(Some(outcome))
 }
 
 async fn materialize_in_tx(
@@ -370,10 +372,10 @@ async fn materialize_in_tx(
     //     they are computed after `read_phrases` fills it in. Phrase rules trigger on statements, category-word rules trigger on entities
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
     record_unreadable(tx, kb_id, &unreadable).await?;
-    // Evidence and role words are filled in for the whole base: the source statements' quotations and role words are copied onto live typed and implied rows, after 3a,
-    // so rows written this run are covered too; what a row already has is skipped by its primary key (0070 decision 4).
-    // A batch of typed rows per statement, in this transaction (RC-015).
-    copy_provenance(tx, kb_id, PROVENANCE_BATCH).await?;
+    // Evidence and role words of the rows written this run (newly created, merged, implied) are copied here, after 3a, so they commit and are reconciled
+    // together with the rows (0070 decision 4). Every other live row of the base gets what it lacks after commit, a batch per transaction
+    // ([`copy_provenance`], RC-019): that part used to run here for the whole base and held this transaction, and its row locks, for an hour.
+    copy_written(tx, &written).await?;
     // 3b. Witnesses follow the source statement (0064 decisions 3, 5): typed rows have no provenance of their own. The write entry used by materialization and implied-row
     //     computation fills in the current moment when a statement has no witness (the default for facts written by humans); here it is switched back to the statement's.
     //     Runs after 3a: rule-derived rows are written this way too.
@@ -395,23 +397,66 @@ async fn materialize_in_tx(
 /// How many live typed rows one batch of [`copy_provenance`] covers.
 const PROVENANCE_BATCH: i64 = 2_000;
 
-/// Copies onto every live typed row the evidence and role words of its source statements that it
-/// does not have yet (0070 decision 4), a batch of typed rows per statement, inside the recompute's
-/// transaction. What is copied, and when it becomes visible, is as before.
-///
-/// It used to be one statement for the whole base. In a base of mirrored statements, whose
-/// statements carry evidence on every version of their documents, the first run after
-/// re-cinq/utopia#125 had to join millions of rows at once: the join wrote 8 GB of temporary files
-/// and filled the database volume on 2026-11-30. A batch reads its rows through their keys and needs
-/// no such file.
-pub(crate) async fn copy_provenance(
+/// Copies the evidence and role words onto the rows this run wrote, inside the recompute's
+/// transaction, a batch at a time, so a new or merged row is never visible or reconciled without
+/// them.
+async fn copy_written(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &[Uuid],
+) -> AppResult<u64> {
+    let mut rows = written.to_vec();
+    rows.sort_unstable();
+    rows.dedup();
+    let mut copied = 0;
+    for batch in rows.chunks(PROVENANCE_BATCH as usize) {
+        copied += copy_batch(tx, batch).await?;
+    }
+    Ok(copied)
+}
+
+/// Copies onto every live typed row of the base the evidence and role words of its source
+/// statements that it does not have yet (0070 decision 4), after the recompute committed, **one
+/// transaction per batch** (RC-019).
+///
+/// Inside the recompute's transaction (RC-015) the copy held that transaction open for an hour on
+/// `re-cinq/lore-security`, and with it the key-share locks its inserts take on every typed row,
+/// chunk and document they point at: every `FOR UPDATE` on one of those rows (closing a statement,
+/// re-pushing a document) waited for the whole run, the pool filled up and the queue stopped
+/// (2026-12-01, twice). A batch now commits on its own, so a lock is held for one batch.
+///
+/// Each batch takes the base's `typed_materialize` lock without waiting. When a recompute holds it,
+/// the copy stops: that recompute runs its own copy after it commits. A copied row stays copied, so
+/// a stopped or failed copy loses nothing, and the next run skips what is there.
+pub(crate) async fn copy_provenance(pool: &PgPool, kb_id: Uuid, batch: i64) -> AppResult<u64> {
+    copy_provenance_between(pool, kb_id, batch, || async { Ok(()) }).await
+}
+
+/// [`copy_provenance`], calling `between` after every committed batch (tests look at the locks
+/// there).
+pub(crate) async fn copy_provenance_between<F, Fut>(
+    pool: &PgPool,
     kb_id: Uuid,
     batch: i64,
-) -> AppResult<u64> {
+    mut between: F,
+) -> AppResult<u64>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
     let mut copied = 0;
     let mut after = Uuid::nil();
     loop {
+        let mut tx = pool.begin().await?;
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
+        )
+        .bind(kb_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !acquired {
+            tx.rollback().await?;
+            return Ok(copied);
+        }
         let rows: Vec<Uuid> = sqlx::query_scalar(
             // Keyed as `(kb_id, id)` so the scan stays on `facts_kb_id_key`: written as `id > $2`
             // Postgres walked `facts_pkey` through every other base's rows first (over a minute
@@ -425,13 +470,16 @@ pub(crate) async fn copy_provenance(
         .bind(kb_id)
         .bind(after)
         .bind(batch)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await?;
         let Some(&last) = rows.last() else {
+            tx.commit().await?;
             return Ok(copied);
         };
         after = last;
-        copied += copy_batch(tx, &rows).await?;
+        copied += copy_batch(&mut tx, &rows).await?;
+        tx.commit().await?;
+        between().await?;
     }
 }
 
