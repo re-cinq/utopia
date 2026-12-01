@@ -10,8 +10,8 @@
 //! it took `FOR KEY SHARE` on them.
 //!
 //! What the stronger lock also did still holds: `graph::add_evidence` locks `FOR SHARE` and waits
-//! for a close in progress; `pushed_memo::carry_over` skips a statement a close is voiding. Neither
-//! leaves evidence on the voided row.
+//! for a close in progress; `pushed_memo::carry_over` waits for it too and then does not reuse the
+//! statement. Neither leaves evidence on the voided row.
 
 use std::time::Duration;
 
@@ -48,6 +48,7 @@ async fn closing_a_statement_does_not_wait_for_its_foreign_key_checks() -> anyho
     let pool = PgPool::connect(&url).await?;
     utopia_store::db::migrate(&pool).await?;
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let later_chunk = Uuid::now_v7();
     let (doc, old_chunk, new_chunk, other_chunk, ent) = (
         Uuid::now_v7(),
         Uuid::now_v7(),
@@ -70,7 +71,8 @@ async fn closing_a_statement_does_not_wait_for_its_foreign_key_checks() -> anyho
          INSERT INTO chunks (id, kb_id, document_id, seq, text, superseded_at, extracted_at)
            VALUES ('{old_chunk}', '{kb}', '{doc}', 0, 'old', now(), now());
          INSERT INTO chunks (id, kb_id, document_id, seq, text)
-           VALUES ('{new_chunk}', '{kb}', '{doc}', 0, 'new'), ('{other_chunk}', '{kb}', '{doc}', 1, 'y');
+           VALUES ('{new_chunk}', '{kb}', '{doc}', 0, 'new'), ('{other_chunk}', '{kb}', '{doc}', 1, 'y'),
+                  ('{later_chunk}', '{kb}', '{doc}', 2, 'later');
          INSERT INTO entities (id, kb_id, canonical_name) VALUES ('{ent}', '{kb}', 'e');
          INSERT INTO facts (id, kb_id, subject_id, object_id, confidence, valid_from, valid_from_precision, layer, phrase)
            VALUES ('{statement}', '{kb}', '{ent}', '{ent}', 0.9, '2023-01-01', 'day', 'open', 'meets'),
@@ -164,26 +166,56 @@ async fn closing_a_statement_does_not_wait_for_its_foreign_key_checks() -> anyho
             "the evidence landed on the row the close wrote"
         );
 
-        // 4. A re-push does not reuse a statement a close is voiding: it neither waits for the
-        //    close nor puts evidence or a memo row on the statement.
+        // 4. A re-push waits for a statement locked only briefly and then reuses it.
+        let mut holding = pool.begin().await?;
+        let holding_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holding)
+            .await?;
+        sqlx::query("SELECT 1 FROM facts WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(reused)
+            .execute(&mut *holding)
+            .await?;
+        let carrying = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                utopia_store::pushed_memo::carry_over(&pool, doc, new_chunk, &["k".to_string()])
+                    .await
+            }
+        });
+        until_blocked_by(&pool, holding_pid).await?;
+        holding.rollback().await?;
+        let carried = tokio::time::timeout(Duration::from_secs(5), carrying).await???;
+        assert_eq!(
+            carried.get(&0),
+            Some(&reused),
+            "the live statement was reused"
+        );
+
+        // 5. A re-push waits for a close in progress and then does not reuse the statement: no
+        //    evidence and no memo row lands on it.
         let mut closing = pool.begin().await?;
+        let closing_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *closing)
+            .await?;
         utopia_store::temporal::close_superseded(&mut *closing, reused, day("2024-01-01"), "day")
             .await?
             .expect("the live statement was closed");
-        let carried = tokio::time::timeout(
-            Duration::from_secs(5),
-            utopia_store::pushed_memo::carry_over(&pool, doc, new_chunk, &["k".to_string()]),
-        )
-        .await;
+        let carrying = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                utopia_store::pushed_memo::carry_over(&pool, doc, later_chunk, &["k".to_string()])
+                    .await
+            }
+        });
+        until_blocked_by(&pool, closing_pid).await?;
         closing.commit().await?;
-        let carried =
-            carried.map_err(|_| anyhow::anyhow!("the re-push waited for the close"))??;
+        let carried = tokio::time::timeout(Duration::from_secs(5), carrying).await???;
         assert!(carried.is_empty(), "the voided statement was not reused");
         let landed: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM fact_evidence WHERE chunk_id = $1)
                   + (SELECT count(*) FROM pushed_statement_writes WHERE chunk_id = $1)",
         )
-        .bind(new_chunk)
+        .bind(later_chunk)
         .fetch_one(&pool)
         .await?;
         assert_eq!(landed, 0, "nothing was copied onto the voided statement");

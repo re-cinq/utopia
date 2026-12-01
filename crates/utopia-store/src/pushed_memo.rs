@@ -3,7 +3,7 @@
 //! A re-push reads the memo of one chunk only, the previous version ([`PREVIOUS_CHUNK_SQL`]). The memos of
 //! the versions before it are never read again, so [`forget_older`] drops them (RC-016).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -115,53 +115,49 @@ pub async fn carry_over(
     if reused.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut tx = pool.begin().await?;
-    // Lock the statements to reuse `FOR SHARE` and keep only those still live: a close in progress
-    // locks a statement `FOR NO KEY UPDATE` and no longer waits for this transaction's foreign key
-    // checks (RC-018), so without this the evidence and memo copied here could land on a statement
-    // the close voided meanwhile. `SKIP LOCKED`: a statement another transaction is closing or
-    // moving (an entity merge) is not reused rather than waited for, so this never waits while
-    // holding another statement's lock. A statement dropped here is written anew by the extraction.
-    let candidates: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
-    let live: HashSet<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM facts WHERE id = ANY($1) AND invalidated_at IS NULL FOR SHARE SKIP LOCKED",
-    )
-    .bind(&candidates)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .collect();
-    reused.retain(|(_, _, fact_id)| live.contains(fact_id));
-    if reused.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
-    sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
-                                    doc_version, quote_start, quote_end)
-         SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id, c.doc_version,
-                fe.quote_start, fe.quote_end
-         FROM fact_evidence fe JOIN chunks c ON c.id = $1
-         WHERE fe.chunk_id = $2 AND fe.fact_id = ANY($3)
-         ON CONFLICT (fact_id, chunk_id) DO NOTHING",
-    )
-    .bind(chunk_id)
-    .bind(previous)
-    .bind(&fact_ids)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-         SELECT fact_id, role, value, entity_id, $1
-         FROM statement_qualifiers WHERE chunk_id = $2 AND fact_id = ANY($3)
-         ON CONFLICT (fact_id, role, chunk_id) DO NOTHING",
-    )
-    .bind(chunk_id)
-    .bind(previous)
-    .bind(&fact_ids)
-    .execute(&mut *tx)
-    .await?;
+    // One statement per transaction, locked `FOR SHARE` before anything is copied onto it: a close
+    // in progress locks a statement `FOR NO KEY UPDATE` and no longer waits for this transaction's
+    // foreign key checks (RC-018), so the lock is what makes this wait for it; a statement the close
+    // voided is not reused and is written anew by the extraction. A transaction that holds one
+    // statement's lock never waits for another's, so this cannot deadlock with an entity merge,
+    // which moves statements in its own order; a statement locked only briefly is reused once free.
+    let mut carried = HashMap::new();
     for (raw_index, key, fact_id) in &reused {
+        let mut tx = pool.begin().await?;
+        let live: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM facts WHERE id = $1 AND invalidated_at IS NULL FOR SHARE",
+        )
+        .bind(fact_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
+                                        doc_version, quote_start, quote_end)
+             SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id, c.doc_version,
+                    fe.quote_start, fe.quote_end
+             FROM fact_evidence fe JOIN chunks c ON c.id = $1
+             WHERE fe.chunk_id = $2 AND fe.fact_id = $3
+             ON CONFLICT (fact_id, chunk_id) DO NOTHING",
+        )
+        .bind(chunk_id)
+        .bind(previous)
+        .bind(fact_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+             SELECT fact_id, role, value, entity_id, $1
+             FROM statement_qualifiers WHERE chunk_id = $2 AND fact_id = $3
+             ON CONFLICT (fact_id, role, chunk_id) DO NOTHING",
+        )
+        .bind(chunk_id)
+        .bind(previous)
+        .bind(fact_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
              VALUES ($1, $2, $3, $4) ON CONFLICT (chunk_id, ord) DO NOTHING",
@@ -172,12 +168,10 @@ pub async fn carry_over(
         .bind(fact_id)
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        carried.insert(*raw_index, *fact_id);
     }
-    tx.commit().await?;
-    Ok(reused
-        .iter()
-        .map(|(raw_index, _, fact_id)| (*raw_index, *fact_id))
-        .collect())
+    Ok(carried)
 }
 
 /// Whether a later version of chunk `c`'s document is one [`PREVIOUS_CHUNK_SQL`] can return: superseded

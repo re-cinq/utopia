@@ -590,7 +590,10 @@ async fn tidy(
     for (id, end) in diff(&rows, ends) {
         // A row that was reopened is simply open; its end is not derived from anyone
         let derived = end != End::Open;
-        if let Some(corrected) = rewrite_end_tx(tx, id, &end, derived, false, false, None).await? {
+        // `load_timeline` locked these typed rows `FOR UPDATE` already
+        if let Some(corrected) =
+            rewrite_end_tx(tx, id, &end, derived, false, false, Some("FOR UPDATE")).await?
+        {
             rewritten.insert(id, corrected);
             report.corrected.push(corrected);
         }
