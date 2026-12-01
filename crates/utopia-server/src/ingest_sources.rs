@@ -443,15 +443,17 @@ pub async fn ingest_item_with_outcome(
         if revived {
             // A push that declares its identity waits for the restore only: the attestations of the revived facts, and the derivations that read them,
             // are brought up to date by the queued task (RC-021). Pulls and every other caller keep the full restore.
-            let restored = if identity == Identity::Declared {
+            let declared = identity == Identity::Declared;
+            let restored = if declared {
                 utopia_store::documents::restore_queueing_reattest(&state.pool, kb_id, doc.id)
                     .await?
             } else {
-                let restored = utopia_store::documents::restore(&state.pool, kb_id, doc.id).await?;
-                crate::api::documents_routes::settle_derivations(state, kb_id).await?;
-                restored
+                utopia_store::documents::restore(&state.pool, kb_id, doc.id).await?
             };
             crate::api::documents_routes::reindex(state, &restored).await?;
+            if !declared {
+                crate::api::documents_routes::settle_derivations(state, kb_id).await?;
+            }
             let _ = utopia_store::audit::record_opt(
                 &state.pool,
                 Some(kb_id),
