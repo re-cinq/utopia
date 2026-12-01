@@ -44,8 +44,9 @@ split above:
 - *An overlapping run retiring a row before its batch.* A batch holds the base's advisory lock, so no
   recompute runs during it, and it checks every row to be live again (as before).
 - *The run's outcome lost when a batch fails.* The recompute and its reconciliation have committed
-  before the copy starts. A failed or stopped copy keeps what it committed, and the next run skips
-  what is there; the job is retried as before.
+  before the copy starts, and a failed copy does not fail the recompute (it is logged): the job
+  reports the run's outcome as before. A failed or stopped copy keeps what it committed, and the
+  next run copies what is still missing.
 
 ## Consequences
 

@@ -104,7 +104,7 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
     let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
-    copy_provenance(pool, kb_id, PROVENANCE_BATCH).await?;
+    copy_provenance_after(pool, kb_id).await;
     Ok(outcome)
 }
 
@@ -147,8 +147,17 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
     tx.commit().await?;
     let outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
-    copy_provenance(pool, kb_id, PROVENANCE_BATCH).await?;
+    copy_provenance_after(pool, kb_id).await;
     Ok(Some(outcome))
+}
+
+/// The copy for the whole base once the recompute and its reconciliation committed. A failure
+/// does not fail the recompute: its rows, their evidence and its outcome are committed, a copied
+/// batch stays copied, and the next run copies what is still missing (RC-019).
+async fn copy_provenance_after(pool: &PgPool, kb_id: Uuid) {
+    if let Err(e) = copy_provenance(pool, kb_id, PROVENANCE_BATCH).await {
+        tracing::warn!(%kb_id, error = %e, "provenance copy stopped, the next recompute continues it");
+    }
 }
 
 async fn materialize_in_tx(
