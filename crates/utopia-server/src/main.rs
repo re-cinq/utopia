@@ -668,7 +668,20 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     }
                     // The queue card shows status by binding; only once the recompute is done is this decision "landed"
                     st.emit_review(kb_id);
-                    Ok(())
+                    // The recompute committed and was reported above; when the copy for the rest of the base did not walk it all, the job comes back for it (RC-019):
+                    // a busy base parks it like a busy recompute, a failed batch is retried within the job's budget
+                    match typed.provenance {
+                        utopia_store::materialize::ProvenanceCopy::Done => Ok(()),
+                        utopia_store::materialize::ProvenanceCopy::Busy => Err(anyhow::anyhow!(
+                            "provenance copy waits for the base"
+                        )
+                        .context(utopia_core::Deferred::new(std::time::Duration::from_secs(
+                            10,
+                        )))),
+                        utopia_store::materialize::ProvenanceCopy::Failed => {
+                            anyhow::bail!("provenance copy failed after the recompute committed")
+                        }
+                    }
                 }
                 None => Err(anyhow::anyhow!("typed projection busy").context(
                     utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
