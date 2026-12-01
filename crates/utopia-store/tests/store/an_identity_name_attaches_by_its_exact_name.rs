@@ -577,6 +577,15 @@ async fn skips(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
     .await?)
 }
 
+/// What the next batch does: how many it skipped, and which names it hands out to embed.
+async fn next(pool: &PgPool, kb: Uuid) -> anyhow::Result<(usize, Vec<Uuid>)> {
+    let batch = name_vectors::next_batch(pool, kb, 10).await?;
+    Ok((
+        batch.skipped,
+        batch.names.iter().map(|(f, _, _)| *f).collect(),
+    ))
+}
+
 /// RC-017: a batch writes down the identity names it skips, and the next batch starts after them
 /// instead of checking their evidence again.
 #[tokio::test]
@@ -611,45 +620,62 @@ async fn a_backfill_batch_remembers_identity_names_and_starts_after_them() -> an
     .await
 }
 
-/// RC-017: a skip row only says "had identity evidence when checked". When that evidence is
-/// deleted, the row goes and the next batch checks the name again.
+/// RC-017: a skip stands only while its witness does. When the name's identity evidence is
+/// deleted, the next batch hands the name out to embed.
 #[tokio::test]
 async fn a_skipped_name_is_checked_again_when_its_identity_evidence_goes() -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
         let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
         let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
         let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        assert_eq!(name_vectors::next_batch(&pool, kb, 10).await?.skipped, 1);
-        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+        assert_eq!(next(&pool, kb).await?, (1, vec![]));
+        assert_eq!(next(&pool, kb).await?, (0, vec![]));
 
         sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
             .bind(pushed_name)
             .execute(&pool)
             .await?;
-        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
-        let again = name_vectors::next_batch(&pool, kb, 10).await?;
-        assert_eq!(
-            (
-                again.skipped,
-                again.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>()
-            ),
-            (0, vec![pushed_name])
-        );
+        assert_eq!(next(&pool, kb).await?, (0, vec![pushed_name]));
         Ok(())
     })
     .await
 }
 
-/// RC-017: a source that stops being an identity source drops the base's skip rows; a config
-/// change that keeps it one leaves them.
+/// RC-017: evidence moved off its document breaks the witness too; an edit that keeps fact and
+/// document (the quote) leaves the skip standing.
 #[tokio::test]
-async fn a_source_leaving_identity_drops_the_skips_of_its_base() -> anyhow::Result<()> {
+async fn evidence_moved_off_its_document_ends_the_skip_and_a_quote_edit_does_not(
+) -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+        assert_eq!(next(&pool, kb).await?, (1, vec![]));
+
+        sqlx::query("UPDATE fact_evidence SET quote = 'edited' WHERE fact_id = $1")
+            .bind(pushed_name)
+            .execute(&pool)
+            .await?;
+        assert_eq!(next(&pool, kb).await?, (0, vec![]));
+        sqlx::query("UPDATE fact_evidence SET document_id = NULL WHERE fact_id = $1")
+            .bind(pushed_name)
+            .execute(&pool)
+            .await?;
+        assert_eq!(next(&pool, kb).await?, (0, vec![pushed_name]));
+        Ok(())
+    })
+    .await
+}
+
+/// RC-017: a source that stops being an identity source ends its names' skips; a config change
+/// that keeps it one does not.
+#[tokio::test]
+async fn a_source_leaving_identity_ends_the_skips_it_witnessed() -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
         let (source, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
         let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
         let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        name_vectors::next_batch(&pool, kb, 10).await?;
-        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+        assert_eq!(next(&pool, kb).await?, (1, vec![]));
 
         let set_config = |config: serde_json::Value| {
             sqlx::query("UPDATE sources SET config = $2 WHERE id = $1")
@@ -658,77 +684,43 @@ async fn a_source_leaving_identity_drops_the_skips_of_its_base() -> anyhow::Resu
                 .execute(&pool)
         };
         set_config(json!({"names": "identity", "note": "still"})).await?;
-        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
+        assert_eq!(next(&pool, kb).await?, (0, vec![]));
         set_config(json!({})).await?;
-        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
+        assert_eq!(next(&pool, kb).await?, (0, vec![pushed_name]));
         Ok(())
     })
     .await
 }
 
-/// RC-017: a batch that starts while another transaction is deleting a name's identity evidence
-/// waits for it, and then sees the name without that evidence: it records no skip row that would
-/// keep the name from its vector.
+/// RC-017: when the witness goes but other identity evidence remains, the name is checked again,
+/// skipped again, and the skip takes the new witness.
 #[tokio::test]
-async fn a_batch_waits_for_an_evidence_delete_in_flight_and_records_no_stale_skip(
-) -> anyhow::Result<()> {
+async fn a_lost_witness_is_replaced_when_other_identity_evidence_remains() -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
-        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let (_, first) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let (_, second) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
         let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[first, second]).await?;
+        assert_eq!(next(&pool, kb).await?, (1, vec![]));
+        let witness: Uuid =
+            sqlx::query_scalar("SELECT chunk_id FROM name_vector_skips WHERE fact_id = $1")
+                .bind(pushed_name)
+                .fetch_one(&pool)
+                .await?;
 
-        let mut deleting = pool.begin().await?;
-        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
+        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1 AND chunk_id = $2")
             .bind(pushed_name)
-            .execute(&mut *deleting)
-            .await?;
-        let batch = tokio::spawn({
-            let pool = pool.clone();
-            async move { name_vectors::next_batch(&pool, kb, 10).await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            !batch.is_finished(),
-            "the batch waits for the delete to commit"
-        );
-        deleting.commit().await?;
-
-        let batch = batch.await??;
-        assert_eq!(
-            (
-                batch.skipped,
-                batch.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>()
-            ),
-            (0, vec![pushed_name])
-        );
-        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
-        Ok(())
-    })
-    .await
-}
-
-/// RC-017: evidence moved off its document by an update forgets the skip row too; an edit that
-/// keeps fact and document (the quote) forgets nothing.
-#[tokio::test]
-async fn evidence_moved_off_its_document_forgets_the_skip_and_a_quote_edit_does_not(
-) -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        name_vectors::next_batch(&pool, kb, 10).await?;
-        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
-
-        sqlx::query("UPDATE fact_evidence SET quote = 'edited' WHERE fact_id = $1")
-            .bind(pushed_name)
+            .bind(witness)
             .execute(&pool)
             .await?;
-        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
-        sqlx::query("UPDATE fact_evidence SET document_id = NULL WHERE fact_id = $1")
-            .bind(pushed_name)
-            .execute(&pool)
-            .await?;
-        assert_eq!(skips(&pool, kb).await?, Vec::<Uuid>::new());
+        assert_eq!(next(&pool, kb).await?, (1, vec![]));
+        let replaced: Uuid =
+            sqlx::query_scalar("SELECT chunk_id FROM name_vector_skips WHERE fact_id = $1")
+                .bind(pushed_name)
+                .fetch_one(&pool)
+                .await?;
+        assert_ne!(replaced, witness);
+        assert_eq!(next(&pool, kb).await?, (0, vec![]));
         Ok(())
     })
     .await
