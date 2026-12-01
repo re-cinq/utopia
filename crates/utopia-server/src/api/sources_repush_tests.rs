@@ -215,6 +215,139 @@ async fn an_extracted_item_remembers_the_entity_of_each_name() -> anyhow::Result
     f.cleanup().await
 }
 
+/// How many statement and entity memo rows each version of `doc` holds, oldest version first
+async fn memo_rows_by_version(f: &Fixture, doc: Uuid) -> anyhow::Result<Vec<(i64, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT (SELECT count(*) FROM pushed_statement_writes w WHERE w.chunk_id = c.id),
+                (SELECT count(*) FROM pushed_entity_handles h WHERE h.chunk_id = c.id)
+         FROM chunks c WHERE c.document_id = $1 ORDER BY c.doc_version",
+    )
+    .bind(doc)
+    .fetch_all(&f.pool)
+    .await?)
+}
+
+/// The first version's chunk of `doc`
+async fn first_chunk(f: &Fixture, doc: Uuid) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM chunks WHERE document_id = $1 ORDER BY doc_version LIMIT 1",
+    )
+    .bind(doc)
+    .fetch_one(&f.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_third_version_forgets_the_memo_of_the_first() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let unchanged = ("grew up in", "a small harbour town");
+    let v1 = item_with_harbour("forget-1", &[unchanged]);
+    let doc = push_and_extract(&f, &v1, "created").await?;
+    let key = serde_json::to_string(&v1["s"][0]).unwrap();
+    let first_fact = remembered_fact(&f, doc, &key).await?;
+    let v2 = item_with_harbour("forget-1", &[unchanged, ("visited", "Oslo")]);
+    push_and_extract(&f, &v2, "updated").await?;
+    assert_eq!(
+        memo_rows_by_version(&f, doc).await?,
+        vec![(1, 3), (2, 3)],
+        "the previous version keeps its memo: the next re-push reads it"
+    );
+
+    let v3 = item_with_harbour("forget-1", &[unchanged, ("is based in", "Port Ellen")]);
+    push_and_extract(&f, &v3, "updated").await?;
+
+    assert_eq!(
+        memo_rows_by_version(&f, doc).await?,
+        vec![(0, 0), (2, 3), (2, 3)]
+    );
+    assert_eq!(remembered_fact(&f, doc, &key).await?, first_fact);
+    let evidence_on_first: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE chunk_id = $1")
+            .bind(first_chunk(&f, doc).await?)
+            .fetch_one(&f.pool)
+            .await?;
+    assert!(evidence_on_first > 0, "the old version keeps its evidence");
+
+    let v4 = item_with_harbour("forget-1", &[unchanged]);
+    push_and_extract(&f, &v4, "updated").await?;
+    assert_eq!(
+        memo_rows_by_version(&f, doc).await?,
+        vec![(0, 0), (0, 0), (2, 3), (1, 3)]
+    );
+    assert_eq!(remembered_fact(&f, doc, &key).await?, first_fact);
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_base_pass_forgets_the_older_memos_no_push_reaches() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let mut docs = Vec::new();
+    for id in ["sweep-kept", "sweep-deleted"] {
+        let doc = push_and_extract(&f, &item(id, &[("visited", "Oslo")]), "created").await?;
+        for phrase in ["left", "likes"] {
+            let body = item(id, &[("visited", "Oslo"), (phrase, "Oslo")]);
+            push_and_extract(&f, &body, "updated").await?;
+        }
+        docs.push(doc);
+    }
+    // Put back what every version before this change left behind
+    for &doc in &docs {
+        let chunk = first_chunk(&f, doc).await?;
+        let (fact, entity): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT w.fact_id, h.entity_id FROM pushed_statement_writes w, pushed_entity_handles h
+             WHERE w.chunk_id = h.chunk_id AND w.chunk_id IN
+                   (SELECT id FROM chunks WHERE document_id = $1) LIMIT 1",
+        )
+        .bind(doc)
+        .fetch_one(&f.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id) VALUES ($1, 0, 'old', $2)",
+        )
+        .bind(chunk)
+        .bind(fact)
+        .execute(&f.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO pushed_entity_handles (chunk_id, key, entity_id) VALUES ($1, 'old', $2)",
+        )
+        .bind(chunk)
+        .bind(entity)
+        .execute(&f.pool)
+        .await?;
+    }
+    let [kept, deleted] = docs[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        memo_rows_by_version(&f, kept).await?,
+        vec![(1, 1), (2, 3), (2, 3)]
+    );
+    documents::delete(&f.pool, f.kb, deleted, None).await?;
+
+    let forgotten = utopia_store::pushed_memo::forget_older_in_base(&f.pool, f.kb).await?;
+
+    assert_eq!(forgotten, 2);
+    assert_eq!(
+        memo_rows_by_version(&f, kept).await?,
+        vec![(0, 0), (2, 3), (2, 3)]
+    );
+    assert_eq!(
+        memo_rows_by_version(&f, deleted).await?,
+        vec![(1, 1), (2, 3), (2, 3)],
+        "a deleted document is left whole: a restore makes its chunks live again"
+    );
+    assert_eq!(
+        utopia_store::pushed_memo::forget_older_in_base(&f.pool, f.kb).await?,
+        0
+    );
+    f.cleanup().await
+}
+
 /// `item` with one unnamed (described) place the statements can point at
 fn item_with_harbour(external_id: &str, statements: &[(&str, &str)]) -> Value {
     let mut body = item(external_id, statements);

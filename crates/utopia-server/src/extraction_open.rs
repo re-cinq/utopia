@@ -1336,6 +1336,14 @@ pub(crate) async fn run_open(
             &mut touched_names,
         )
         .await?;
+        // The versions before the one just carried over are read by no re-push again: drop their memos (RC-016).
+        // After the writes, so its lock never holds them back past a concurrent delete.
+        // A failure costs nothing but disk, and the daily pass comes back for it
+        if pushed && !await_nod {
+            if let Err(e) = utopia_store::pushed_memo::forget_older(pool, document_id).await {
+                tracing::warn!(%document_id, error = %e, "failed to forget the memos of older versions");
+            }
+        }
     }
 
     // The disambiguation suffix computed when an entity is created would come before its facts are written, so at the end refresh the names this document touches together
