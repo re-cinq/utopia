@@ -590,7 +590,10 @@ async fn tidy(
     for (id, end) in diff(&rows, ends) {
         // A row that was reopened is simply open; its end is not derived from anyone
         let derived = end != End::Open;
-        if let Some(corrected) = rewrite_end_tx(tx, id, &end, derived, false, false).await? {
+        // `load_timeline` locked these typed rows `FOR UPDATE` already
+        if let Some(corrected) =
+            rewrite_end_tx(tx, id, &end, derived, false, false, Some("FOR UPDATE")).await?
+        {
             rewritten.insert(id, corrected);
             report.corrected.push(corrected);
         }
@@ -887,10 +890,12 @@ pub async fn close_superseded<'a>(
 ) -> AppResult<Option<Uuid>> {
     let valid_to = crate::graph::truncate_to(valid_to, Some(valid_to_precision));
     let mut tx = pool.begin().await?;
-    let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+    let lock = rewrite_lock(&mut tx, fact_id).await?;
+    let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT valid_from, valid_from_precision FROM facts
-         WHERE id = $1 AND invalidated_at IS NULL FOR UPDATE",
-    )
+         WHERE id = $1 AND invalidated_at IS NULL {lock}"
+    ))
+    .persistent(false)
     .bind(fact_id)
     .fetch_optional(&mut *tx)
     .await?;
@@ -909,9 +914,36 @@ pub async fn close_superseded<'a>(
     }
     // Those closed by date (closed in review, close_at for a conflict, fact_closed for a violation) give the exact moment of the end, so they are not marked
     let end = End::At(valid_to, valid_to_precision.to_string());
-    let corrected = rewrite_end_tx(&mut tx, fact_id, &end, false, false, false).await?;
+    let corrected = rewrite_end_tx(&mut tx, fact_id, &end, false, false, false, Some(lock)).await?;
     tx.commit().await?;
     Ok(corrected)
+}
+
+/// The lock a rewrite takes on its row before it voids it (RC-018).
+///
+/// A statement (`open` layer) is locked `FOR NO KEY UPDATE`. A rewrite changes neither `id` nor
+/// `kb_id`, so it needs nothing stronger, and this lock does not wait for the `FOR KEY SHARE` that a
+/// foreign key check holds: a recompute links its typed rows to their statements inside one
+/// transaction (RC-015) and holds that on every statement it links until it commits, for hours on a
+/// large base, while closing the statements a source stopped stating waited behind it. A
+/// recompute never writes a statement, so it never waits for this lock in turn. Every writer of
+/// evidence onto a statement outside a recompute locks it `FOR SHARE` first, which still waits.
+///
+/// A typed row keeps `FOR UPDATE`: a recompute does write typed rows after it took `FOR KEY SHARE`
+/// on them, and a rewrite that held one of them and waited for another would deadlock with it.
+/// `layer` never changes, so reading it without a lock is safe.
+async fn rewrite_lock(
+    tx: &mut Transaction<'_, Postgres>,
+    fact_id: Uuid,
+) -> AppResult<&'static str> {
+    let layer: Option<String> = sqlx::query_scalar("SELECT layer FROM facts WHERE id = $1")
+        .bind(fact_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(match layer.as_deref() {
+        Some("open") => "FOR NO KEY UPDATE",
+        _ => "FOR UPDATE",
+    })
 }
 
 /// [`close_superseded`], plus whether this end is the moment just after the period the source stated (`end_after_period`,
@@ -929,7 +961,8 @@ pub(crate) async fn close_stated<'a>(
         valid_to_precision.to_string(),
     );
     let mut tx = pool.begin().await?;
-    let corrected = rewrite_end_tx(&mut tx, fact_id, &end, false, false, after_period).await?;
+    let corrected =
+        rewrite_end_tx(&mut tx, fact_id, &end, false, false, after_period, None).await?;
     tx.commit().await?;
     Ok(corrected)
 }
@@ -952,6 +985,7 @@ pub async fn close_with_unknown_end<'a>(
         false,
         true,
         false,
+        None,
     )
     .await?;
     tx.commit().await?;
@@ -984,7 +1018,9 @@ pub async fn state_derived_end<'a>(
     .fetch_optional(&mut *tx)
     .await?;
     let corrected = match derived {
-        Some(true) => rewrite_end_tx(&mut tx, fact_id, &end, false, false, after_period).await?,
+        Some(true) => {
+            rewrite_end_tx(&mut tx, fact_id, &end, false, false, after_period, None).await?
+        }
         _ => None,
     };
     tx.commit().await?;
@@ -1027,7 +1063,7 @@ pub(crate) async fn mark_end_after_period<'a>(
             if crate::graph::period_mark_fits(declared_state, from, Some(at), end_derived) =>
         {
             let end = End::At(at, precision.to_string());
-            rewrite_end_tx(&mut tx, fact_id, &end, false, false, true).await?
+            rewrite_end_tx(&mut tx, fact_id, &end, false, false, true, None).await?
         }
         _ => None,
     };
@@ -1039,9 +1075,9 @@ pub(crate) async fn mark_end_after_period<'a>(
 /// timeline later; `require_open`: change only rows that are still open; `after_period`: the end is the moment just after the period the source stated
 /// (#994).
 ///
-/// First `FOR UPDATE` lock on the old row: of two parallel rewrites, only one sees it still alive, and the other gets `None`,
-/// so they do not each insert a correction row; anyone adding evidence to this row must also wait for it (`graph::add_evidence`), so evidence does not land
-/// on the old row just voided. Conflicts not yet judged move over to the correction row: the problem remains, only this row has a new end
+/// First lock the old row ([`rewrite_lock`]): of two parallel rewrites, only one sees it still alive, and the other gets `None`,
+/// so they do not each insert a correction row; anyone adding evidence to this row must also wait for it (`graph::add_evidence` and
+/// `pushed_memo::carry_over` take `FOR SHARE`), so evidence does not land on the old row just voided. Conflicts not yet judged move over to the correction row: the problem remains, only this row has a new end
 async fn rewrite_end_tx(
     tx: &mut Transaction<'_, Postgres>,
     fact_id: Uuid,
@@ -1049,13 +1085,20 @@ async fn rewrite_end_tx(
     derived: bool,
     require_open: bool,
     after_period: bool,
+    lock: Option<&'static str>,
 ) -> AppResult<Option<Uuid>> {
-    let alive: Option<(Option<DateTime<Utc>>, Option<Uuid>)> = sqlx::query_as(
+    // A caller that already locked the row passes the lock it took, so `layer` is read once
+    let lock = match lock {
+        Some(lock) => lock,
+        None => rewrite_lock(tx, fact_id).await?,
+    };
+    let alive: Option<(Option<DateTime<Utc>>, Option<Uuid>)> = sqlx::query_as(&format!(
         "SELECT valid_from, predicate_id FROM facts
          WHERE id = $1 AND invalidated_at IS NULL
            AND (NOT $2 OR (valid_to IS NULL AND valid_to_precision IS NULL))
-         FOR UPDATE",
-    )
+         {lock}"
+    ))
+    .persistent(false)
     .bind(fact_id)
     .bind(require_open)
     .fetch_optional(&mut **tx)

@@ -95,6 +95,7 @@ mod a_retraction_leaves_the_graph;
 mod a_retrieval_is_recorded_only_for_a_decaying_source;
 mod a_review_has_a_summary;
 mod a_review_page_is_assembled_in_batches;
+mod a_rewrite_does_not_wait_for_evidence_being_written;
 mod a_rewritten_statement_keeps_its_section_dates;
 mod a_rewritten_statement_stays_a_statement;
 mod a_role_word_moves_onto_its_evidence_chunks;
