@@ -215,7 +215,6 @@ async fn an_extracted_item_remembers_the_entity_of_each_name() -> anyhow::Result
     f.cleanup().await
 }
 
-/// `item` with one unnamed (described) place the statements can point at
 /// How many statement and entity memo rows each version of `doc` holds, oldest version first
 async fn memo_rows_by_version(f: &Fixture, doc: Uuid) -> anyhow::Result<Vec<(i64, i64)>> {
     Ok(sqlx::query_as(
@@ -349,6 +348,7 @@ async fn a_base_pass_forgets_the_older_memos_no_push_reaches() -> anyhow::Result
     f.cleanup().await
 }
 
+/// `item` with one unnamed (described) place the statements can point at
 fn item_with_harbour(external_id: &str, statements: &[(&str, &str)]) -> Value {
     let mut body = item(external_id, statements);
     body["e"]
