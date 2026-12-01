@@ -36,9 +36,11 @@ up to 200 statements and get a new version whenever a covered line moves. One it
 - **Evidence, role words and the chunk row stay.** RC-004 and RC-006 close a fact on the evidence a
   superseded chunk still holds, and RC-007 keeps the row for it. Only the memo goes.
 
-It runs in a transaction of its own. It locks the document `FOR KEY SHARE` first, so it waits for a
-purge instead of meeting it halfway through its cascade, and deletes from the two tables in the
-order a chunk's deletion cascades into them.
+It runs in a transaction of its own. It locks the document `FOR SHARE` first, so it waits for a
+soft delete (which supersedes the live chunks and would make the previous version look older) and
+for a purge (instead of meeting it halfway through its cascade). It picks only chunks that still
+hold a memo, so a re-push does not hand the already forgotten versions to the deletes again, and
+deletes from the two tables in the order a chunk's deletion cascades into them.
 
 No migration. Nothing is rewritten: a row is deleted or left as it was.
 
@@ -54,6 +56,10 @@ No migration. Nothing is rewritten: a row is deleted or left as it was.
   statements as new ones. Before this change it would have reused the older version's facts, where
   they still lived.
 - The daily pass reads every superseded chunk of the base once, also when there is nothing to forget.
+- The daily pass rides on `prune_superseded`, which is only queued where `UTOPIA_SUPERSEDED_VECTOR_DAYS`
+  is set. The internal cluster sets it (7 days); a deployment without it forgets only on re-push.
+- A version whose push recorded names but no statements is never a "later previous", so a chain of
+  such versions keeps its entity memos. They are small next to the statement memos.
 
 ## Open questions
 

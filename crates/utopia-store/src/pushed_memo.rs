@@ -188,9 +188,10 @@ const SWEEP_PAGE: i64 = 2_000;
 /// chunks live again.
 pub async fn forget_older(pool: &PgPool, document_id: Uuid) -> AppResult<u64> {
     let mut tx = pool.begin().await?;
-    // A purge takes the document FOR UPDATE first: wait for it here, not halfway through its cascade.
+    // FOR SHARE holds off a soft delete (which supersedes the live chunks, so the previous version
+    // would look older than it is) and a purge (which would meet this halfway through its cascade).
     let live: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM documents WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+        "SELECT 1 FROM documents WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
     )
     .bind(document_id)
     .fetch_optional(&mut *tx)
@@ -200,7 +201,10 @@ pub async fn forget_older(pool: &PgPool, document_id: Uuid) -> AppResult<u64> {
     }
     let older: Vec<Uuid> = sqlx::query_scalar(&format!(
         "SELECT c.id FROM chunks c
-          WHERE c.document_id = $1 AND c.superseded_at IS NOT NULL AND {HAS_LATER_PREVIOUS_SQL}"
+          WHERE c.document_id = $1 AND c.superseded_at IS NOT NULL
+            AND (EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = c.id)
+                 OR EXISTS (SELECT 1 FROM pushed_entity_handles h WHERE h.chunk_id = c.id))
+            AND {HAS_LATER_PREVIOUS_SQL}"
     ))
     .persistent(false)
     .bind(document_id)
