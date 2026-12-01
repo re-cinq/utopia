@@ -189,6 +189,14 @@ jobs:
             echo "Expected utopia-db storage to be 160Gi, got ${size:-<missing>}"
             exit 1
           fi
+      - name: The internal cluster caps temporary files per query at 4GB
+        run: |
+          limit=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
+            --show-only templates/database.yaml | ruby -ryaml -e 'puts YAML.safe_load(STDIN.read).dig("spec", "postgresql", "parameters", "temp_file_limit")')
+          if [ "$limit" != "4GB" ]; then
+            echo "Expected temp_file_limit to be 4GB, got ${limit:-<missing>}"
+            exit 1
+          fi
 
   web:
     runs-on: ubuntu-latest
