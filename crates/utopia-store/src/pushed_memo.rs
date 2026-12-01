@@ -3,7 +3,7 @@
 //! A re-push reads the memo of one chunk only, the previous version ([`PREVIOUS_CHUNK_SQL`]). The memos of
 //! the versions before it are never read again, so [`forget_older`] drops them (RC-016).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -115,8 +115,25 @@ pub async fn carry_over(
     if reused.is_empty() {
         return Ok(HashMap::new());
     }
-    let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
     let mut tx = pool.begin().await?;
+    // Lock the statements to reuse `FOR SHARE` and keep only those still live: a close in progress
+    // locks a statement `FOR NO KEY UPDATE` and no longer waits for this transaction's foreign key
+    // checks (RC-017), so without this the evidence and memo copied here could land on a statement
+    // the close voided meanwhile. A statement dropped here is written anew by the extraction.
+    let candidates: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
+    let live: HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM facts WHERE id = ANY($1) AND invalidated_at IS NULL ORDER BY id FOR SHARE",
+    )
+    .bind(&candidates)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    reused.retain(|(_, _, fact_id)| live.contains(fact_id));
+    if reused.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let fact_ids: Vec<Uuid> = reused.iter().map(|(_, _, fact_id)| *fact_id).collect();
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id,
                                     doc_version, quote_start, quote_end)

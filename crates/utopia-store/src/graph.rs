@@ -1256,7 +1256,7 @@ pub async fn add_evidence_located(
     //
     // **Evidence lands on the live row** (#679 third-round review). Between storing the row and writing the evidence, timeline recomputation may already have
     // rewritten this row (changing its end, changing its id): the evidence copied during the rewrite does not include this one, so writing it onto the old row would lose it.
-    // First take a `FOR SHARE` lock on this row — the transaction rewriting it holds `FOR NO KEY UPDATE` (RC-017), so this waits for it to commit;
+    // First take a `FOR SHARE` lock on this row — the transaction rewriting it holds `FOR UPDATE` (`FOR NO KEY UPDATE` on a statement, RC-017), so this waits for it to commit;
     // if the row obtained is invalidated, follow supersedes to the row it was rewritten into. If it was rejected and has no successor, the evidence is still recorded on it
     let mut tx = pool.begin().await?;
     let mut target = fact_id;
