@@ -53,8 +53,9 @@ database:
   # and searches arriving together waited on the same page reads (BufferIO) for 4 to 29 s while the
   # container sat at 7.6 of its 8 GiB. Twice the memory, a quarter of it for shared buffers and the
   # rest left to the page cache. Changing either restarts the single instance (about a minute).
+  # Autopilot needs at least 1 vCPU per 6.5 GiB and raises a lower CPU request on its own, so 3 is set here.
   resources:
-    requests: { cpu: "2", memory: 16Gi }
+    requests: { cpu: "3", memory: 16Gi }
     limits: { cpu: "4", memory: 16Gi }
   # On 2026-11-30 one bulk insert into fact_evidence wrote 64 GB of WAL in 40 minutes and filled the
   # volume: 97% of it was full-page images, because a checkpoint came about every 30 seconds
