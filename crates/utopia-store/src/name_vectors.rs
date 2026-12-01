@@ -83,6 +83,77 @@ pub async fn pending(
     Ok(rows)
 }
 
+/// [`PENDING_SQL`] for the backfill job, which also writes down what it skips (RC-017).
+///
+/// A name with identity evidence goes into `name_vector_skips` with the evidence row that showed it
+/// (the witness). A later batch passes the name over while the witness stands, three key lookups,
+/// instead of reading its whole evidence again; when the witness is gone the name is a candidate
+/// again and is checked in full. The evidence is checked in the select list, a lookup by the name's
+/// key and not an anti-join over every identity document of the base.
+const NEXT_BATCH_SQL: &str = "WITH candidates AS MATERIALIZED (
+         SELECT f.id, f.kb_id, f.subject_id, f.object_value->>'value' AS name
+           FROM facts f
+           LEFT JOIN name_vectors v ON v.fact_id = f.id
+          WHERE f.kb_id = $1
+            AND f.predicate_id = (SELECT nr.id FROM relation_types nr
+                                   WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $2)
+            AND f.invalidated_at IS NULL AND f.object_value IS NOT NULL
+            AND v.fact_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM name_vector_skips k
+                              JOIN fact_evidence fe ON fe.fact_id = k.fact_id AND fe.chunk_id = k.chunk_id
+                              JOIN documents d ON d.id = fe.document_id
+                              JOIN sources s ON s.id = d.source_id
+                             WHERE k.fact_id = f.id AND d.kb_id = f.kb_id
+                               AND s.kind = 'statements' AND s.config->>'names' = 'identity')
+          ORDER BY f.id
+          LIMIT $3
+     ),
+     checked AS MATERIALIZED (
+         SELECT c.id, c.kb_id, c.subject_id, c.name,
+                (SELECT fe.chunk_id FROM fact_evidence fe
+                   JOIN documents d ON d.id = fe.document_id
+                   JOIN sources s ON s.id = d.source_id
+                  WHERE fe.fact_id = c.id AND d.kb_id = c.kb_id
+                    AND s.kind = 'statements' AND s.config->>'names' = 'identity'
+                  LIMIT 1) AS witness
+           FROM candidates c
+     ),
+     skipped AS (
+         INSERT INTO name_vector_skips (fact_id, kb_id, chunk_id)
+         SELECT id, kb_id, witness FROM checked WHERE witness IS NOT NULL
+         ON CONFLICT (fact_id) DO UPDATE SET chunk_id = EXCLUDED.chunk_id, created_at = now()
+     )
+     SELECT id, subject_id, name, witness IS NOT NULL FROM checked ORDER BY id";
+
+/// One batch of the backfill job: the names to embed, and how many it found with identity evidence
+/// and wrote down as skipped.
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub names: Vec<(Uuid, Uuid, String)>,
+    pub skipped: usize,
+}
+
+/// The next `limit` names of the base that have neither a vector nor a standing skip row, in write
+/// order. The ones with identity evidence are recorded as skipped in the same statement (RC-017); the
+/// others come back to be embedded.
+pub async fn next_batch(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Batch> {
+    let rows: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(NEXT_BATCH_SQL)
+        .bind(kb_id)
+        .bind(crate::names::KNOWN_AS)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    let mut batch = Batch::default();
+    for (fact_id, entity_id, name, identity) in rows {
+        if identity {
+            batch.skipped += 1;
+        } else {
+            batch.names.push((fact_id, entity_id, name));
+        }
+    }
+    Ok(batch)
+}
+
 const DROP_FOR_SOURCE_SQL: &str = "DELETE FROM name_vectors v
           USING fact_evidence fe JOIN documents d ON d.id = fe.document_id
           WHERE fe.fact_id = v.fact_id AND d.source_id = $1";

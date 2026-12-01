@@ -1028,13 +1028,14 @@ pub(crate) async fn embed_names_job(state: &AppState, kb_id: Uuid) -> anyhow::Re
     let Some(client) = crate::llm_util::embed_client(&settings) else {
         return Ok(());
     };
-    let filled = embed_pending_names(state, &settings, &client, kb_id).await?;
-    if filled > 0 {
-        tracing::info!(%kb_id, names = filled, "name vectors backfilled");
+    let (filled, skipped) = embed_pending_names(state, &settings, &client, kb_id).await?;
+    if filled > 0 || skipped > 0 {
+        tracing::info!(%kb_id, names = filled, skipped, "name vectors backfilled");
     }
     // After filling in names, queue another: while one is running, documents extracted meanwhile that hit "already running" do not queue (see the exclusion there),
     // and the names they wrote are filled by the next run; and a full batch means there may well be more. Only one is queued, so this runs at most one extra empty pass
-    if filled > 0 {
+    // A batch of only skipped names is progress too: the next one starts after them (RC-017)
+    if filled > 0 || skipped > 0 {
         utopia_store::jobs::enqueue_unless_queued(
             &state.pool,
             "embed_names",
@@ -1053,11 +1054,12 @@ async fn embed_pending_names(
     settings: &LlmSettings,
     client: &utopia_llm::LlmClient,
     kb_id: Uuid,
-) -> anyhow::Result<usize> {
-    let pending =
-        utopia_store::name_vectors::pending(&state.pool, kb_id, NAME_VECTOR_PENDING).await?;
+) -> anyhow::Result<(usize, usize)> {
+    let batch =
+        utopia_store::name_vectors::next_batch(&state.pool, kb_id, NAME_VECTOR_PENDING).await?;
+    let pending = batch.names;
     if pending.is_empty() {
-        return Ok(0);
+        return Ok((0, batch.skipped));
     }
     let mut items: Vec<(Uuid, Uuid, Vec<f32>)> = Vec::with_capacity(pending.len());
     for batch in pending.chunks(NAME_EMBED_BATCH) {
@@ -1080,7 +1082,7 @@ async fn embed_pending_names(
         );
     }
     utopia_store::name_vectors::set(&state.pool, kb_id, &items).await?;
-    Ok(items.len())
+    Ok((items.len(), batch.skipped))
 }
 
 /// Names written in statements → entities. Looks first at the list this chunk gave, then at the ones identified earlier in this document (the list in the prompt).
