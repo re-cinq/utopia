@@ -441,7 +441,10 @@ pub async fn ingest_item_with_outcome(
         // including search and derivation repair, before comparing content.
         let revived = doc.deleted_at.is_some();
         if revived {
-            let restored = utopia_store::documents::restore(&state.pool, kb_id, doc.id).await?;
+            // A push waits for the restore only: the attestations of the revived facts are recomputed by the queued task (RC-021)
+            let restored =
+                utopia_store::documents::restore_queueing_reattest(&state.pool, kb_id, doc.id)
+                    .await?;
             crate::api::documents_routes::reindex(state, &restored).await?;
             crate::api::documents_routes::settle_derivations(state, kb_id).await?;
             let _ = utopia_store::audit::record_opt(

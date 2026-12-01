@@ -82,6 +82,7 @@ mod a_plan_step_follows_its_premise;
 mod a_proof_reaches_the_sentence;
 mod a_purge_is_final;
 mod a_purge_judges_its_blobs_once;
+mod a_push_restore_leaves_the_recompute_to_a_worker;
 mod a_pushed_item_closes_what_its_new_version_stopped_stating;
 mod a_pushed_statements_document_queues_its_own_extraction;
 mod a_qualifier_is_not_the_edges_identity;
