@@ -7,8 +7,8 @@ hostname: utopia.gcp.re-cinq.com
 
 image:
   repository: ghcr.io/re-cinq/utopia
-  tag: 0.1.0-re.61
-  digest: sha256:f71ac36c2ed66b7aab12b0c40b4eb852f6b03311602a979fef1b94244ec5031a
+  tag: 0.1.0-re.62
+  digest: sha256:170a4f0c7f6feb5fc96370c6b6101c9b122218d30fda632122dc2f68e2c0c3b1
   pullSecret: ghcr-pull-secret
 
 googleDrive:
