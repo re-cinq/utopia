@@ -570,6 +570,8 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             let fact_ids: Vec<Uuid> =
                 serde_json::from_value(job.payload.get("fact_ids").cloned().unwrap_or_default())?;
             utopia_store::documents::reattest_facts(&st.pool, kb_id, &fact_ids).await?;
+            // A derivation reads the attestations just recomputed: a push that revived a document leaves both to this task (RC-021)
+            api::documents_routes::settle_derivations(st, kb_id).await?;
             st.emit_graph(kb_id);
             Ok(())
         }

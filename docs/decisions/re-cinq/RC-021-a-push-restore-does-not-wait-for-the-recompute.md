@@ -28,9 +28,12 @@ On the internal cluster on 2026-12-01 (re.65, after RC-020):
 
 `documents::restore_queueing_reattest` is `restore` without the call to `settle_reattest`: it
 commits the restore and returns. The `reattest_facts` task that `restore_tx` already committed with
-the restore stays queued, and a worker runs it. `ingest_sources` uses it where a push finds its
-document in the trash. A person's undo (`documents_routes`) and every other caller keep `restore`,
-which still recomputes before it returns.
+the restore stays queued, and a worker runs it. `ingest_sources` uses it where a push that declares
+its identity (`Identity::Declared`: statements and api push) finds its document in the trash, and
+leaves out its own `settle_derivations`, because derivations read the attestations. The
+`reattest_facts` worker runs `settle_derivations` after the recompute. A person's undo
+(`documents_routes`), pull syncs and every other caller keep `restore` and still recompute before
+they return.
 
 ## Consequences
 
@@ -40,7 +43,7 @@ which still recomputes before it returns.
 - The task is no longer deleted by the push when it is still queued, so it always runs once. It
   recomputes only values that differ (RC-010), so a second run changes nothing.
 - The queue gets one task per restore; 132 were created in the hour measured.
-- `reindex` and `settle_derivations` still run inside the push after the restore; they were not
-  measured and are left as they are.
+- `reindex` still runs inside the push after the restore; it was not measured and is left as it is.
+- The `reattest_facts` task now also runs `settle_derivations` when it finishes (every run of the task, also one left over from a delete); the derivation is idempotent.
 - A restore still locks the timelines of its facts, so two pushes whose facts share a timeline wait
   for each other for the restore's own time.
