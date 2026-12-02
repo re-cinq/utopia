@@ -26,7 +26,7 @@ mod rule_expression_input;
 pub(crate) mod rule_routes;
 mod search_routes;
 mod settings_routes;
-mod sources_routes;
+pub(crate) mod sources_routes;
 #[cfg(test)]
 mod static_files_tests;
 mod token_routes;

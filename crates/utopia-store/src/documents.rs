@@ -1151,18 +1151,24 @@ pub async fn delete(
     id: Uuid,
     actor: Option<Uuid>,
 ) -> AppResult<DeletionReport> {
-    delete_settling(pool, kb_id, id, actor, true).await
+    delete_settling(pool, kb_id, id, actor, true, None).await
 }
 
-/// [`delete`] for a bulk cleanup (RC-022): the document and its facts are void when this returns, and the recompute of the attestations the delete leaves is
-/// left to the `reattest_facts` task committed with it, which a worker runs. A batch of deletes does not wait for one recompute per document.
-pub async fn delete_queueing_reattest(
+/// [`delete`] for a bulk cleanup (RC-022, RC-024): deletes the document only while it is still marked missing under this source, decided in the delete's own
+/// transaction, so a document a push or sync found again after the cleanup listed it is left alone (`false`). The recompute of the attestations the
+/// delete leaves is left to the `reattest_facts` task committed with it, which a worker runs: a batch of deletes does not wait for one recompute each.
+pub async fn delete_marked_missing(
     pool: &PgPool,
     kb_id: Uuid,
+    source_id: Uuid,
     id: Uuid,
     actor: Option<Uuid>,
-) -> AppResult<DeletionReport> {
-    delete_settling(pool, kb_id, id, actor, false).await
+) -> AppResult<bool> {
+    match delete_settling(pool, kb_id, id, actor, false, Some(source_id)).await {
+        Ok(_) => Ok(true),
+        Err(AppError::NotFound) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
 
 async fn delete_settling(
@@ -1171,15 +1177,18 @@ async fn delete_settling(
     id: Uuid,
     actor: Option<Uuid>,
     settle: bool,
+    marked_missing_in: Option<Uuid>,
 ) -> AppResult<DeletionReport> {
     let mut tx = pool.begin().await?;
     lock_document_source_tx(&mut tx, id).await?;
     let hit = sqlx::query(
         "UPDATE documents SET deleted_at = now(), updated_at = now()
-          WHERE id = $1 AND kb_id = $2 AND deleted_at IS NULL",
+          WHERE id = $1 AND kb_id = $2 AND deleted_at IS NULL
+            AND ($3::uuid IS NULL OR (source_id = $3 AND missing_since IS NOT NULL))",
     )
     .bind(id)
     .bind(kb_id)
+    .bind(marked_missing_in)
     .execute(&mut *tx)
     .await?;
     if hit.rows_affected() == 0 {
@@ -1438,6 +1447,14 @@ pub async fn restore_queueing_reattest(
 ) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
     let (document, _queued) = restore_tx(&mut tx, kb_id, id).await?;
+    // The push found the document again: its missing mark goes with the restore, in one transaction, so a cleanup running beside the push
+    // never sees it live and still marked, and deletes it a second time (RC-024)
+    sqlx::query(
+        "UPDATE documents SET missing_since = NULL WHERE id = $1 AND missing_since IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(document)
 }

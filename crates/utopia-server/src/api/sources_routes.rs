@@ -361,7 +361,64 @@ pub async fn cleanup_missing(
         CLEANUP_BATCH,
     )
     .await?;
+    if more {
+        queue_cleanup(&state.pool, kb_id, source_id).await?;
+    }
     Ok(Json(json!({ "deleted": deleted, "more": more })))
+}
+
+/// The task that goes on with a cleanup whose request ran out of budget (RC-024): one per source at a time.
+pub(crate) const CLEANUP_KIND: &str = "cleanup_missing";
+
+async fn queue_cleanup(
+    pool: &sqlx::PgPool,
+    kb_id: Uuid,
+    source_id: Uuid,
+) -> utopia_core::AppResult<()> {
+    utopia_store::jobs::enqueue_unless_queued(
+        pool,
+        CLEANUP_KIND,
+        json!({ "kb_id": kb_id, "source_id": source_id }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// One run of the [`CLEANUP_KIND`] task: a batch like the request's, by the engine, and the next run queued while documents are still marked.
+/// A source deleted in between has nothing left to clean.
+pub(crate) async fn continue_cleanup(
+    state: &AppState,
+    kb_id: Uuid,
+    source_id: Uuid,
+) -> utopia_core::AppResult<(usize, bool)> {
+    continue_cleanup_within(state, kb_id, source_id, CLEANUP_BUDGET, CLEANUP_BATCH).await
+}
+
+async fn continue_cleanup_within(
+    state: &AppState,
+    kb_id: Uuid,
+    source_id: Uuid,
+    budget: std::time::Duration,
+    batch: i64,
+) -> utopia_core::AppResult<(usize, bool)> {
+    let (deleted, more) = cleanup_batch(state, kb_id, source_id, None, budget, batch).await?;
+    // A run that deleted nothing while documents are left (its first delete waited out the budget) fails, so the task's own bounded retries apply
+    // and a source that cannot be cleaned shows as a failed task instead of running forever
+    // What was listed may all have been cleaned by someone else meanwhile: that is no failure
+    let more = more
+        && (deleted > 0
+            || !utopia_store::documents::list_missing_batch(&state.pool, source_id, 1)
+                .await?
+                .is_empty());
+    if more && deleted == 0 {
+        return Err(utopia_core::AppError::Other(anyhow::anyhow!(
+            "cleanup made no progress: documents are still marked missing"
+        )));
+    }
+    if more {
+        queue_cleanup(&state.pool, kb_id, source_id).await?;
+    }
+    Ok((deleted, more))
 }
 
 /// How long the derivation run at the end of a batch may take before the request answers without it: the run queued behind each delete's recompute covers it.
@@ -382,8 +439,9 @@ pub(crate) async fn cleanup_batch(
         utopia_store::documents::list_missing_batch(&state.pool, source_id, batch + 1).await?;
     let mut more = ids.len() as i64 > batch;
     let mut deleted = 0;
-    for id in ids.iter().take(batch as usize) {
-        if deleted > 0 && started.elapsed() >= budget {
+    for (tried, id) in ids.iter().take(batch as usize).enumerate() {
+        // After the first try, whether it deleted or found nothing left to delete, the budget decides
+        if tried > 0 && started.elapsed() >= budget {
             more = true;
             break;
         }
@@ -393,10 +451,18 @@ pub(crate) async fn cleanup_batch(
             .max(std::time::Duration::from_secs(1));
         let done = tokio::time::timeout(
             left,
-            utopia_store::documents::delete_queueing_reattest(&state.pool, kb_id, *id, actor),
+            utopia_store::documents::delete_marked_missing(
+                &state.pool,
+                kb_id,
+                source_id,
+                *id,
+                actor,
+            ),
         )
         .await;
         match done {
+            // Found again since it was listed (a push or sync cleared its mark), or deleted by another run: not ours to delete
+            Ok(Ok(false)) => continue,
             Ok(result) => {
                 result?;
             }
@@ -429,6 +495,12 @@ pub(crate) async fn cleanup_batch(
         }
     }
     state.emit_source(kb_id);
+    // Documents marked while the batch ran are not on its list: look once more before saying that none is left
+    if !more {
+        more = !utopia_store::documents::list_missing_batch(&state.pool, source_id, 1)
+            .await?
+            .is_empty();
+    }
     Ok((deleted, more))
 }
 
