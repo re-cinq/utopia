@@ -1016,11 +1016,6 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
                                    AND q.payload->>'document_id' = r.payload->>'document_id')
               ORDER BY r.payload->>'document_id', r.id
          ),
-         failed_documents AS (
-             UPDATE documents d SET graph_status = 'failed', graph_error = se.last_error, updated_at = now()
-               FROM stopped_extractions se
-              WHERE d.id = se.document_id AND d.graph_status IN ('queued', 'extracting')
-          RETURNING d.id),
          -- a processing (parse, index, embed) given up here, per document, unless another processing of it is queued
          stopped_processing AS (
              SELECT DISTINCT ON (r.payload->>'document_id') (r.payload->>'document_id')::uuid AS document_id, r.last_error
@@ -1035,10 +1030,24 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
                                    AND q.payload->>'document_id' = r.payload->>'document_id')
               ORDER BY r.payload->>'document_id', r.id
          ),
-         failed_processing AS (
-             UPDATE documents d SET status = 'failed', error = sp.last_error, updated_at = now()
-               FROM stopped_processing sp
-              WHERE d.id = sp.document_id AND d.status IN ('pending', 'parsing', 'indexing', 'embedding')
+         -- one update per document: an extraction and a processing of one document can both be given up here, and two
+         -- updates of one row in one statement would keep only one of them
+         failed_documents AS (
+             UPDATE documents d
+                SET graph_status = CASE WHEN se.document_id IS NOT NULL AND d.graph_status IN ('queued', 'extracting')
+                                        THEN 'failed' ELSE d.graph_status END,
+                    graph_error = CASE WHEN se.document_id IS NOT NULL AND d.graph_status IN ('queued', 'extracting')
+                                       THEN se.last_error ELSE d.graph_error END,
+                    status = CASE WHEN sp.document_id IS NOT NULL
+                                       AND d.status IN ('pending', 'parsing', 'indexing', 'embedding')
+                                  THEN 'failed' ELSE d.status END,
+                    error = CASE WHEN sp.document_id IS NOT NULL
+                                      AND d.status IN ('pending', 'parsing', 'indexing', 'embedding')
+                                 THEN sp.last_error ELSE d.error END,
+                    updated_at = now()
+               FROM stopped_extractions se
+               FULL JOIN stopped_processing sp ON sp.document_id = se.document_id
+              WHERE d.id = coalesce(se.document_id, sp.document_id)
           RETURNING d.id)
          SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'failed')
            FROM reclaimed",

@@ -467,3 +467,44 @@ async fn a_payload_without_a_valid_id_does_not_stop_the_reclaim() -> anyhow::Res
     assert_eq!(running, 0, "no job is left running");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_document_whose_processing_and_extraction_both_stopped_gets_both_failed(
+) -> anyhow::Result<()> {
+    let Some(pool) = isolated_jobs().await? else {
+        return Ok(());
+    };
+    let document = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO documents (id, kb_id, filename, sha256, status, graph_status)
+         VALUES ($1, $2, $1::text, $1::text, 'embedding', 'extracting')",
+    )
+    .bind(document)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    for kind in ["process_document", "extract_statements"] {
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+             VALUES ($1, jsonb_build_object('document_id', $2::text), 'running', 3, 3, now())",
+        )
+        .bind(kind)
+        .bind(document.to_string())
+        .execute(&pool)
+        .await?;
+    }
+
+    reclaim_orphans(&pool).await?;
+
+    let (status, graph_status): (String, String) =
+        sqlx::query_as("SELECT status, graph_status FROM documents WHERE id = $1")
+            .bind(document)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        (status.as_str(), graph_status.as_str()),
+        ("failed", "failed"),
+        "two closings of one document in one statement both land"
+    );
+    Ok(())
+}
