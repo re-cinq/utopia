@@ -1,7 +1,7 @@
 //! The signatures of a library are counted and ranked without looking up evidence for every statement (RC-023).
 //!
 //! On the internal cluster on 2026-12-02 one `align_phrases` run spent 1 h 54 min in this statement for the largest
-//! base (about 2.5 million live open statements). The plan looked up the statement's evidence (an index scan of
+//! base (5.3 million live open statements in 34,628 groups). The plan looked up the statement's evidence (an index scan of
 //! `fact_evidence_pkey` plus a sort, per statement) for every statement before ranking them, although only the
 //! three examples of each group show it.
 //!

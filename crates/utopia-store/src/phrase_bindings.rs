@@ -56,7 +56,7 @@ pub(crate) fn signatures_sql() -> String {
     // Counting and ranking read only the narrow columns of every live statement (a sort of the whole set, no per-statement lookup);
     // the group's total comes from a window over the same partition. Only the (at most three) examples of each group go back to
     // `facts`, the two entities and the evidence by key. A statement can have several pieces of evidence: pick one stable reference
-    // per example, preferring evidence with a full position. The evidence used to be looked up for every live statement, 2.5
+    // per example, preferring evidence with a full position. The evidence used to be looked up for every live statement, 5.3
     // million index lookups on the largest base, although only the three examples of a group are shown (RC-023).
     format!(
         "WITH live AS (
