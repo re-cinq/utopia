@@ -253,24 +253,28 @@ pub async fn pending_for_kb(pool: &PgPool, kind: &str, kb_id: Uuid) -> AppResult
     .await?)
 }
 
-/// Whether a job of this kind for this base, claimed earlier (a lower id), is still running (RC-025).
+/// Whether a job of this kind for this base that was claimed before this one is still running (RC-025).
 ///
 /// A handler that works on a whole base asks this first and defers when it is true, so two runs of one base never hold the
-/// base in memory at once; the earliest one always goes ahead, so two runs that ask at the same moment cannot defer each other.
+/// base in memory at once. "Before" is the claim time, then the id: the id alone is not the order runs start in, since a
+/// claim takes the earliest `run_at` and an older job may be waiting out a backoff. The order is total, so of two runs that
+/// ask at the same moment exactly one goes ahead.
 pub async fn running_twin_before(
     pool: &PgPool,
     kind: &str,
     kb_id: Uuid,
-    job_id: i64,
+    job: &Job,
 ) -> AppResult<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM jobs
                          WHERE kind = $1 AND status = 'running'
-                           AND payload->>'kb_id' = $2 AND id < $3)",
+                           AND payload->>'kb_id' = $2 AND id <> $3
+                           AND (locked_at, id) < ($4, $3))",
     )
     .bind(kind)
     .bind(kb_id.to_string())
-    .bind(job_id)
+    .bind(job.id)
+    .bind(job.locked_at)
     .fetch_one(pool)
     .await?)
 }
@@ -947,6 +951,10 @@ pub fn free_connections(pool: &PgPool) -> u32 {
 /// The claim counts an attempt, but a job that kills the process never reaches the failure branch that compares attempts with
 /// the budget. Requeued without that check, such a job is claimed again on every start: on 2026-12-02 seven inference runs of
 /// one base reached 18 attempts with a budget of 3 and killed the pod 10 times. Returns (requeued, failed).
+///
+/// A source sync marks its source `running` and opens a sync run before it reads; its handler closes both, also on an error.
+/// When the reclaim fails such a job and no other sync of that source is queued, it closes them instead, as a failed sync, so
+/// the scheduler and "sync now", which skip a running source, take it up again. The checkpoint is left as it was.
 pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
     Ok(sqlx::query_as(
         "WITH reclaimed AS (
@@ -958,7 +966,30 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
                         ELSE last_error END,
                     locked_at = NULL, updated_at = now()
               WHERE status = 'running'
-          RETURNING status)
+          RETURNING id, kind, payload, status, last_error),
+         stopped_syncs AS (
+             SELECT DISTINCT ON (r.payload->>'source_id') (r.payload->>'source_id')::uuid AS source_id, r.last_error
+               FROM reclaimed r
+              WHERE r.kind = 'sync_source' AND r.status = 'failed' AND r.payload ? 'source_id'
+                -- a sync still queued for that source (queued before, or requeued here) will close them itself
+                AND NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind = 'sync_source' AND j.status = 'queued'
+                                   AND j.payload->>'source_id' = r.payload->>'source_id')
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind = 'sync_source' AND q.status = 'queued'
+                                   AND q.payload->>'source_id' = r.payload->>'source_id')
+              ORDER BY r.payload->>'source_id', r.id
+         ),
+         released AS (
+             UPDATE sources s SET last_sync_status = 'failed', last_sync_error = st.last_error
+               FROM stopped_syncs st
+              WHERE s.id = st.source_id AND s.last_sync_status IN ('queued', 'running')
+          RETURNING s.id),
+         closed_runs AS (
+             UPDATE source_sync_runs ru SET finished_at = now(), status = 'failed', error = st.last_error
+               FROM stopped_syncs st
+              WHERE ru.source_id = st.source_id AND ru.status = 'running'
+          RETURNING ru.id)
          SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'failed')
            FROM reclaimed",
     )

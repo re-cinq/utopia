@@ -540,7 +540,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 &st.pool,
                 "materialize_inferences",
                 kb_id,
-                job.id,
+                job,
             )
             .await?
             {

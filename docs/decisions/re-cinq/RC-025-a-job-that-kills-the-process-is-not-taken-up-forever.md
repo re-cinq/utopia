@@ -29,24 +29,32 @@ Read on the cluster:
 
 1. **The reclaim keeps the budget.** `jobs::reclaim_orphans` fails a running job whose attempts have
    reached `max_attempts`, with a `last_error` that says the process stopped on attempt n of m,
-   and queues the rest as before. A job that kills the process three times is out.
+   and queues the rest as before. A job that kills the process three times is out. A source sync
+   marks its source `running` and opens a sync run, and its handler closes both, also on an error;
+   when the reclaim fails such a job and no other sync of that source is queued, it closes them as a
+   failed sync, so the scheduler and "sync now" (which skip a running source) take it up again. The
+   checkpoint is not touched.
 2. **Queuing one job is atomic.** The guarded enqueues (`enqueue_unless_queued(_tx)`,
    `enqueue_unless_pending`, `enqueue_unless_queued_after`, `enqueue_queued_once_tx`) first take a
    transaction advisory lock on kind and payload (without `deferred_since`, as the twin check). A
    second caller's statement then starts after the first committed and sees its row.
 3. **One inference run per base at a time.** The `materialize_inferences` handler defers for 30 s
-   when a run of the same base with a lower id is still running (`jobs::running_twin_before`).
-   Deferring gives the attempt back. The earliest run always goes ahead, so two runs that check
-   at the same moment cannot defer each other.
+   when a run of the same base that was claimed before it is still running
+   (`jobs::running_twin_before`, ordered by claim time, then id). Deferring gives the attempt back.
+   The id alone is not the start order: a claim takes the earliest `run_at`, and an older job may be
+   waiting out a backoff while a newer one starts. The order is total, so of two runs that check at
+   the same moment exactly one goes ahead.
 
 One queued inference run behind a running one stays allowed: it reads the attestations the
 running one may have missed (RC-021).
 
 ## Consequences
 
-- Tests: a reclaim fails the jobs at or over budget and queues the others; 48 concurrent callers
-  queue one job once (without the lock 3 were queued in the counter-check); a later inference run
-  of the same base waits for an earlier running one, another base or kind does not.
+- Tests: a reclaim fails the jobs at or over budget and queues the others; a stopped last sync
+  releases its source and closes its run without moving the checkpoint, unless another sync of the
+  source is queued; 48 concurrent callers queue one job once (without the lock 3 were queued in the
+  counter-check); an inference run waits for a run of its base claimed before it, also when that
+  one has the higher id; another base or kind does not.
 - A job that is running when the pod is replaced (a rollout, not a crash) uses an attempt too; a
   long job replaced three times in a row now ends `failed` instead of looping. It is visible in
   the jobs list; an inference run is queued again by the periodic scan, other kinds by whatever

@@ -6,7 +6,7 @@
 //! `queued`, the worker claimed them together, and the pod was killed at its memory limit about a minute later, 10 times; the jobs
 //! reached 18 attempts with a budget of 3.
 
-use super::{enqueue_unless_queued, reclaim_orphans, running_twin_before};
+use super::{enqueue_unless_queued, reclaim_orphans, running_twin_before, Job};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,9 +22,13 @@ async fn isolated_jobs() -> anyhow::Result<Option<PgPool>> {
         .connect(&url)
         .await?;
     crate::db::migrate(&pool).await?;
-    sqlx::raw_sql("CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL)")
-        .execute(&pool)
-        .await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL);
+         CREATE TEMP TABLE sources (LIKE public.sources INCLUDING ALL);
+         CREATE TEMP TABLE source_sync_runs (LIKE public.source_sync_runs INCLUDING ALL)",
+    )
+    .execute(&pool)
+    .await?;
     Ok(Some(pool))
 }
 
@@ -126,49 +130,149 @@ async fn one_job_queued_by_many_callers_at_once_is_queued_once() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn a_whole_base_job_waits_for_an_earlier_running_twin_of_its_base() -> anyhow::Result<()> {
+async fn a_whole_base_job_waits_for_a_twin_of_its_base_claimed_before_it() -> anyhow::Result<()> {
     let Some(pool) = isolated_jobs().await? else {
         return Ok(());
     };
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-    let mut ids = Vec::new();
-    for (kb, status) in [
-        (a, "running"),
-        (a, "running"),
-        (b, "running"),
-        (a, "queued"),
-    ] {
-        ids.push(
-            sqlx::query_scalar::<_, i64>(
+    // (base, status, claimed this many seconds ago). The older job of base `a` (lower id) was claimed last: it had waited out
+    // a backoff while the newer one started, so it is the one that waits.
+    let rows = [
+        (a, "running", 5),
+        (a, "running", 60),
+        (b, "running", 1),
+        (a, "queued", 0),
+    ];
+    let mut jobs = Vec::new();
+    for (kb, status, ago) in rows {
+        jobs.push(
+            sqlx::query_as::<_, Job>(
                 "INSERT INTO jobs (kind, payload, status, locked_at)
                  VALUES ('materialize_inferences', jsonb_build_object('kb_id', $1::text), $2,
-                         CASE WHEN $2 = 'running' THEN now() END)
-                 RETURNING id",
+                         now() - make_interval(secs => $3))
+                 RETURNING id, kind, payload, attempts, max_attempts, locked_at",
             )
             .bind(kb.to_string())
             .bind(status)
+            .bind(ago as f64)
             .fetch_one(&pool)
             .await?,
         );
     }
-    let twin = |kb: Uuid, id: i64| {
+    let waits = |kind: &'static str, kb: Uuid, job: Job| {
         let pool = pool.clone();
-        async move { running_twin_before(&pool, "materialize_inferences", kb, id).await }
+        async move { running_twin_before(&pool, kind, kb, &job).await }
     };
-    assert!(!twin(a, ids[0]).await?, "the earliest runs");
-    assert!(twin(a, ids[1]).await?, "a later one of the same base waits");
-    assert!(!twin(b, ids[2]).await?, "another base does not wait");
+    let inference = "materialize_inferences";
     assert!(
-        !running_twin_before(&pool, "align_phrases", a, ids[1]).await?,
+        waits(inference, a, jobs[0].clone()).await?,
+        "the lower id claimed later waits"
+    );
+    assert!(
+        !waits(inference, a, jobs[1].clone()).await?,
+        "the one claimed first runs"
+    );
+    assert!(
+        !waits(inference, b, jobs[2].clone()).await?,
+        "another base does not wait"
+    );
+    assert!(
+        !waits("align_phrases", a, jobs[0].clone()).await?,
         "another kind does not count"
     );
     sqlx::query("UPDATE jobs SET status = 'done' WHERE id = $1")
-        .bind(ids[0])
+        .bind(jobs[1].id)
         .execute(&pool)
         .await?;
     assert!(
-        !twin(a, ids[1]).await?,
+        !waits(inference, a, jobs[0].clone()).await?,
         "once the earlier one is done, it runs"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sync_that_used_its_attempts_releases_its_source() -> anyhow::Result<()> {
+    let Some(pool) = isolated_jobs().await? else {
+        return Ok(());
+    };
+    let kb = Uuid::now_v7();
+    let checkpoint: chrono::DateTime<chrono::Utc> = "2026-11-30T10:00:00Z".parse()?;
+    // `stopped`: its last attempt died, nothing else queued. `replaced`: same, but a sync is queued for it.
+    // `retried`: attempts left, its job goes back to the queue.
+    let mut sources = Vec::new();
+    for name in ["stopped", "replaced", "retried"] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sources (id, kb_id, name, last_sync_status, sync_checkpoint)
+             VALUES ($1, $2, $3, 'running', $4)",
+        )
+        .bind(id)
+        .bind(kb)
+        .bind(name)
+        .bind(checkpoint)
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO source_sync_runs (id, source_id) VALUES ($1, $2)")
+            .bind(Uuid::now_v7())
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        sources.push(id);
+    }
+    let sync = |source: Uuid, status: &'static str, attempts: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+                 VALUES ('sync_source', jsonb_build_object('source_id', $1::text), $2, $3, 3,
+                         CASE WHEN $2 = 'running' THEN now() END)",
+            )
+            .bind(source.to_string())
+            .bind(status)
+            .bind(attempts)
+            .execute(&pool)
+            .await
+        }
+    };
+    sync(sources[0], "running", 3).await?;
+    sync(sources[1], "running", 3).await?;
+    sync(sources[1], "queued", 0).await?;
+    sync(sources[2], "running", 1).await?;
+
+    reclaim_orphans(&pool).await?;
+
+    let state = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    Option<String>,
+                    Option<chrono::DateTime<chrono::Utc>>,
+                    String,
+                ),
+            >(
+                "SELECT s.last_sync_status, s.last_sync_error, s.sync_checkpoint, r.status
+                   FROM sources s JOIN source_sync_runs r ON r.source_id = s.id WHERE s.id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    let (status, error, kept, run) = state(sources[0]).await?;
+    assert_eq!((status.as_str(), run.as_str()), ("failed", "failed"));
+    assert!(error.unwrap_or_default().contains("process stopped"));
+    assert_eq!(kept, Some(checkpoint), "the checkpoint does not move");
+    for id in [sources[1], sources[2]] {
+        let (status, _, _, run) = state(id).await?;
+        assert_eq!(
+            (status.as_str(), run.as_str()),
+            ("running", "running"),
+            "a sync still queued for the source closes them itself"
+        );
+    }
     Ok(())
 }
