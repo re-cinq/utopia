@@ -18,6 +18,7 @@ use uuid::Uuid;
 struct Fixture {
     pool: sqlx::PgPool,
     app: axum::Router,
+    state: crate::state::AppState,
     org: Uuid,
     kb: Uuid,
     source: Uuid,
@@ -129,6 +130,7 @@ impl Fixture {
         Ok(Some(Self {
             pool,
             app,
+            state,
             org,
             kb,
             source,
@@ -299,4 +301,66 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
     .await;
     f.cleanup().await?;
     run
+}
+
+/// RC-022: a cleanup that runs out of its budget stops, says that more is left, and the next call goes on; a delete in it leaves its recompute to a worker.
+#[tokio::test]
+async fn a_cleanup_stops_at_its_budget_and_the_next_call_goes_on() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        for name in ["cup-a", "cup-b", "cup-c"] {
+            f.reading(name).await?;
+        }
+        let keys: Vec<String> = ["cup-a", "cup-b", "cup-c"]
+            .iter()
+            .map(|n| format!("api:{n}"))
+            .collect();
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &keys).await?;
+        let first = super::cleanup_batch(
+            &f.state,
+            f.kb,
+            f.source,
+            None,
+            std::time::Duration::ZERO,
+            500,
+        )
+        .await?;
+        let left = utopia_store::documents::list_missing_batch(&f.pool, f.source, 10)
+            .await?
+            .len();
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'reattest_facts' AND status = 'queued' AND payload->>'kb_id' = $1",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        anyhow::Ok((first, left, queued, status, body))
+    }
+    .await;
+    sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
+        .bind(f.kb.to_string())
+        .execute(&f.pool)
+        .await?;
+    f.cleanup().await?;
+    let (first, left, queued, status, body) = run?;
+    assert_eq!(first, (1, true), "one document, then the budget is spent");
+    assert_eq!(left, 2);
+    assert_eq!(
+        queued, 1,
+        "the delete queued its recompute and did not run it"
+    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body["deleted"].clone(), body["more"].clone()),
+        (json!(2), json!(false))
+    );
+    Ok(())
 }
