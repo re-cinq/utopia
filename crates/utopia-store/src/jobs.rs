@@ -952,9 +952,11 @@ pub fn free_connections(pool: &PgPool) -> u32 {
 /// the budget. Requeued without that check, such a job is claimed again on every start: on 2026-12-02 seven inference runs of
 /// one base reached 18 attempts with a budget of 3 and killed the pod 10 times. Returns (requeued, failed).
 ///
-/// A source sync marks its source `running` and opens a sync run before it reads; its handler closes both, also on an error.
-/// When the reclaim fails such a job and no other sync of that source is queued, it closes them instead, as a failed sync, so
-/// the scheduler and "sync now", which skip a running source, take it up again. The checkpoint is left as it was.
+/// What the handler of a job given up here would have closed on its own error, the reclaim closes instead:
+/// - a source sync: its open sync runs, and, unless another sync of the source is queued, the source's status, as a failed
+///   sync at this time (so the scheduler, which skips a running source, takes it up again after its interval, not at once);
+///   the checkpoint is left as it was;
+/// - an extraction: its document's graph status, unless another extraction of the document is queued.
 pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
     Ok(sqlx::query_as(
         "WITH reclaimed AS (
@@ -967,29 +969,55 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
                     locked_at = NULL, updated_at = now()
               WHERE status = 'running'
           RETURNING id, kind, payload, status, last_error),
-         stopped_syncs AS (
+         -- a sync job given up here, per source
+         failed_syncs AS (
              SELECT DISTINCT ON (r.payload->>'source_id') (r.payload->>'source_id')::uuid AS source_id, r.last_error
                FROM reclaimed r
               WHERE r.kind = 'sync_source' AND r.status = 'failed' AND r.payload ? 'source_id'
-                -- a sync still queued for that source (queued before, or requeued here) will close them itself
-                AND NOT EXISTS (SELECT 1 FROM jobs j
-                                 WHERE j.kind = 'sync_source' AND j.status = 'queued'
-                                   AND j.payload->>'source_id' = r.payload->>'source_id')
-                AND NOT EXISTS (SELECT 1 FROM reclaimed q
-                                 WHERE q.kind = 'sync_source' AND q.status = 'queued'
-                                   AND q.payload->>'source_id' = r.payload->>'source_id')
               ORDER BY r.payload->>'source_id', r.id
          ),
+         -- of those, the sources no other sync is queued for (queued before, or requeued here): a queued sync sets their status itself
+         stopped_syncs AS (
+             SELECT f.* FROM failed_syncs f
+              WHERE NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind = 'sync_source' AND j.status = 'queued'
+                                   AND j.payload->>'source_id' = f.source_id::text)
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind = 'sync_source' AND q.status = 'queued'
+                                   AND q.payload->>'source_id' = f.source_id::text)
+         ),
+         -- recorded as a failed sync now, as `finish_sync` records one, so the source is due again after its interval
+         -- rather than at once; the checkpoint is left as it was
          released AS (
-             UPDATE sources s SET last_sync_status = 'failed', last_sync_error = st.last_error
+             UPDATE sources s SET last_sync_status = 'failed', last_sync_error = st.last_error, last_sync_at = now()
                FROM stopped_syncs st
               WHERE s.id = st.source_id AND s.last_sync_status IN ('queued', 'running')
           RETURNING s.id),
+         -- every run still open for such a source belonged to a process that is gone; a queued sync opens a run of its own
          closed_runs AS (
-             UPDATE source_sync_runs ru SET finished_at = now(), status = 'failed', error = st.last_error
-               FROM stopped_syncs st
-              WHERE ru.source_id = st.source_id AND ru.status = 'running'
-          RETURNING ru.id)
+             UPDATE source_sync_runs ru SET finished_at = now(), status = 'failed', error = f.last_error
+               FROM failed_syncs f
+              WHERE ru.source_id = f.source_id AND ru.status = 'running'
+          RETURNING ru.id),
+         -- an extraction given up here, per document, unless another extraction of it is queued
+         stopped_extractions AS (
+             SELECT DISTINCT ON (r.payload->>'document_id') (r.payload->>'document_id')::uuid AS document_id, r.last_error
+               FROM reclaimed r
+              WHERE r.kind IN ('extract_document', 'extract_statements') AND r.status = 'failed'
+                AND r.payload ? 'document_id'
+                AND NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind IN ('extract_document', 'extract_statements') AND j.status = 'queued'
+                                   AND j.payload->>'document_id' = r.payload->>'document_id')
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind IN ('extract_document', 'extract_statements') AND q.status = 'queued'
+                                   AND q.payload->>'document_id' = r.payload->>'document_id')
+              ORDER BY r.payload->>'document_id', r.id
+         ),
+         failed_documents AS (
+             UPDATE documents d SET graph_status = 'failed', graph_error = se.last_error, updated_at = now()
+               FROM stopped_extractions se
+              WHERE d.id = se.document_id AND d.graph_status IN ('queued', 'extracting')
+          RETURNING d.id)
          SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'failed')
            FROM reclaimed",
     )

@@ -29,11 +29,15 @@ Read on the cluster:
 
 1. **The reclaim keeps the budget.** `jobs::reclaim_orphans` fails a running job whose attempts have
    reached `max_attempts`, with a `last_error` that says the process stopped on attempt n of m,
-   and queues the rest as before. A job that kills the process three times is out. A source sync
-   marks its source `running` and opens a sync run, and its handler closes both, also on an error;
-   when the reclaim fails such a job and no other sync of that source is queued, it closes them as a
-   failed sync, so the scheduler and "sync now" (which skip a running source) take it up again. The
-   checkpoint is not touched.
+   and queues the rest as before. A job that kills the process three times is out. What the
+   handler would have closed on its own error, the reclaim closes instead:
+   - a source sync: its open sync runs (they belong to a process that is gone), and, unless another
+     sync of the source is queued, the source's status as a failed sync at this time, as
+     `finish_sync` records one. The scheduler and "sync now" skip a running source, and a source is
+     due again only after its interval, so a sync that kills the process does not get a fresh budget
+     at once. The checkpoint is not touched.
+   - an extraction (`extract_document`, `extract_statements`): its document's graph status, to
+     `failed` with the reason, unless another extraction of the document is queued.
 2. **Queuing one job is atomic.** The guarded enqueues (`enqueue_unless_queued(_tx)`,
    `enqueue_unless_pending`, `enqueue_unless_queued_after`, `enqueue_queued_once_tx`) first take a
    transaction advisory lock on kind and payload (without `deferred_since`, as the twin check). A
@@ -51,16 +55,19 @@ running one may have missed (RC-021).
 ## Consequences
 
 - Tests: a reclaim fails the jobs at or over budget and queues the others; a stopped last sync
-  releases its source and closes its run without moving the checkpoint, unless another sync of the
-  source is queued; 48 concurrent callers queue one job once (without the lock 3 were queued in the
+  closes its run, and releases its source as synced now without moving the checkpoint unless
+  another sync of the source is queued; a stopped last extraction fails its document unless another
+  extraction of it is queued; 48 concurrent callers queue one job once (without the lock 3 were queued in the
   counter-check); an inference run waits for a run of its base claimed before it, also when that
   one has the higher id; another base or kind does not.
 - A job that is running when the pod is replaced (a rollout, not a crash) uses an attempt too; a
   long job replaced three times in a row now ends `failed` instead of looping. It is visible in
   the jobs list; an inference run is queued again by the periodic scan, other kinds by whatever
   queues them next.
-- An extraction job failed by the reclaim leaves its document in its current graph status, as a
-  handler failure without its own cleanup does.
 - The per-base wait covers inference runs only. Other whole-base jobs (`materialize_typed`,
   `prune_superseded`) keep their own locks or none; a start can still claim several of them at
   once.
+- Not covered here: inference runs started directly, not as
+  a job (`run_inference`, `settle_derivations`), are not serialized per base; and a deferred
+  inference job that goes back to the queue is not merged with a twin queued while it was claimed.
+  Both existed before this change.

@@ -25,7 +25,8 @@ async fn isolated_jobs() -> anyhow::Result<Option<PgPool>> {
     sqlx::raw_sql(
         "CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL);
          CREATE TEMP TABLE sources (LIKE public.sources INCLUDING ALL);
-         CREATE TEMP TABLE source_sync_runs (LIKE public.source_sync_runs INCLUDING ALL)",
+         CREATE TEMP TABLE source_sync_runs (LIKE public.source_sync_runs INCLUDING ALL);
+         CREATE TEMP TABLE documents (LIKE public.documents INCLUDING ALL)",
     )
     .execute(&pool)
     .await?;
@@ -242,19 +243,19 @@ async fn a_sync_that_used_its_attempts_releases_its_source() -> anyhow::Result<(
 
     reclaim_orphans(&pool).await?;
 
+    type SyncState = (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        String,
+        bool,
+    );
     let state = |id: Uuid| {
         let pool = pool.clone();
         async move {
-            sqlx::query_as::<
-                _,
-                (
-                    String,
-                    Option<String>,
-                    Option<chrono::DateTime<chrono::Utc>>,
-                    String,
-                ),
-            >(
-                "SELECT s.last_sync_status, s.last_sync_error, s.sync_checkpoint, r.status
+            sqlx::query_as::<_, SyncState>(
+                "SELECT s.last_sync_status, s.last_sync_error, s.sync_checkpoint, r.status,
+                        coalesce(s.last_sync_at > now() - interval '1 minute', false)
                    FROM sources s JOIN source_sync_runs r ON r.source_id = s.id WHERE s.id = $1",
             )
             .bind(id)
@@ -262,17 +263,96 @@ async fn a_sync_that_used_its_attempts_releases_its_source() -> anyhow::Result<(
             .await
         }
     };
-    let (status, error, kept, run) = state(sources[0]).await?;
+    let (status, error, kept, run, synced_now) = state(sources[0]).await?;
     assert_eq!((status.as_str(), run.as_str()), ("failed", "failed"));
     assert!(error.unwrap_or_default().contains("process stopped"));
     assert_eq!(kept, Some(checkpoint), "the checkpoint does not move");
-    for id in [sources[1], sources[2]] {
-        let (status, _, _, run) = state(id).await?;
-        assert_eq!(
-            (status.as_str(), run.as_str()),
-            ("running", "running"),
-            "a sync still queued for the source closes them itself"
-        );
+    assert!(
+        synced_now,
+        "recorded as a sync at this time, so it is not due again at once"
+    );
+    let (status, _, _, run, synced_now) = state(sources[1]).await?;
+    assert_eq!(
+        (status.as_str(), run.as_str(), synced_now),
+        ("running", "failed", false),
+        "a queued sync sets the source's status itself, but the dead run is closed"
+    );
+    let (status, _, _, run, _) = state(sources[2]).await?;
+    assert_eq!(
+        (status.as_str(), run.as_str()),
+        ("running", "running"),
+        "a sync with attempts left is queued again and keeps its run"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_extraction_that_used_its_attempts_fails_its_document() -> anyhow::Result<()> {
+    let Some(pool) = isolated_jobs().await? else {
+        return Ok(());
+    };
+    let kb = Uuid::now_v7();
+    // `stopped`: its last attempt died. `replaced`: same, but another extraction of it is queued. `retried`: attempts left.
+    let mut documents = Vec::new();
+    for name in ["stopped", "replaced", "retried"] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO documents (id, kb_id, filename, sha256, graph_status)
+             VALUES ($1, $2, $3, $3, 'extracting')",
+        )
+        .bind(id)
+        .bind(kb)
+        .bind(name)
+        .execute(&pool)
+        .await?;
+        documents.push(id);
     }
+    let extraction = |document: Uuid, kind: &'static str, status: &'static str, attempts: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+                 VALUES ($1, jsonb_build_object('document_id', $2::text), $3, $4, 3,
+                         CASE WHEN $3 = 'running' THEN now() END)",
+            )
+            .bind(kind)
+            .bind(document.to_string())
+            .bind(status)
+            .bind(attempts)
+            .execute(&pool)
+            .await
+        }
+    };
+    extraction(documents[0], "extract_statements", "running", 3).await?;
+    extraction(documents[1], "extract_document", "running", 3).await?;
+    extraction(documents[1], "extract_statements", "queued", 0).await?;
+    extraction(documents[2], "extract_document", "running", 1).await?;
+
+    reclaim_orphans(&pool).await?;
+
+    let graph = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT graph_status, graph_error FROM documents WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    let (status, error) = graph(documents[0]).await?;
+    assert_eq!(status, "failed");
+    assert!(error.unwrap_or_default().contains("process stopped"));
+    assert_eq!(
+        graph(documents[1]).await?.0,
+        "extracting",
+        "the queued extraction takes it"
+    );
+    assert_eq!(
+        graph(documents[2]).await?.0,
+        "extracting",
+        "its own job is queued again"
+    );
     Ok(())
 }
