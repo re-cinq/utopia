@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 /// The statement as it was before RC-023: the evidence is looked up inside `live`, for every statement.
 const LEGACY_SQL: &str = r#"WITH live AS (
-             SELECT f.id, lower(btrim(regexp_replace(f.phrase, '\\s+', ' ', 'g'))) AS phrase,
+             SELECT f.id, lower(btrim(regexp_replace(f.phrase, '\s+', ' ', 'g'))) AS phrase,
                     s.type_id AS subject_type_id, o.type_id AS object_type_id,
                     (f.object_id IS NULL) AS object_is_value,
                     s.canonical_name AS subject_name,
@@ -96,12 +96,13 @@ async fn seed(tx: &mut sqlx::Transaction<'_, Postgres>, facts: u32) -> anyhow::R
          CREATE TEMP TABLE chunks (LIKE public.chunks INCLUDING ALL) ON COMMIT DROP;
          CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING ALL) ON COMMIT DROP;
 
-         -- 40 subjects of class A, 40 of class B, 20 objects of class C
+         -- 40 subjects of class A, 40 of class B, 10 objects of class C, 10 of class D
          INSERT INTO entities (id, kb_id, type_id, canonical_name)
               SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, '{KB}',
                      CASE WHEN n <= 40 THEN '00000000-0000-4000-8000-0000000000a1'::uuid
                           WHEN n <= 80 THEN '00000000-0000-4000-8000-0000000000b1'::uuid
-                          ELSE '00000000-0000-4000-8000-0000000000c1'::uuid END,
+                          WHEN n <= 90 THEN '00000000-0000-4000-8000-0000000000c1'::uuid
+                          ELSE '00000000-0000-4000-8000-0000000000d1'::uuid END,
                      CASE WHEN n <= 80 THEN 'Company-' || n ELSE 'Object-' || n END
                 FROM generate_series(1, 100) n;
 
@@ -110,7 +111,7 @@ async fn seed(tx: &mut sqlx::Transaction<'_, Postgres>, facts: u32) -> anyhow::R
                      'chunk text number ' || n || ': the quick brown fox jumps over the lazy dog'
                 FROM generate_series(1, 50) n;
 
-         -- Phrases in three spellings of two phrases; ties in recorded_at (seven distinct minutes), so the id
+         -- Phrases in four spellings of two phrases (one with inner whitespace to collapse); ties in recorded_at (seven distinct minutes), so the id
          -- breaks them; some statements are not live, not open, or have no phrase, and do not count.
          INSERT INTO facts (id, kb_id, subject_id, object_id, object_value, confidence, valid_from,
                             valid_from_precision, layer, phrase, recorded_at, invalidated_at)
@@ -127,7 +128,8 @@ async fn seed(tx: &mut sqlx::Transaction<'_, Postgres>, facts: u32) -> anyhow::R
                           WHEN n % 17 = 0 THEN '   '
                           WHEN n % 3 = 0 THEN 'owns'
                           WHEN n % 3 = 1 THEN '  Owns '
-                          ELSE 'supplies' END,
+                          WHEN n % 2 = 0 THEN 'supplies   to'
+                          ELSE 'Supplies to' END,
                      '2026-01-01T10:00:00Z'::timestamptz + (n % 7) * interval '1 minute',
                      CASE WHEN n % 13 = 0 THEN '2026-06-01T00:00:00Z'::timestamptz END
                 FROM generate_series(1, {facts}) n;
@@ -151,16 +153,29 @@ async fn seed(tx: &mut sqlx::Transaction<'_, Postgres>, facts: u32) -> anyhow::R
     Ok(())
 }
 
-/// Evidence lookups the plan made, over all loops (an index scan of `fact_evidence` runs once per statement it serves).
-fn evidence_lookups(node: &serde_json::Value) -> f64 {
+/// Evidence lookups the plan made and evidence rows it read, over all loops (an index scan of `fact_evidence` runs
+/// once per statement it serves; a scan of the whole table would be one loop that reads every row).
+fn evidence_reads(node: &serde_json::Value) -> (f64, f64) {
     let own = if node["Relation Name"].as_str() == Some("fact_evidence") {
-        node["Actual Loops"].as_f64().unwrap_or(0.0)
+        let loops = node["Actual Loops"].as_f64().unwrap_or(0.0);
+        let rows = [
+            "Actual Rows",
+            "Rows Removed by Filter",
+            "Rows Removed by Index Recheck",
+        ]
+        .iter()
+        .map(|field| node[*field].as_f64().unwrap_or(0.0))
+        .sum::<f64>();
+        (loops, rows * loops)
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    own + node["Plans"]
-        .as_array()
-        .map_or(0.0, |children| children.iter().map(evidence_lookups).sum())
+    node["Plans"].as_array().map_or(own, |children| {
+        children
+            .iter()
+            .map(evidence_reads)
+            .fold(own, |(l, r), (cl, cr)| (l + cl, r + cr))
+    })
 }
 
 #[tokio::test]
@@ -193,9 +208,10 @@ async fn the_signatures_are_what_the_statement_before_rc_023_answered() -> anyho
         .collect();
     tx.rollback().await?;
 
-    // The seed is rich enough to mean something: groups that differ in the class at either end, in a literal
+    // The seed is rich enough to mean something: groups that differ in the class at either end (one phrase and
+    // subject class with two object classes), in a literal
     // object, groups with more than three statements, examples with a quote and examples without one.
-    assert!(now.len() >= 8, "{} groups: {now:#?}", now.len());
+    assert!(now.len() >= 12, "{} groups: {now:#?}", now.len());
     assert!(now.iter().any(|s| s.3), "a group with a literal object");
     assert!(
         now.iter().any(|s| s.4 > 3),
@@ -249,11 +265,16 @@ async fn the_signatures_look_up_evidence_for_the_examples_only() -> anyhow::Resu
     tx.rollback().await?;
 
     // Three examples per group, one evidence lookup each. The statement before RC-023 looked evidence up for
-    // every live statement: 14,313 lookups for the eight groups of this seed.
-    let lookups = evidence_lookups(&plan[0]["Plan"]);
+    // every live statement (14,313 lookups for the eight groups of the first version of this seed).
+    // A statement has at most three pieces of evidence in this seed, so an example reads at most three rows.
+    let (lookups, rows) = evidence_reads(&plan[0]["Plan"]);
     assert!(
         lookups <= (groups * 3) as f64,
         "{lookups} evidence lookups for {groups} groups: {plan:#}"
+    );
+    assert!(
+        rows <= (groups * 3 * 3) as f64,
+        "{rows} evidence rows read for {groups} groups: {plan:#}"
     );
     Ok(())
 }
