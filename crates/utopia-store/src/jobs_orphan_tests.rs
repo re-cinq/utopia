@@ -356,3 +356,114 @@ async fn an_extraction_that_used_its_attempts_fails_its_document() -> anyhow::Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_processing_that_used_its_attempts_fails_its_document() -> anyhow::Result<()> {
+    let Some(pool) = isolated_jobs().await? else {
+        return Ok(());
+    };
+    let (stopped, replaced) = (Uuid::now_v7(), Uuid::now_v7());
+    for id in [stopped, replaced] {
+        sqlx::query(
+            "INSERT INTO documents (id, kb_id, filename, sha256, status)
+             VALUES ($1, $2, $1::text, $1::text, 'embedding')",
+        )
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await?;
+    }
+    for (document, status, attempts) in [
+        (stopped, "running", 3),
+        (replaced, "running", 3),
+        (replaced, "queued", 0),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+             VALUES ('process_document', jsonb_build_object('document_id', $1::text), $2, $3, 3,
+                     CASE WHEN $2 = 'running' THEN now() END)",
+        )
+        .bind(document.to_string())
+        .bind(status)
+        .bind(attempts)
+        .execute(&pool)
+        .await?;
+    }
+
+    reclaim_orphans(&pool).await?;
+
+    let of = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, error FROM documents WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    let (status, error) = of(stopped).await?;
+    assert_eq!(
+        status, "failed",
+        "\"process again\" is offered for a failed document"
+    );
+    assert!(error.unwrap_or_default().contains("process stopped"));
+    assert_eq!(
+        of(replaced).await?.0,
+        "embedding",
+        "the queued processing takes it"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_payload_without_a_valid_id_does_not_stop_the_reclaim() -> anyhow::Result<()> {
+    let Some(pool) = isolated_jobs().await? else {
+        return Ok(());
+    };
+    let mut ids = Vec::new();
+    for (kind, payload, attempts) in [
+        (
+            "sync_source",
+            serde_json::json!({ "source_id": "not-a-uuid" }),
+            3,
+        ),
+        (
+            "extract_document",
+            serde_json::json!({ "document_id": "" }),
+            3,
+        ),
+        (
+            "process_document",
+            serde_json::json!({ "document_id": 7 }),
+            3,
+        ),
+        (
+            "embed_names",
+            serde_json::json!({ "kb_id": Uuid::now_v7() }),
+            1,
+        ),
+    ] {
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+                 VALUES ($1, $2, 'running', $3, 3, now()) RETURNING id",
+            )
+            .bind(kind)
+            .bind(payload)
+            .bind(attempts)
+            .fetch_one(&pool)
+            .await?,
+        );
+    }
+
+    let (requeued, failed) = reclaim_orphans(&pool).await?;
+
+    assert_eq!((requeued, failed), (1, 3));
+    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status = 'running'")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(running, 0, "no job is left running");
+    Ok(())
+}

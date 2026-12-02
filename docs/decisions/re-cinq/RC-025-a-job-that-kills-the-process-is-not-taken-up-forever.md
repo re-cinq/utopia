@@ -37,7 +37,12 @@ Read on the cluster:
      due again only after its interval, so a sync that kills the process does not get a fresh budget
      at once. The checkpoint is not touched.
    - an extraction (`extract_document`, `extract_statements`): its document's graph status, to
-     `failed` with the reason, unless another extraction of the document is queued.
+     `failed` with the reason, unless another extraction of the document is queued;
+   - a processing (`process_document`): its document's status, to `failed` with the reason (the
+     library offers "process again" for a failed document), unless another processing is queued.
+
+   A payload whose id is not a UUID skips only that closing; the job is still failed or queued, so
+   one bad row cannot roll back the whole reclaim.
 2. **Queuing one job is atomic.** The guarded enqueues (`enqueue_unless_queued(_tx)`,
    `enqueue_unless_pending`, `enqueue_unless_queued_after`, `enqueue_queued_once_tx`) first take a
    transaction advisory lock on kind and payload (without `deferred_since`, as the twin check). A
@@ -56,8 +61,8 @@ running one may have missed (RC-021).
 
 - Tests: a reclaim fails the jobs at or over budget and queues the others; a stopped last sync
   closes its run, and releases its source as synced now without moving the checkpoint unless
-  another sync of the source is queued; a stopped last extraction fails its document unless another
-  extraction of it is queued; 48 concurrent callers queue one job once (without the lock 3 were queued in the
+  another sync of the source is queued; a stopped last extraction or processing fails its document
+  unless another one of it is queued; a payload id that is not a UUID does not stop the reclaim; 48 concurrent callers queue one job once (without the lock 3 were queued in the
   counter-check); an inference run waits for a run of its base claimed before it, also when that
   one has the higher id; another base or kind does not.
 - A job that is running when the pod is replaced (a rollout, not a crash) uses an attempt too; a
@@ -67,7 +72,7 @@ running one may have missed (RC-021).
 - The per-base wait covers inference runs only. Other whole-base jobs (`materialize_typed`,
   `prune_superseded`) keep their own locks or none; a start can still claim several of them at
   once.
-- Not covered here: inference runs started directly, not as
-  a job (`run_inference`, `settle_derivations`), are not serialized per base; and a deferred
-  inference job that goes back to the queue is not merged with a twin queued while it was claimed.
-  Both existed before this change.
+- Not covered here, each existing before this change: inference runs started directly, not as a
+  job (`run_inference`, `settle_derivations`), are not serialized per base; a deferred inference
+  job that goes back to the queue is not merged with a twin queued while it was claimed; a sync
+  given up by the reclaim raises no `source.sync_failed` alert, its source shows the error.

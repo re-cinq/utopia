@@ -956,7 +956,10 @@ pub fn free_connections(pool: &PgPool) -> u32 {
 /// - a source sync: its open sync runs, and, unless another sync of the source is queued, the source's status, as a failed
 ///   sync at this time (so the scheduler, which skips a running source, takes it up again after its interval, not at once);
 ///   the checkpoint is left as it was;
-/// - an extraction: its document's graph status, unless another extraction of the document is queued.
+/// - an extraction: its document's graph status, unless another extraction of the document is queued;
+/// - a processing (`process_document`): its document's status, unless another processing of it is queued.
+///
+/// A payload whose id is not a UUID only skips that closing; the job itself is still failed or queued.
 pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
     Ok(sqlx::query_as(
         "WITH reclaimed AS (
@@ -973,7 +976,7 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
          failed_syncs AS (
              SELECT DISTINCT ON (r.payload->>'source_id') (r.payload->>'source_id')::uuid AS source_id, r.last_error
                FROM reclaimed r
-              WHERE r.kind = 'sync_source' AND r.status = 'failed' AND r.payload ? 'source_id'
+              WHERE r.kind = 'sync_source' AND r.status = 'failed' AND r.payload->>'source_id' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
               ORDER BY r.payload->>'source_id', r.id
          ),
          -- of those, the sources no other sync is queued for (queued before, or requeued here): a queued sync sets their status itself
@@ -1004,7 +1007,7 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
              SELECT DISTINCT ON (r.payload->>'document_id') (r.payload->>'document_id')::uuid AS document_id, r.last_error
                FROM reclaimed r
               WHERE r.kind IN ('extract_document', 'extract_statements') AND r.status = 'failed'
-                AND r.payload ? 'document_id'
+                AND r.payload->>'document_id' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
                 AND NOT EXISTS (SELECT 1 FROM jobs j
                                  WHERE j.kind IN ('extract_document', 'extract_statements') AND j.status = 'queued'
                                    AND j.payload->>'document_id' = r.payload->>'document_id')
@@ -1017,6 +1020,25 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
              UPDATE documents d SET graph_status = 'failed', graph_error = se.last_error, updated_at = now()
                FROM stopped_extractions se
               WHERE d.id = se.document_id AND d.graph_status IN ('queued', 'extracting')
+          RETURNING d.id),
+         -- a processing (parse, index, embed) given up here, per document, unless another processing of it is queued
+         stopped_processing AS (
+             SELECT DISTINCT ON (r.payload->>'document_id') (r.payload->>'document_id')::uuid AS document_id, r.last_error
+               FROM reclaimed r
+              WHERE r.kind = 'process_document' AND r.status = 'failed'
+                AND r.payload->>'document_id' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                AND NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind = 'process_document' AND j.status = 'queued'
+                                   AND j.payload->>'document_id' = r.payload->>'document_id')
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind = 'process_document' AND q.status = 'queued'
+                                   AND q.payload->>'document_id' = r.payload->>'document_id')
+              ORDER BY r.payload->>'document_id', r.id
+         ),
+         failed_processing AS (
+             UPDATE documents d SET status = 'failed', error = sp.last_error, updated_at = now()
+               FROM stopped_processing sp
+              WHERE d.id = sp.document_id AND d.status IN ('pending', 'parsing', 'indexing', 'embedding')
           RETURNING d.id)
          SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'failed')
            FROM reclaimed",
