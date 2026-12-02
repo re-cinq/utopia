@@ -132,7 +132,7 @@ async fn seed(tx: &mut sqlx::Transaction<'_, Postgres>, facts: u32) -> anyhow::R
                      CASE WHEN n % 5 = 0 THEN NULL
                           ELSE ('00000000-0000-4000-8000-' || lpad((81 + n % 20)::text, 12, '0'))::uuid END,
                      CASE WHEN n % 5 = 0 THEN jsonb_build_object('value', 'v' || (n % 3)) END,
-                     0.9, '2023-01-01', 'day',
+                     0.9, '2023-01-01T00:00:00Z', 'day',
                      -- an open statement always has a phrase (`facts_open_statement_shape`); the one without is typed
                      CASE WHEN n % 11 = 0 OR n % 19 = 0 THEN 'typed' ELSE 'open' END,
                      CASE WHEN n % 19 = 0 THEN NULL
