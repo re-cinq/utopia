@@ -912,6 +912,8 @@ export const en = {
       "present in the source. Deleting removes them from the base and retires the facts that " +
       "had no other source. Their content is kept, and a deleted document can be restored.",
     cleanupConfirm: "Delete them",
+    cleanupMore: (n: number) =>
+      `Deleted ${n} so far; more are left, clean up again to continue.`,
     deleteSourceTitle: "Delete this source",
     deleteSourceBody: (name: string) =>
       `Type “${name}” to confirm. Documents are kept and move to Uploads; ` +

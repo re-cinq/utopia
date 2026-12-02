@@ -2535,7 +2535,7 @@ export const api = {
       method: "DELETE",
     }),
   cleanupMissing: (kbId: string, sourceId: string) =>
-    request<{ deleted: number }>(
+    request<{ deleted: number; more?: boolean }>(
       `/api/v1/kbs/${kbId}/sources/${sourceId}/missing/cleanup`,
       {
         method: "POST",

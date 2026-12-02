@@ -925,6 +925,24 @@ pub async fn list_missing(pool: &PgPool, source_id: Uuid) -> AppResult<Vec<Uuid>
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// At most `limit` of the source's documents marked missing and not yet deleted.
+pub async fn list_missing_batch(
+    pool: &PgPool,
+    source_id: Uuid,
+    limit: i64,
+) -> AppResult<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM documents
+          WHERE source_id = $1 AND missing_since IS NOT NULL AND deleted_at IS NULL
+          LIMIT $2",
+    )
+    .bind(source_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 pub async fn set_status(pool: &PgPool, id: Uuid, status: &str) -> AppResult<()> {
     // Starting processing again: the reader model that was missing last time no longer counts; if it still can't be read, it is recorded again
     sqlx::query(
@@ -1133,6 +1151,27 @@ pub async fn delete(
     id: Uuid,
     actor: Option<Uuid>,
 ) -> AppResult<DeletionReport> {
+    delete_settling(pool, kb_id, id, actor, true).await
+}
+
+/// [`delete`] for a bulk cleanup (RC-022): the document and its facts are void when this returns, and the recompute of the attestations the delete leaves is
+/// left to the `reattest_facts` task committed with it, which a worker runs. A batch of deletes does not wait for one recompute per document.
+pub async fn delete_queueing_reattest(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Uuid,
+    actor: Option<Uuid>,
+) -> AppResult<DeletionReport> {
+    delete_settling(pool, kb_id, id, actor, false).await
+}
+
+async fn delete_settling(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Uuid,
+    actor: Option<Uuid>,
+    settle: bool,
+) -> AppResult<DeletionReport> {
     let mut tx = pool.begin().await?;
     lock_document_source_tx(&mut tx, id).await?;
     let hit = sqlx::query(
@@ -1200,7 +1239,9 @@ pub async fn delete(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    settle_reattest(pool, reattest).await?;
+    if settle {
+        settle_reattest(pool, reattest).await?;
+    }
     Ok(DeletionReport {
         deletion_id,
         invalidated_facts: fact_ids.len(),

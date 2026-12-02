@@ -570,8 +570,19 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             let fact_ids: Vec<Uuid> =
                 serde_json::from_value(job.payload.get("fact_ids").cloned().unwrap_or_default())?;
             utopia_store::documents::reattest_facts(&st.pool, kb_id, &fact_ids).await?;
-            // A derivation reads the attestations just recomputed: a push that revived a document leaves both to this task (RC-021)
-            api::documents_routes::settle_derivations(st, kb_id).await?;
+            // A derivation reads the attestations just recomputed, so it is queued after them: one queued run per base covers any number of these
+            // tasks (a cleanup of 500 documents queues 500 of them), and a run that is already queued has not read anything yet (RC-021, RC-022)
+            if utopia_store::kbs::get(&st.pool, kb_id)
+                .await?
+                .materialize_inferences
+            {
+                utopia_store::jobs::enqueue_unless_queued(
+                    &st.pool,
+                    "materialize_inferences",
+                    serde_json::json!({ "kb_id": kb_id }),
+                )
+                .await?;
+            }
             st.emit_graph(kb_id);
             Ok(())
         }

@@ -339,16 +339,73 @@ pub async fn update(
     Ok(Json(json!({ "source": mask_secrets(source) })))
 }
 
-/// Bulk delete all documents under this source that are "not in the source" (flagged by url reconciliation / custom tombstones).
+/// How long one cleanup request keeps deleting, and how many documents it takes up at most (RC-022). A request that ran to the end of a large backlog
+/// outlived its caller's wait, and the caller counted the cleanup as failed.
+const CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+const CLEANUP_BATCH: i64 = 500;
+
+/// Bulk delete the documents under this source that are "not in the source" (flagged by url reconciliation / custom tombstones), as many as the budget allows.
+/// The reply says how many were deleted and whether more are left, so the next call goes on.
 pub async fn cleanup_missing(
     State(state): State<AppState>,
     caller: SessionOrToken,
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     source_to_manage(&state, &caller, kb_id, source_id).await?;
-    let ids = utopia_store::documents::list_missing(&state.pool, source_id).await?;
-    for id in &ids {
-        utopia_store::documents::delete(&state.pool, kb_id, *id, Some(caller.user.id)).await?;
+    let (deleted, more) = cleanup_batch(
+        &state,
+        kb_id,
+        source_id,
+        Some(caller.user.id),
+        CLEANUP_BUDGET,
+        CLEANUP_BATCH,
+    )
+    .await?;
+    Ok(Json(json!({ "deleted": deleted, "more": more })))
+}
+
+/// How long the derivation run at the end of a batch may take before the request answers without it: the run queued behind each delete's recompute covers it.
+const CLEANUP_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Deletes marked-missing documents one at a time until the budget is spent (at least one is tried), their attestation recompute left to the worker.
+/// A delete that waits on a lock past the budget is dropped, which rolls its transaction back, and the batch ends there with `more` set.
+pub(crate) async fn cleanup_batch(
+    state: &AppState,
+    kb_id: Uuid,
+    source_id: Uuid,
+    actor: Option<Uuid>,
+    budget: std::time::Duration,
+    batch: i64,
+) -> utopia_core::AppResult<(usize, bool)> {
+    let started = std::time::Instant::now();
+    let ids =
+        utopia_store::documents::list_missing_batch(&state.pool, source_id, batch + 1).await?;
+    let mut more = ids.len() as i64 > batch;
+    let mut deleted = 0;
+    for id in ids.iter().take(batch as usize) {
+        if deleted > 0 && started.elapsed() >= budget {
+            more = true;
+            break;
+        }
+        // The first delete gets the whole budget at least once more than a second, so a lone slow document is still tried
+        let left = budget
+            .saturating_sub(started.elapsed())
+            .max(std::time::Duration::from_secs(1));
+        let done = tokio::time::timeout(
+            left,
+            utopia_store::documents::delete_queueing_reattest(&state.pool, kb_id, *id, actor),
+        )
+        .await;
+        match done {
+            Ok(result) => {
+                result?;
+            }
+            Err(_elapsed) => {
+                more = true;
+                break;
+            }
+        }
+        deleted += 1;
         let search = state.search.clone();
         let did = id.to_string();
         tokio::task::spawn_blocking(move || search.delete_document(&did))
@@ -356,13 +413,23 @@ pub async fn cleanup_missing(
             .map_err(|e| utopia_core::AppError::Other(e.into()))?
             .map_err(utopia_core::AppError::Other)?;
     }
-    // Same wrap-up as single deletion: the premise is gone, so the derived state follows at once, rather than being left to the next scheduled derivation (#875).
-    // A batch is pushed only once
-    if !ids.is_empty() {
-        super::documents_routes::settle_derivations(&state, kb_id).await?;
+    // Same wrap-up as single deletion: the premise is gone, so the derived state follows, rather than being left to the next scheduled derivation (#875).
+    // A batch is pushed only once; a run that outlasts its budget is dropped, and the one queued behind each recompute makes up for it
+    if deleted > 0 {
+        match tokio::time::timeout(
+            CLEANUP_SETTLE_BUDGET,
+            super::documents_routes::settle_derivations(state, kb_id),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                tracing::warn!(%kb_id, "cleanup: derivation run left to the queued one after {CLEANUP_SETTLE_BUDGET:?}");
+            }
+        }
     }
     state.emit_source(kb_id);
-    Ok(Json(json!({ "deleted": ids.len() })))
+    Ok((deleted, more))
 }
 
 #[cfg(test)]
