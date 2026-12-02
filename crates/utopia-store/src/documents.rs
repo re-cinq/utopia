@@ -1387,6 +1387,20 @@ pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document
     Ok(document)
 }
 
+/// [`restore`] for a push that finds its document in the trash (RC-021): the document and its facts are live when this returns, and the recompute of their
+/// attestations is left to the `reattest_facts` task that was committed with the restore, which a worker runs. The caller's wait is the restore, not the
+/// recompute, which on a busy store takes tens of seconds to minutes (454 s at most on the internal cluster, 2026-12-01).
+pub async fn restore_queueing_reattest(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Uuid,
+) -> AppResult<Document> {
+    let mut tx = pool.begin().await?;
+    let (document, _queued) = restore_tx(&mut tx, kb_id, id).await?;
+    tx.commit().await?;
+    Ok(document)
+}
+
 async fn restore_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
