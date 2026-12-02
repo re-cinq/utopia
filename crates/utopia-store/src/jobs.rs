@@ -97,6 +97,27 @@ const FIND_QUEUED_SQL: &str = concat!(
 /// The same kind of task with the same payload already queued is not queued again: when a batch of documents each finish extraction and all want to trigger the same library-level task
 /// (type resolution, reconciliation), queuing ten times runs it ten times, and the last nine see the library as the first run left it.
 /// Returns None = one is already queued
+/// Serialize the callers that queue one kind with one payload, until the caller's transaction ends (RC-025).
+///
+/// The guarded inserts below check for a twin with `NOT EXISTS` and insert in one statement, which is not atomic against a
+/// concurrent insert: on the internal cluster on 2026-12-02 five `reattest_facts` workers that finished together each saw no
+/// queued inference run for their base and inserted one, within four milliseconds. Holding this lock first, a caller's statement
+/// starts after the previous caller committed and sees its row. The key leaves out `deferred_since`, as the twin check does.
+async fn lock_enqueue(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    payload: &serde_json::Value,
+) -> AppResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || ' ' || ($2::jsonb - 'deferred_since')::text, 25))",
+    )
+    .bind(kind)
+    .bind(payload)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Queue a thing unless the same thing is **already queued or running**.
 ///
 /// The only difference from [`enqueue_unless_queued`] is the "running" half, and that half is what batch edits
@@ -114,6 +135,7 @@ pub async fn enqueue_unless_pending(
     after: Duration,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
+    lock_enqueue(&mut tx, kind, &payload).await?;
     let row: Option<(i64,)> = sqlx::query_as(ENQUEUE_UNLESS_PENDING_SQL)
         .bind(kind)
         .bind(payload)
@@ -146,6 +168,7 @@ pub async fn enqueue_unless_queued_tx(
     kind: &str,
     payload: serde_json::Value,
 ) -> AppResult<Option<i64>> {
+    lock_enqueue(tx, kind, &payload).await?;
     let row: Option<(i64,)> = sqlx::query_as(ENQUEUE_UNLESS_QUEUED_SQL)
         .bind(kind)
         .bind(payload)
@@ -171,6 +194,7 @@ pub async fn enqueue_queued_once_tx(
             "max_attempts must be between 1 and 32".into(),
         ));
     }
+    lock_enqueue(tx, kind, &payload).await?;
     let inserted: Option<i64> = sqlx::query_scalar(ENQUEUE_QUEUED_ONCE_SQL)
         .bind(kind)
         .bind(&payload)
@@ -201,6 +225,7 @@ pub async fn enqueue_unless_queued_after(
     after: Duration,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
+    lock_enqueue(&mut tx, kind, &payload).await?;
     let row: Option<(i64,)> = sqlx::query_as(ENQUEUE_UNLESS_QUEUED_AFTER_SQL)
         .bind(kind)
         .bind(payload)
@@ -224,6 +249,28 @@ pub async fn pending_for_kb(pool: &PgPool, kind: &str, kb_id: Uuid) -> AppResult
     )
     .bind(kind)
     .bind(kb_id.to_string())
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether a job of this kind for this base, claimed earlier (a lower id), is still running (RC-025).
+///
+/// A handler that works on a whole base asks this first and defers when it is true, so two runs of one base never hold the
+/// base in memory at once; the earliest one always goes ahead, so two runs that ask at the same moment cannot defer each other.
+pub async fn running_twin_before(
+    pool: &PgPool,
+    kind: &str,
+    kb_id: Uuid,
+    job_id: i64,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs
+                         WHERE kind = $1 AND status = 'running'
+                           AND payload->>'kb_id' = $2 AND id < $3)",
+    )
+    .bind(kind)
+    .bind(kb_id.to_string())
+    .bind(job_id)
     .fetch_one(pool)
     .await?)
 }
@@ -895,6 +942,30 @@ pub fn free_connections(pool: &PgPool) -> u32 {
         .saturating_add(pool.num_idle() as u32)
 }
 
+/// Put the jobs still marked running at start back in the queue, or fail the ones that have used their attempts (RC-025).
+///
+/// The claim counts an attempt, but a job that kills the process never reaches the failure branch that compares attempts with
+/// the budget. Requeued without that check, such a job is claimed again on every start: on 2026-12-02 seven inference runs of
+/// one base reached 18 attempts with a budget of 3 and killed the pod 10 times. Returns (requeued, failed).
+pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "WITH reclaimed AS (
+             UPDATE jobs
+                SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+                    last_error = CASE WHEN attempts >= max_attempts
+                        THEN format('the process stopped while this job ran, on attempt %s of %s; not taken up again',
+                                    attempts, max_attempts)
+                        ELSE last_error END,
+                    locked_at = NULL, updated_at = now()
+              WHERE status = 'running'
+          RETURNING status)
+         SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'failed')
+           FROM reclaimed",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Worker scheduling loop: while the running task count is below the target concurrency, keep claiming (if work exists, dispatch again immediately),
 /// when idle wait for a queue notification, with a 2s poll as backup (#517); each task runs in its own tokio task, so long extractions no longer block synchronous work.
 /// When the regular slots are full, [`NO_CHAT_LANE`] further slots claim only tasks that do not call the chat model.
@@ -914,21 +985,19 @@ pub async fn run_worker<M, F, Fut>(
     let running = Arc::new(AtomicUsize::new(0));
     let in_lane = Arc::new(AtomicUsize::new(0));
     // Orphan reclaim: when the process is killed, running tasks have no one to clean up, so documents stay stuck in extracting forever.
-    // In a single-process deployment, any task still marked running at startup must be an orphan: requeue all of them (handlers are all idempotent).
-    match sqlx::query(
-        "UPDATE jobs SET status = 'queued', locked_at = NULL, updated_at = now()
-         WHERE status = 'running'",
-    )
-    .execute(&pool)
-    .await
-    {
-        Ok(r) if r.rows_affected() > 0 => {
-            tracing::warn!(
-                count = r.rows_affected(),
-                "回收孤儿任务（上次进程退出时正在运行）"
-            );
+    // In a single-process deployment, any task still marked running at startup must be an orphan (RC-025: within its attempts).
+    match reclaim_orphans(&pool).await {
+        Ok((requeued, failed)) => {
+            if requeued > 0 {
+                tracing::warn!(count = requeued, "回收孤儿任务（上次进程退出时正在运行）");
+            }
+            if failed > 0 {
+                tracing::error!(
+                    count = failed,
+                    "orphaned jobs that had used their attempts were failed instead of queued again"
+                );
+            }
         }
-        Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "failed to reclaim orphaned jobs"),
     }
     tracing::info!(
@@ -1049,6 +1118,10 @@ mod plan_tests;
 #[cfg(test)]
 #[path = "jobs_headroom_tests.rs"]
 mod headroom_tests;
+
+#[cfg(test)]
+#[path = "jobs_orphan_tests.rs"]
+mod orphan_tests;
 
 #[cfg(test)]
 mod tests {

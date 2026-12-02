@@ -534,6 +534,23 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload is missing kb_id"))?;
+            // One run per base at a time (RC-025): each run holds the whole base in memory, and seven at once killed the pod.
+            // A later twin waits for the earlier one; deferring does not use up its attempts
+            if utopia_store::jobs::running_twin_before(
+                &st.pool,
+                "materialize_inferences",
+                kb_id,
+                job.id,
+            )
+            .await?
+            {
+                return Err(anyhow::anyhow!(
+                    "an earlier inference run of this base is still running"
+                )
+                .context(utopia_core::Deferred::new(
+                    std::time::Duration::from_secs(30),
+                )));
+            }
             utopia_store::reasoning::mark_inference_ran(&st.pool, kb_id).await?;
             let report = utopia_store::reasoning::materialize(&st.pool, kb_id).await?;
             // **Compare at the due time**: `materialize` already compares what this round computed against what the library holds,
