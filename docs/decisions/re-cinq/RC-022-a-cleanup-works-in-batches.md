@@ -30,10 +30,17 @@ On the internal cluster on 2026-12-02 (re.66, after RC-020 and RC-021):
   seconds (`CLEANUP_BUDGET`; at least one is always deleted). It answers `{"deleted": n, "more":
   bool}`; `more` is true when documents are still marked missing. A caller that wants the rest
   calls again; the caller that runs after each test report does so with its next report.
+- A delete that waits (on a source or timeline lock) past the budget is dropped, which rolls its
+  transaction back, and the batch ends with `more` set; the derivation run at the end of the batch
+  is dropped after 60 seconds the same way. The request therefore answers within about two
+  minutes, far inside its caller's 5.
 - The deletes of a cleanup leave the attestation recompute to the `reattest_facts` task each one
-  committed (`documents::delete_queueing_reattest`, as RC-021 does for a restore). The derivation run
-  at the end of the batch stays in the request, and the task settles derivations again after its
-  recompute (RC-021). `documents::delete` is unchanged.
+  committed (`documents::delete_queueing_reattest`, as RC-021 does for a restore). `documents::delete`
+  is unchanged.
+- The `reattest_facts` task no longer runs a derivation itself: it queues one `materialize_inferences`
+  run for the base unless one is already queued (RC-021 had it run one each, which a batch of 500
+  would have turned into 500 full runs). The derivation run at the end of the batch stays in the
+  request, so a cleanup still retires what its documents concluded (#875).
 
 ## Consequences
 
@@ -41,7 +48,7 @@ On the internal cluster on 2026-12-02 (re.66, after RC-020 and RC-021):
   allows per call; it was not measured per delete.
 - Facts of a marked document stand until its delete runs, as before; with a backlog that is
   longer than it was meant to be, until the calls catch up.
-- The reply gains a field. The web client shows `deleted` and ignores the rest.
+- The reply gains a field. The web client shows a toast with the count when `more` is set.
 - Listing the marked documents is a sequential read of the source's documents (6 to 8 seconds in
   the slow-statement log of 2026-12-02); it is done once per call and counts against the budget.
   An index for it is left out.

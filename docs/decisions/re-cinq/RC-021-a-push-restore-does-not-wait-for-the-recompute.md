@@ -31,7 +31,7 @@ commits the restore and returns. The `reattest_facts` task that `restore_tx` alr
 the restore stays queued, and a worker runs it. `ingest_sources` uses it where a push that declares
 its identity (`Identity::Declared`: statements and api push) finds its document in the trash, and
 leaves out its own `settle_derivations`, because derivations read the attestations. The
-`reattest_facts` worker runs `settle_derivations` after the recompute. A person's undo
+`reattest_facts` worker queues one `materialize_inferences` run for the base after the recompute, unless one is queued already (RC-022). A person's undo
 (`documents_routes`), pull syncs and every other caller keep `restore` and still recompute before
 they return.
 
@@ -44,6 +44,6 @@ they return.
   recomputes only values that differ (RC-010), so a second run changes nothing.
 - The queue gets one task per restore; 132 were created in the hour measured.
 - `reindex` still runs inside the push after the restore; it was not measured and is left as it is.
-- The `reattest_facts` task now also runs `settle_derivations` when it finishes (every run of the task, also one left over from a delete); the derivation is idempotent.
+- The `reattest_facts` task now also queues a derivation run for the base when it finishes (every run of the task, also one left over from a delete), coalesced with one already queued.
 - A restore still locks the timelines of its facts, so two pushes whose facts share a timeline wait
   for each other for the restore's own time.
