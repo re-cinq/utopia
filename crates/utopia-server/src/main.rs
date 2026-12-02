@@ -559,7 +559,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             }
             Ok(())
         }
-        // RC-023: a cleanup of marked-missing documents that its request did not finish goes on here, a batch per run
+        // RC-024: a cleanup of marked-missing documents that its request did not finish goes on here, a batch per run
         api::sources_routes::CLEANUP_KIND => {
             let id_of = |key: &str| -> anyhow::Result<Uuid> {
                 job.payload

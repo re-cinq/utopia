@@ -1,4 +1,4 @@
-# RC-023 · An unfinished cleanup goes on in a task
+# RC-024 · An unfinished cleanup goes on in a task
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed.
 

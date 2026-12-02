@@ -365,7 +365,7 @@ async fn a_cleanup_stops_at_its_budget_and_the_next_call_goes_on() -> anyhow::Re
     Ok(())
 }
 
-/// RC-023: a cleanup that leaves documents behind queues one task that goes on, and the task queues the next run until none is marked.
+/// RC-024: a cleanup that leaves documents behind queues one task that goes on, and the task queues the next run until none is marked.
 #[tokio::test]
 async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {

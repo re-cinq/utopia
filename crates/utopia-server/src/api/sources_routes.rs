@@ -367,7 +367,7 @@ pub async fn cleanup_missing(
     Ok(Json(json!({ "deleted": deleted, "more": more })))
 }
 
-/// The task that goes on with a cleanup whose request ran out of budget (RC-023): one per source at a time.
+/// The task that goes on with a cleanup whose request ran out of budget (RC-024): one per source at a time.
 pub(crate) const CLEANUP_KIND: &str = "cleanup_missing";
 
 async fn queue_cleanup(
