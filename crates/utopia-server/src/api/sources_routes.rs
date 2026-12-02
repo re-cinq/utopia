@@ -402,6 +402,13 @@ async fn continue_cleanup_within(
     batch: i64,
 ) -> utopia_core::AppResult<(usize, bool)> {
     let (deleted, more) = cleanup_batch(state, kb_id, source_id, None, budget, batch).await?;
+    // A run that deleted nothing while documents are left (its first delete waited out the budget) fails, so the task's own bounded retries apply
+    // and a source that cannot be cleaned shows as a failed task instead of running forever
+    if more && deleted == 0 {
+        return Err(utopia_core::AppError::Other(anyhow::anyhow!(
+            "cleanup made no progress: documents are still marked missing"
+        )));
+    }
     if more {
         queue_cleanup(&state.pool, kb_id, source_id).await?;
     }
@@ -437,10 +444,18 @@ pub(crate) async fn cleanup_batch(
             .max(std::time::Duration::from_secs(1));
         let done = tokio::time::timeout(
             left,
-            utopia_store::documents::delete_queueing_reattest(&state.pool, kb_id, *id, actor),
+            utopia_store::documents::delete_marked_missing(
+                &state.pool,
+                kb_id,
+                source_id,
+                *id,
+                actor,
+            ),
         )
         .await;
         match done {
+            // Found again since it was listed (a push or sync cleared its mark), or deleted by another run: not ours to delete
+            Ok(Ok(false)) => continue,
             Ok(result) => {
                 result?;
             }
@@ -473,6 +488,12 @@ pub(crate) async fn cleanup_batch(
         }
     }
     state.emit_source(kb_id);
+    // Documents marked while the batch ran are not on its list: look once more before saying that none is left
+    if !more {
+        more = !utopia_store::documents::list_missing_batch(&state.pool, source_id, 1)
+            .await?
+            .is_empty();
+    }
     Ok((deleted, more))
 }
 

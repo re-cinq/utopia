@@ -26,9 +26,14 @@ On the internal cluster on 2026-12-02 (re.67):
 - When a request's batch ends with `more`, it queues one `cleanup_missing` task for the source
   (not a second one while one is queued). The reply is unchanged.
 - A run of the task is one batch like the request's (same budget and size, deletes by the
-  engine), and it queues the next run while documents are still marked. Runs of one source follow
-  each other; they do not overlap unless a request arrives meanwhile, which a delete of an already
-  deleted document survives (the batch stops with the error and the task is retried).
+  engine), and it queues the next run while documents are still marked. Before it says that none
+  is left it looks once more, so documents marked while it ran are not missed.
+- A cleanup deletes a document only while it is still marked missing under the source, decided
+  inside the delete's transaction (`documents::delete_marked_missing`). A document a push or sync
+  found again after the batch listed it is left alone, and so is one another run deleted first,
+  so two runs of one source that overlap do not fail each other.
+- A run that deletes nothing while documents are left fails, so the task's bounded retries apply
+  and a source that cannot be cleaned shows as a failed task.
 
 ## Consequences
 

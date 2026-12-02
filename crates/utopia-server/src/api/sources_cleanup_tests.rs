@@ -392,14 +392,26 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         let budget = std::time::Duration::from_secs(45);
         let first = super::continue_cleanup_within(&f.state, f.kb, f.source, budget, 1).await?;
         let after_first = queued(f.pool.clone(), f.source).await?;
-        // the worker claims the task and runs it; each run that leaves documents queues the next
-        sqlx::query(
-            "DELETE FROM jobs WHERE kind = 'cleanup_missing' AND payload->>'source_id' = $1",
+        // a document found again after the cleanup listed it is not deleted
+        let (found_again, _, _) = f.reading("cup-live").await?;
+        let spared = !utopia_store::documents::delete_marked_missing(
+            &f.pool,
+            f.kb,
+            f.source,
+            found_again,
+            None,
+        )
+        .await?;
+        // the worker claims the queued task and runs it through its dispatch, as it would any task
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "DELETE FROM jobs WHERE kind = 'cleanup_missing' AND payload->>'source_id' = $1
+             RETURNING id, kind, payload, attempts, max_attempts, now() AS locked_at",
         )
         .bind(f.source.to_string())
-        .execute(&f.pool)
+        .fetch_one(&f.pool)
         .await?;
-        let second = super::continue_cleanup_within(&f.state, f.kb, f.source, budget, 2).await?;
+        crate::dispatch(&f.state, &job).await?;
+        let second = spared;
         let after_last = queued(f.pool.clone(), f.source).await?;
         let left = utopia_store::documents::list_missing_batch(&f.pool, f.source, 10)
             .await?
@@ -422,8 +434,8 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
     );
     assert_eq!(
         (second, after_last, left),
-        ((2, false), 0, 0),
-        "the last run queues nothing"
+        (true, 0, 0),
+        "a document not marked is spared; the dispatched run deletes the rest and queues nothing"
     );
     Ok(())
 }
