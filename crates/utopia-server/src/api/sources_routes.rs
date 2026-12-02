@@ -361,7 +361,51 @@ pub async fn cleanup_missing(
         CLEANUP_BATCH,
     )
     .await?;
+    if more {
+        queue_cleanup(&state.pool, kb_id, source_id).await?;
+    }
     Ok(Json(json!({ "deleted": deleted, "more": more })))
+}
+
+/// The task that goes on with a cleanup whose request ran out of budget (RC-023): one per source at a time.
+pub(crate) const CLEANUP_KIND: &str = "cleanup_missing";
+
+async fn queue_cleanup(
+    pool: &sqlx::PgPool,
+    kb_id: Uuid,
+    source_id: Uuid,
+) -> utopia_core::AppResult<()> {
+    utopia_store::jobs::enqueue_unless_queued(
+        pool,
+        CLEANUP_KIND,
+        json!({ "kb_id": kb_id, "source_id": source_id }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// One run of the [`CLEANUP_KIND`] task: a batch like the request's, by the engine, and the next run queued while documents are still marked.
+/// A source deleted in between has nothing left to clean.
+pub(crate) async fn continue_cleanup(
+    state: &AppState,
+    kb_id: Uuid,
+    source_id: Uuid,
+) -> utopia_core::AppResult<(usize, bool)> {
+    continue_cleanup_within(state, kb_id, source_id, CLEANUP_BUDGET, CLEANUP_BATCH).await
+}
+
+async fn continue_cleanup_within(
+    state: &AppState,
+    kb_id: Uuid,
+    source_id: Uuid,
+    budget: std::time::Duration,
+    batch: i64,
+) -> utopia_core::AppResult<(usize, bool)> {
+    let (deleted, more) = cleanup_batch(state, kb_id, source_id, None, budget, batch).await?;
+    if more {
+        queue_cleanup(&state.pool, kb_id, source_id).await?;
+    }
+    Ok((deleted, more))
 }
 
 /// How long the derivation run at the end of a batch may take before the request answers without it: the run queued behind each delete's recompute covers it.

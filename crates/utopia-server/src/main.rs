@@ -559,6 +559,21 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             }
             Ok(())
         }
+        // RC-023: a cleanup of marked-missing documents that its request did not finish goes on here, a batch per run
+        api::sources_routes::CLEANUP_KIND => {
+            let id_of = |key: &str| -> anyhow::Result<Uuid> {
+                job.payload
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("payload is missing {key}"))
+            };
+            let (kb_id, source_id) = (id_of("kb_id")?, id_of("source_id")?);
+            let (deleted, more) =
+                api::sources_routes::continue_cleanup(st, kb_id, source_id).await?;
+            tracing::info!(%kb_id, %source_id, deleted, more, "cleanup of marked-missing documents continued");
+            Ok(())
+        }
         // RC-010: the witness recomputation left by deletion and undo-deletion is done in a transaction outside the source row
         "reattest_facts" => {
             let kb_id: Uuid = job

@@ -364,3 +364,66 @@ async fn a_cleanup_stops_at_its_budget_and_the_next_call_goes_on() -> anyhow::Re
     );
     Ok(())
 }
+
+/// RC-023: a cleanup that leaves documents behind queues one task that goes on, and the task queues the next run until none is marked.
+#[tokio::test]
+async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let queued = |pool: sqlx::PgPool, source: Uuid| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'cleanup_missing' AND status = 'queued' AND payload->>'source_id' = $1",
+        )
+        .bind(source.to_string())
+        .fetch_one(&pool)
+        .await
+    };
+    let run = async {
+        for name in ["cup-x", "cup-y", "cup-z"] {
+            f.reading(name).await?;
+        }
+        let keys: Vec<String> = ["cup-x", "cup-y", "cup-z"]
+            .iter()
+            .map(|n| format!("api:{n}"))
+            .collect();
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &keys).await?;
+        let before = queued(f.pool.clone(), f.source).await?;
+        let budget = std::time::Duration::from_secs(45);
+        let first = super::continue_cleanup_within(&f.state, f.kb, f.source, budget, 1).await?;
+        let after_first = queued(f.pool.clone(), f.source).await?;
+        // the worker claims the task and runs it; each run that leaves documents queues the next
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind = 'cleanup_missing' AND payload->>'source_id' = $1",
+        )
+        .bind(f.source.to_string())
+        .execute(&f.pool)
+        .await?;
+        let second = super::continue_cleanup_within(&f.state, f.kb, f.source, budget, 2).await?;
+        let after_last = queued(f.pool.clone(), f.source).await?;
+        let left = utopia_store::documents::list_missing_batch(&f.pool, f.source, 10)
+            .await?
+            .len();
+        anyhow::Ok((before, first, after_first, second, after_last, left))
+    }
+    .await;
+    sqlx::query("DELETE FROM jobs WHERE kind IN ('cleanup_missing', 'reattest_facts') AND (payload->>'source_id' = $1 OR payload->>'kb_id' = $2)")
+        .bind(f.source.to_string())
+        .bind(f.kb.to_string())
+        .execute(&f.pool)
+        .await?;
+    f.cleanup().await?;
+    let (before, first, after_first, second, after_last, left) = run?;
+    assert_eq!(before, 0);
+    assert_eq!(
+        (first, after_first),
+        ((1, true), 1),
+        "more is left, so one task is queued"
+    );
+    assert_eq!(
+        (second, after_last, left),
+        ((2, false), 0, 0),
+        "the last run queues nothing"
+    );
+    Ok(())
+}
