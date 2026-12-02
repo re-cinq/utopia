@@ -404,6 +404,12 @@ async fn continue_cleanup_within(
     let (deleted, more) = cleanup_batch(state, kb_id, source_id, None, budget, batch).await?;
     // A run that deleted nothing while documents are left (its first delete waited out the budget) fails, so the task's own bounded retries apply
     // and a source that cannot be cleaned shows as a failed task instead of running forever
+    // What was listed may all have been cleaned by someone else meanwhile: that is no failure
+    let more = more
+        && (deleted > 0
+            || !utopia_store::documents::list_missing_batch(&state.pool, source_id, 1)
+                .await?
+                .is_empty());
     if more && deleted == 0 {
         return Err(utopia_core::AppError::Other(anyhow::anyhow!(
             "cleanup made no progress: documents are still marked missing"
@@ -433,8 +439,9 @@ pub(crate) async fn cleanup_batch(
         utopia_store::documents::list_missing_batch(&state.pool, source_id, batch + 1).await?;
     let mut more = ids.len() as i64 > batch;
     let mut deleted = 0;
-    for id in ids.iter().take(batch as usize) {
-        if deleted > 0 && started.elapsed() >= budget {
+    for (tried, id) in ids.iter().take(batch as usize).enumerate() {
+        // After the first try, whether it deleted or found nothing left to delete, the budget decides
+        if tried > 0 && started.elapsed() >= budget {
             more = true;
             break;
         }

@@ -1447,6 +1447,14 @@ pub async fn restore_queueing_reattest(
 ) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
     let (document, _queued) = restore_tx(&mut tx, kb_id, id).await?;
+    // The push found the document again: its missing mark goes with the restore, in one transaction, so a cleanup running beside the push
+    // never sees it live and still marked, and deletes it a second time (RC-024)
+    sqlx::query(
+        "UPDATE documents SET missing_since = NULL WHERE id = $1 AND missing_since IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(document)
 }

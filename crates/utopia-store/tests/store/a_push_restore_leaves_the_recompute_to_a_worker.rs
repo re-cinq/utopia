@@ -108,8 +108,21 @@ async fn a_push_restore_returns_before_the_recompute_and_a_person_s_undo_does_no
         utopia_store::documents::delete(&pool, kb, early, None).await?;
         let deleted = attested(&pool, fact).await?;
 
-        // a push finds the document in the trash
+        // a push finds the document in the trash; the mark a tombstone left on it goes with the restore
+        sqlx::query("UPDATE documents SET missing_since = now() WHERE id = $1")
+            .bind(early)
+            .execute(&pool)
+            .await?;
         let doc = utopia_store::documents::restore_queueing_reattest(&pool, kb, early).await?;
+        let still_marked: bool =
+            sqlx::query_scalar("SELECT missing_since IS NOT NULL FROM documents WHERE id = $1")
+                .bind(early)
+                .fetch_one(&pool)
+                .await?;
+        anyhow::ensure!(
+            !still_marked,
+            "a restored document must not stay marked missing"
+        );
         let queued = queued_reattests(&pool, kb).await?;
         let waiting = attested(&pool, fact).await?;
         let fact_ids: Vec<Uuid> = serde_json::from_value(queued[0]["fact_ids"].clone())?;

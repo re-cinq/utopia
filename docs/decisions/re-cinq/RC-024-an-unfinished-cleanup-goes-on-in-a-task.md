@@ -32,6 +32,9 @@ On the internal cluster on 2026-12-02 (re.67):
   inside the delete's transaction (`documents::delete_marked_missing`). A document a push or sync
   found again after the batch listed it is left alone, and so is one another run deleted first,
   so two runs of one source that overlap do not fail each other.
+- A push that restores a document from the trash clears its missing mark in the restore's own
+  transaction (`restore_queueing_reattest`), so a cleanup running beside the push never finds it
+  live and still marked.
 - A run that deletes nothing while documents are left fails, so the task's bounded retries apply
   and a source that cannot be cleaned shows as a failed task.
 
