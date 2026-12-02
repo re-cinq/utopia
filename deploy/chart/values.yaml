@@ -58,6 +58,16 @@ database:
     shared_buffers: 2GB
     effective_cache_size: 6GB
     work_mem: 16MB
+    # A bulk write under PostgreSQL's own max_wal_size (1GB) checkpoints about
+    # every 30 seconds, and after each checkpoint the next write to a page logs
+    # the whole page: one such insert wrote 64 GB of WAL in 40 minutes and
+    # filled the volume. Fewer checkpoints and compressed page images cut that.
+    wal_compression: lz4
+    max_wal_size: 8GB
+    checkpoint_timeout: 15min
+    # A query that needs more temporary files than this fails on its own
+    # instead of filling the volume the database shares with its WAL.
+    temp_file_limit: 4GB
   # Base backups nightly plus continuous WAL through the barman-cloud plugin.
   # `objectStore` is the `configuration` of a barman ObjectStore, passed through
   # as written (GCS, S3 or Azure Blob); empty: no backups. Example, GCS:
