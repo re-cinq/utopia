@@ -72,6 +72,7 @@ type Shape = (
     Vec<String>,
     Vec<String>,
     Vec<Uuid>,
+    (Option<String>, Option<String>),
 );
 
 fn shape(s: PhraseSignature) -> Shape {
@@ -84,6 +85,7 @@ fn shape(s: PhraseSignature) -> Shape {
         s.examples,
         s.quotes,
         s.example_statement_ids,
+        (s.subject_type_key, s.object_type_key),
     )
 }
 
@@ -95,14 +97,23 @@ async fn seed(tx: &mut sqlx::Transaction<'_, Postgres>, facts: u32) -> anyhow::R
          CREATE TEMP TABLE facts (LIKE public.facts INCLUDING ALL) ON COMMIT DROP;
          CREATE TEMP TABLE chunks (LIKE public.chunks INCLUDING ALL) ON COMMIT DROP;
          CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING ALL) ON COMMIT DROP;
+         CREATE TEMP TABLE entity_types (LIKE public.entity_types INCLUDING ALL) ON COMMIT DROP;
 
-         -- 40 subjects of class A, 40 of class B, 10 objects of class C, 10 of class D
+         INSERT INTO entity_types (id, kb_id, key, label)
+              VALUES ('00000000-0000-4000-8000-0000000000a1', '{KB}', 'company', 'Company'),
+                     ('00000000-0000-4000-8000-0000000000b1', '{KB}', 'person', 'Person'),
+                     ('00000000-0000-4000-8000-0000000000c1', '{KB}', 'product', 'Product'),
+                     ('00000000-0000-4000-8000-0000000000d1', '{KB}', 'place', 'Place');
+
+         -- 40 subjects of class A, 40 of class B, objects: 10 of class C, 5 of class D, 5 without a class
+         -- (beside a literal object, only `object_is_value` tells those apart)
          INSERT INTO entities (id, kb_id, type_id, canonical_name)
               SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, '{KB}',
                      CASE WHEN n <= 40 THEN '00000000-0000-4000-8000-0000000000a1'::uuid
                           WHEN n <= 80 THEN '00000000-0000-4000-8000-0000000000b1'::uuid
                           WHEN n <= 90 THEN '00000000-0000-4000-8000-0000000000c1'::uuid
-                          ELSE '00000000-0000-4000-8000-0000000000d1'::uuid END,
+                          WHEN n <= 95 THEN '00000000-0000-4000-8000-0000000000d1'::uuid
+                          END,
                      CASE WHEN n <= 80 THEN 'Company-' || n ELSE 'Object-' || n END
                 FROM generate_series(1, 100) n;
 
@@ -214,6 +225,14 @@ async fn the_signatures_are_what_the_statement_before_rc_023_answered() -> anyho
     assert!(now.len() >= 12, "{} groups: {now:#?}", now.len());
     assert!(now.iter().any(|s| s.3), "a group with a literal object");
     assert!(
+        now.iter().any(|s| !s.3 && s.2.is_none()),
+        "a group whose entity object has no class"
+    );
+    assert!(
+        now.iter().any(|s| s.8 .0.is_some() && s.8 .1.is_some()),
+        "groups carry their class keys"
+    );
+    assert!(
         now.iter().any(|s| s.4 > 3),
         "a group with more than three statements"
     );
@@ -265,7 +284,7 @@ async fn the_signatures_look_up_evidence_for_the_examples_only() -> anyhow::Resu
     tx.rollback().await?;
 
     // Three examples per group, one evidence lookup each. The statement before RC-023 looked evidence up for
-    // every live statement (14,313 lookups for the eight groups of the first version of this seed).
+    // every live statement: 14,313 lookups for the twelve groups of this seed.
     // A statement has at most three pieces of evidence in this seed, so an example reads at most three rows.
     let (lookups, rows) = evidence_reads(&plan[0]["Plan"]);
     assert!(

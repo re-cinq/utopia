@@ -38,7 +38,8 @@ for the examples only.**
 - `ranked` numbers each group's statements by `recorded_at`, `id` as before and also carries the
   group's size from a window over the same partition, so counting needs no second pass.
 - `examples` takes the rows numbered 1 to 3 and only for them reads the statement, its two entities and
-  its evidence by key, as the old statement read them for every row.
+  its evidence by key, as the old statement read them for every row. The evidence lookup is keyed by
+  the ranked row's id, not by the re-read statement's, so no join order can run it before the filter.
 - `grouped` aggregates the examples in rank order and takes the group's size from them.
 
 The final select and its `ORDER BY` are unchanged. The result is the same: same groups, counts,
@@ -47,13 +48,17 @@ examples, quotes, example statement ids and order. The evidence of an example is
 
 ## Consequences
 
-- A plan test seeds 20,000 statements in eight groups (with up to three pieces of evidence each) in
-  temp copies of the tables and fails when the plan looks up evidence more than three times per
-  group; the old statement looked it up once per statement (14,313 times for that seed).
+- A plan test seeds 20,000 statements in twelve groups (with up to three pieces of evidence each)
+  in temp copies of the tables and fails when the plan looks up evidence more than three times per
+  group or reads more than nine evidence rows per group. With the old statement it fails (14,313
+  lookups); with the evidence read by a scan of the whole table it fails too (1,080,000 rows read).
 - A second test runs the old statement (kept in the test) and the new one on 400 seeded
-  statements and compares everything they return, among them ties in `recorded_at`, three
-  spellings of one phrase, literal objects, statements with no evidence and evidence with and without
-  a position.
+  statements and compares everything they return, among them ties in `recorded_at`, four spellings
+  of two phrases (one with inner whitespace to collapse), one phrase and subject class with two
+  object classes, literal objects beside entity objects without a class, statements with no
+  evidence and evidence with and without a position, and the class keys of both ends. It fails when
+  the window leaves the object class or `object_is_value` out of its partition, when the class keys
+  are swapped, or when the examples come in another order.
 - On that base the evidence is looked up at most 103,884 times (three per group) instead of
   5,299,285 times. `EXPLAIN` of the new statement on the cluster shows the evidence lookup above the
   window's `row_number() <= 3` filter (a run condition); its estimated cost is not lower, because

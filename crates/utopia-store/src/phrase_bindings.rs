@@ -87,9 +87,10 @@ pub(crate) fn signatures_sql() -> String {
              JOIN facts f ON f.id = r.id
              JOIN entities s ON s.id = f.subject_id
              LEFT JOIN entities o ON o.id = f.object_id
+             -- keyed by the ranked row, so the lookup can only run for the rows the filter kept
              LEFT JOIN LATERAL (
                  SELECT chunk_id, quote_start, quote_end FROM fact_evidence
-                 WHERE fact_id = f.id
+                 WHERE fact_id = r.id
                  ORDER BY (quote_start IS NULL OR quote_end IS NULL), chunk_id
                  LIMIT 1
              ) fe ON true
