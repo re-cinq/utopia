@@ -51,23 +51,40 @@ pub struct PhraseSignature {
     pub example_statement_ids: Vec<Uuid>,
 }
 
-/// Every distinct signature in the library: live open statements, grouped by phrase, the classes at both ends, and whether the object is a literal value.
-/// When adopting an existing property this is read inside its own transaction (it does not take another connection), so it accepts any executor
-pub async fn signatures<'e>(
-    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
-    kb_id: Uuid,
-) -> AppResult<Vec<PhraseSignature>> {
-    // A statement can have several pieces of evidence. Before counting and taking examples, pick one stable reference per statement,
-    // preferring evidence with a full position, so a statement with lots of evidence does not crowd out the others.
-    let sql = format!(
+/// The statement behind [`signatures`], `$1` = the library.
+pub(crate) fn signatures_sql() -> String {
+    // Counting and ranking read only the narrow columns of every live statement (a sort of the whole set, no per-statement lookup);
+    // the group's total comes from a window over the same partition. Only the (at most three) examples of each group go back to
+    // `facts`, the two entities and the evidence by key. A statement can have several pieces of evidence: pick one stable reference
+    // per example, preferring evidence with a full position. The evidence used to be looked up for every live statement, 2.5
+    // million index lookups on the largest base, although only the three examples of a group are shown (RC-023).
+    format!(
         "WITH live AS (
              SELECT f.id, {phrase} AS phrase,
                     s.type_id AS subject_type_id, o.type_id AS object_type_id,
                     (f.object_id IS NULL) AS object_is_value,
+                    f.recorded_at
+             FROM facts f
+             JOIN entities s ON s.id = f.subject_id
+             LEFT JOIN entities o ON o.id = f.object_id
+             WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
+               AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
+         ),
+         ranked AS (
+             SELECT l.id, l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value,
+                    row_number() OVER w AS rn,
+                    count(*) OVER (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value) AS total
+             FROM live l
+             WINDOW w AS (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value
+                          ORDER BY l.recorded_at, l.id)
+         ),
+         examples AS (
+             SELECT r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value, r.total, r.rn, r.id,
                     s.canonical_name AS subject_name,
                     coalesce(o.canonical_name, f.object_value #>> '{{value}}', '') AS object_name,
-                    f.phrase AS spelling, fe.chunk_id, fe.quote_start, fe.quote_end, f.recorded_at
-             FROM facts f
+                    f.phrase AS spelling, fe.chunk_id, fe.quote_start, fe.quote_end
+             FROM ranked r
+             JOIN facts f ON f.id = r.id
              JOIN entities s ON s.id = f.subject_id
              LEFT JOIN entities o ON o.id = f.object_id
              LEFT JOIN LATERAL (
@@ -76,29 +93,16 @@ pub async fn signatures<'e>(
                  ORDER BY (quote_start IS NULL OR quote_end IS NULL), chunk_id
                  LIMIT 1
              ) fe ON true
-             WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
-               AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
-         ),
-         -- 每组的计数和前 3 条例句在一趟里聚出来。从前每组的例句、引文各是一个关联子查询，
-         -- 每个都把全部陈述重扫一遍，耗时随开放陈述数平方增长：3.6 万条时一趟约 200 秒（#1096）。
-         -- 计数也在这里取，不另聚一份再按四个键用 IS NOT DISTINCT FROM 接回来——那种连接
-         -- Postgres 做不了哈希；分块的原文只为留下的那三条去读
-         ranked AS (
-             SELECT l.*,
-                    row_number() OVER (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value
-                                       ORDER BY l.recorded_at, l.id) AS rn
-             FROM live l
+             WHERE r.rn <= 3
          ),
          grouped AS (
-             SELECT r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value, count(*) AS count,
-                    array_agg(r.subject_name || ' —' || r.spelling || '→ ' || r.object_name ORDER BY r.rn)
-                        FILTER (WHERE r.rn <= 3) AS examples,
-                    array_agg(coalesce(substr(c.text, r.quote_start + 1, r.quote_end - r.quote_start), '') ORDER BY r.rn)
-                        FILTER (WHERE r.rn <= 3) AS quotes,
-                    array_agg(r.id ORDER BY r.rn) FILTER (WHERE r.rn <= 3) AS example_statement_ids
-             FROM ranked r
-             LEFT JOIN chunks c ON c.id = r.chunk_id AND r.rn <= 3
-             GROUP BY r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value
+             SELECT e.phrase, e.subject_type_id, e.object_type_id, e.object_is_value, max(e.total) AS count,
+                    array_agg(e.subject_name || ' —' || e.spelling || '→ ' || e.object_name ORDER BY e.rn) AS examples,
+                    array_agg(coalesce(substr(c.text, e.quote_start + 1, e.quote_end - e.quote_start), '') ORDER BY e.rn) AS quotes,
+                    array_agg(e.id ORDER BY e.rn) AS example_statement_ids
+             FROM examples e
+             LEFT JOIN chunks c ON c.id = e.chunk_id
+             GROUP BY e.phrase, e.subject_type_id, e.object_type_id, e.object_is_value
          )
          SELECT g.phrase, g.subject_type_id, st.key AS subject_type_key,
                 g.object_type_id, ot.key AS object_type_key, g.object_is_value, g.count,
@@ -107,10 +111,19 @@ pub async fn signatures<'e>(
          FROM grouped g
          LEFT JOIN entity_types st ON st.id = g.subject_type_id
          LEFT JOIN entity_types ot ON ot.id = g.object_type_id
-         -- 计数和短语相同、两端的类不同的签名，顺序也得定下来：对齐按这个顺序分批送模型
+         -- Signatures with the same count and phrase but different classes at the ends also need a fixed order: alignment sends the model batches in this order
          ORDER BY g.count DESC, g.phrase, g.subject_type_id, g.object_type_id, g.object_is_value",
         phrase = phrase_sql("f.phrase")
-    );
+    )
+}
+
+/// Every distinct signature in the library: live open statements, grouped by phrase, the classes at both ends, and whether the object is a literal value.
+/// When adopting an existing property this is read inside its own transaction (it does not take another connection), so it accepts any executor
+pub async fn signatures<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    kb_id: Uuid,
+) -> AppResult<Vec<PhraseSignature>> {
+    let sql = signatures_sql();
     Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
 }
 
@@ -529,6 +542,10 @@ pub async fn record_marks(
 #[cfg(test)]
 #[path = "phrase_bindings_delivery_tests.rs"]
 mod delivery_tests;
+
+#[cfg(test)]
+#[path = "phrase_bindings_signatures_plan_tests.rs"]
+mod signatures_plan_tests;
 
 #[cfg(test)]
 mod tests {
