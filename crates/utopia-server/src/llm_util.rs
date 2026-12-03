@@ -14,7 +14,7 @@ pub fn chat_client(s: &LlmSettings) -> Option<LlmClient> {
         return None;
     }
     Some(
-        LlmClient::new(
+        LlmClient::for_chat(
             s.chat_base_url.as_deref()?,
             s.chat_api_key.as_deref(),
             s.chat_model.as_deref()?,
@@ -31,7 +31,7 @@ pub fn chat_probe_client(s: &LlmSettings) -> Option<LlmClient> {
         return None;
     }
     Some(
-        LlmClient::with_timeouts(
+        LlmClient::for_chat_with_timeouts(
             s.chat_base_url.as_deref()?,
             s.chat_api_key.as_deref(),
             s.chat_model.as_deref()?,
@@ -93,7 +93,7 @@ pub fn embed_client(s: &LlmSettings) -> Option<LlmClient> {
     if !s.embed_ready() {
         return None;
     }
-    Some(LlmClient::new(
+    Some(LlmClient::for_embeddings(
         s.embed_base_url.as_deref()?,
         s.embed_api_key.as_deref(),
         s.embed_model.as_deref()?,

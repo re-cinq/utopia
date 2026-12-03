@@ -496,8 +496,12 @@ pub struct LlmClient {
     http: reqwest::Client,
     base_url: String,
     api_key: Option<String>,
-    /// The header that carries `api_key`; `None` is `Authorization: Bearer`. Read once per process from [`API_KEY_HEADER_ENV`]
+    /// The header that carries `api_key`; `None` is `Authorization: Bearer`. See [`CHAT_KEY_HEADER_ENV`]
     api_key_header: Option<reqwest::header::HeaderName>,
+    /// Connect and read timeouts, kept so the HTTP client can be rebuilt when a key header changes its redirect policy
+    timeouts: (Duration, Duration),
+    /// Whether `http` follows only same-origin redirects, so the client is rebuilt only when that changes
+    strict_redirects: bool,
     pub model: String,
     /// `reasoning_effort` for the OpenAI-compatible endpoint; when set, it goes into every conversation request body
     reasoning_effort: Option<String>,
@@ -516,23 +520,77 @@ pub struct LlmClient {
     tools_without_effort: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Names the header that carries the model API key, for every chat and embedding call. Unset or blank: `Authorization: Bearer <key>`.
+/// Name the header that carries the chat model's API key, and the embedding model's. Unset or blank: `Authorization: Bearer <key>`.
 /// Set (`x-api-key`, `Ocp-Apim-Subscription-Key`): the raw key in that header, and no `Authorization` header at all.
 ///
 /// An Azure API Management gateway in front of Microsoft Foundry may accept the key only in its own header: Bearer was answered
-/// 401 "missing subscription key", and the same key in `x-api-key` 200. It is one process-wide switch rather than a workspace
-/// setting because the gateway belongs to the deployment, not to whoever fills in the settings page.
-pub const API_KEY_HEADER_ENV: &str = "UTOPIA_LLM_API_KEY_HEADER";
+/// 401 "missing subscription key", and the same key in `x-api-key` 200. Chat and embeddings have their own address and key in the
+/// settings, so each has its own switch: a chat model behind such a gateway and an embedding model that takes Bearer elsewhere both
+/// keep working. Process-wide rather than a workspace setting, because the gateway belongs to the deployment
+pub const CHAT_KEY_HEADER_ENV: &str = "UTOPIA_CHAT_API_KEY_HEADER";
+/// See [`CHAT_KEY_HEADER_ENV`]
+pub const EMBED_KEY_HEADER_ENV: &str = "UTOPIA_EMBED_API_KEY_HEADER";
+/// The one switch for both that came first (#156). Still read where the specific one is unset or blank, so a deployment that
+/// set it keeps its header after the split instead of falling back to Bearer and a 401
+pub const LEGACY_KEY_HEADER_ENV: &str = "UTOPIA_LLM_API_KEY_HEADER";
 
-/// The header [`API_KEY_HEADER_ENV`] names, `None` for Bearer. A name that is not a valid header falls back to Bearer and says so
-/// once: the alternative is a client that cannot be built, and a 401 with this line in the log points at the cause.
-fn api_key_header(raw: Option<&str>) -> Option<reqwest::header::HeaderName> {
+/// The header `var` names, `None` for Bearer. A name that is not a valid header falls back to Bearer and says so
+/// once: the alternative is a client that cannot be built, and a 401 with this line in the log points at the cause. The value is
+/// not logged, since a key pasted into the variable by mistake would otherwise land in the log
+fn api_key_header(var: &str, raw: Option<&str>) -> Option<reqwest::header::HeaderName> {
     let name = raw.map(str::trim).filter(|n| !n.is_empty())?;
     reqwest::header::HeaderName::from_bytes(name.as_bytes())
         .inspect_err(|e| {
-            tracing::error!(header = name, error = %e, "{API_KEY_HEADER_ENV} is not a valid header name; sending the model API key as Bearer")
+            tracing::error!(error = %e, "{var} is not a valid header name; sending the model API key as Bearer")
         })
         .ok()
+}
+
+type HeaderSetting = std::sync::OnceLock<Option<reqwest::header::HeaderName>>;
+
+fn read_once(cell: &'static HeaderSetting, var: &str) -> Option<reqwest::header::HeaderName> {
+    cell.get_or_init(|| {
+        let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        match set(var) {
+            Some(value) => api_key_header(var, Some(&value)),
+            None => api_key_header(LEGACY_KEY_HEADER_ENV, set(LEGACY_KEY_HEADER_ENV).as_deref()),
+        }
+    })
+    .clone()
+}
+
+/// The header [`CHAT_KEY_HEADER_ENV`] names, read once per process
+pub fn chat_key_header() -> Option<reqwest::header::HeaderName> {
+    static HEADER: HeaderSetting = std::sync::OnceLock::new();
+    read_once(&HEADER, CHAT_KEY_HEADER_ENV)
+}
+
+/// The header [`EMBED_KEY_HEADER_ENV`] names, read once per process
+pub fn embed_key_header() -> Option<reqwest::header::HeaderName> {
+    static HEADER: HeaderSetting = std::sync::OnceLock::new();
+    read_once(&HEADER, EMBED_KEY_HEADER_ENV)
+}
+
+/// The HTTP client every call goes through. reqwest drops `Authorization` when a redirect leaves the origin, but carries any other
+/// header along, sensitive or not: with the key in its own header, a redirect to another host would hand that host the key, so
+/// then only same-origin redirects are followed. A client that sends no key that way keeps reqwest's own redirects
+fn http_client((connect, read): (Duration, Duration), key_in_own_header: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(read);
+    let builder = if key_in_own_header {
+        builder.redirect(same_origin_redirects())
+    } else {
+        builder
+    };
+    builder
+        .build()
+        // Only fails when the TLS backend cannot start. In that case falling back to the default client is pointless,
+        // but the whole process should not crash here either
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "failed to build the HTTP client, falling back to the default client without a timeout");
+            reqwest::Client::new()
+        })
 }
 
 /// Follows a redirect only while it stays on the endpoint's scheme, host and port; any other is returned as the 3xx it is.
@@ -548,14 +606,6 @@ fn same_origin_redirects() -> reqwest::redirect::Policy {
             attempt.stop()
         }
     })
-}
-
-fn configured_api_key_header() -> Option<reqwest::header::HeaderName> {
-    static HEADER: std::sync::OnceLock<Option<reqwest::header::HeaderName>> =
-        std::sync::OnceLock::new();
-    HEADER
-        .get_or_init(|| api_key_header(std::env::var(API_KEY_HEADER_ENV).ok().as_deref()))
-        .clone()
 }
 
 /// How long to connect before it counts as failed.
@@ -655,6 +705,18 @@ impl LlmClient {
         self
     }
 
+    /// Sends the key in `header` instead of `Authorization: Bearer`; `None` keeps Bearer
+    pub fn with_api_key_header(mut self, header: Option<reqwest::header::HeaderName>) -> Self {
+        // A client is rebuilt only when the redirect policy changes; the embedder builds one client per document, so Bearer keeps the first
+        let strict = header.is_some() && self.api_key.is_some();
+        if strict != self.strict_redirects {
+            self.http = http_client(self.timeouts, strict);
+            self.strict_redirects = strict;
+        }
+        self.api_key_header = header;
+        self
+    }
+
     pub fn with_observer(mut self, observer: CallObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -676,46 +738,52 @@ impl LlmClient {
         connect: Duration,
         read: Duration,
     ) -> Self {
-        Self::build(
-            base_url,
-            api_key,
-            model,
-            connect,
-            read,
-            configured_api_key_header(),
-        )
+        Self::build(base_url, api_key, model, (connect, read), None)
     }
 
-    fn build(
+    /// A chat client with the key header the deployment set for chat models ([`CHAT_KEY_HEADER_ENV`])
+    pub fn for_chat(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
+        Self::for_chat_with_timeouts(base_url, api_key, model, CONNECT_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// [`LlmClient::for_chat`] with its own timeouts, for the settings page's short probe
+    pub fn for_chat_with_timeouts(
         base_url: &str,
         api_key: Option<&str>,
         model: &str,
         connect: Duration,
         read: Duration,
+    ) -> Self {
+        Self::build(base_url, api_key, model, (connect, read), chat_key_header())
+    }
+
+    /// An embedding client with the key header the deployment set for embedding models ([`EMBED_KEY_HEADER_ENV`])
+    pub fn for_embeddings(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
+        Self::build(
+            base_url,
+            api_key,
+            model,
+            (CONNECT_TIMEOUT, READ_TIMEOUT),
+            embed_key_header(),
+        )
+    }
+
+    /// Builds the HTTP client once, already with the redirect policy the key header needs: the embedder builds a client per document
+    fn build(
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        (connect, read): (Duration, Duration),
         api_key_header: Option<reqwest::header::HeaderName>,
     ) -> Self {
-        let builder = reqwest::Client::builder()
-            .connect_timeout(connect)
-            .read_timeout(read);
-        // reqwest drops `Authorization` when a redirect leaves the origin, but carries any other header along, sensitive or not.
-        // With the key in its own header, a redirect to another host would hand that host the key, so only same-origin redirects are followed
-        // Without a key nothing can leak, so a key-less endpoint keeps reqwest's own redirects
-        let builder = match (&api_key_header, api_key) {
-            (Some(_), Some(_)) => builder.redirect(same_origin_redirects()),
-            _ => builder,
-        };
+        let strict_redirects = api_key_header.is_some() && api_key.is_some();
         Self {
-            http: builder
-                .build()
-                // Only fails when the TLS backend cannot start. In that case falling back to the default client is pointless,
-                // but the whole process should not crash here either
-                .unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "failed to build the HTTP client, falling back to the default client without a timeout");
-                    reqwest::Client::new()
-                }),
+            http: http_client((connect, read), strict_redirects),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.map(String::from),
             api_key_header,
+            timeouts: (connect, read),
+            strict_redirects,
             model: model.to_string(),
             observer: None,
             reasoning_effort: None,
@@ -2121,17 +2189,33 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
+    impl LlmClient {
+        fn build_for_test(
+            base_url: &str,
+            api_key: Option<&str>,
+            model: &str,
+            connect: Duration,
+            read: Duration,
+            header: Option<reqwest::header::HeaderName>,
+        ) -> Self {
+            Self::build(base_url, api_key, model, (connect, read), header)
+        }
+    }
+
     #[test]
     fn the_key_header_is_bearer_unless_a_valid_name_is_set() {
         for unset in [None, Some(""), Some("  ")] {
-            assert_eq!(api_key_header(unset), None, "{unset:?}");
+            assert_eq!(api_key_header("V", unset), None, "{unset:?}");
         }
-        assert_eq!(api_key_header(Some(" x-api-key ")).unwrap(), "x-api-key");
         assert_eq!(
-            api_key_header(Some("Ocp-Apim-Subscription-Key")).unwrap(),
+            api_key_header("V", Some(" x-api-key ")).unwrap(),
+            "x-api-key"
+        );
+        assert_eq!(
+            api_key_header("V", Some("Ocp-Apim-Subscription-Key")).unwrap(),
             "ocp-apim-subscription-key"
         );
-        assert_eq!(api_key_header(Some("x api key")), None);
+        assert_eq!(api_key_header("V", Some("x api key")), None);
     }
 
     /// Every path to the endpoint carries the key the same way: the plain call, the streaming call, the tool call and the embedding.
@@ -2145,13 +2229,13 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let client = LlmClient::build(
+        let client = LlmClient::build_for_test(
             &server.uri(),
             Some("k3y"),
             "m",
             CONNECT_TIMEOUT,
             READ_TIMEOUT,
-            api_key_header(header),
+            api_key_header("V", header),
         );
         let ask = [ChatMessage {
             role: "user".into(),
@@ -2218,24 +2302,24 @@ mod tests {
             .mount(&gateway)
             .await;
         for base in ["/v1", "/v2"] {
-            let client = LlmClient::build(
+            let client = LlmClient::build_for_test(
                 &format!("{}{base}", gateway.uri()),
                 Some("k3y"),
                 "m",
                 CONNECT_TIMEOUT,
                 READ_TIMEOUT,
-                api_key_header(Some("x-api-key")),
+                api_key_header("V", Some("x-api-key")),
             );
             assert!(client.embed(&["x".to_string()]).await.is_err());
         }
         assert!(elsewhere.received_requests().await.unwrap().is_empty());
-        let keyless = LlmClient::build(
+        let keyless = LlmClient::build_for_test(
             &format!("{}/v1", gateway.uri()),
             None,
             "m",
             CONNECT_TIMEOUT,
             READ_TIMEOUT,
-            api_key_header(Some("x-api-key")),
+            api_key_header("V", Some("x-api-key")),
         );
         assert!(keyless.embed(&["x".to_string()]).await.is_err());
         assert_eq!(
@@ -2265,6 +2349,28 @@ mod tests {
                 ("/v1/embeddings".to_string(), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_switched_back_to_bearer_follows_redirects_again() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let (gateway, elsewhere) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&elsewhere)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/embeddings", elsewhere.uri())),
+            )
+            .mount(&gateway)
+            .await;
+        let client = LlmClient::new(&gateway.uri(), Some("k3y"), "m")
+            .with_api_key_header(api_key_header("V", Some("x-api-key")))
+            .with_api_key_header(None);
+        assert!(client.embed(&["x".to_string()]).await.is_err());
+        assert_eq!(elsewhere.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
