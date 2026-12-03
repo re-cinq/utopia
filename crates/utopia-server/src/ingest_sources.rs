@@ -445,8 +445,14 @@ pub async fn ingest_item_with_outcome(
             // are brought up to date by the queued task (RC-021). Pulls and every other caller keep the full restore.
             let declared = identity == Identity::Declared;
             let restored = if declared {
-                utopia_store::documents::restore_queueing_reattest(&state.pool, kb_id, doc.id)
-                    .await?
+                utopia_store::documents::restore_queueing_reattest(
+                    &state.pool,
+                    kb_id,
+                    doc.id,
+                    // A failed document pushed with its own bytes is repaired below, which writes its date again
+                    doc.sha256 == sha256 && doc.status != "failed",
+                )
+                .await?
             } else {
                 utopia_store::documents::restore(&state.pool, kb_id, doc.id).await?
             };

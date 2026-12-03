@@ -113,7 +113,8 @@ async fn a_push_restore_returns_before_the_recompute_and_a_person_s_undo_does_no
             .bind(early)
             .execute(&pool)
             .await?;
-        let doc = utopia_store::documents::restore_queueing_reattest(&pool, kb, early).await?;
+        let doc =
+            utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await?;
         let still_marked: bool =
             sqlx::query_scalar("SELECT missing_since IS NOT NULL FROM documents WHERE id = $1")
                 .bind(early)
