@@ -74,6 +74,7 @@ services:
       # 不设：被取代的分块一直留着向量。只写键名，理由同上面三条。
       UTOPIA_SUPERSEDED_VECTOR_DAYS:
       # Unset: the chat / embedding model's API key goes as Authorization: Bearer. Set (x-api-key, Ocp-Apim-Subscription-Key) for a gateway that refuses Bearer.
+      # Read only by an image built from this fork with the switch (re-cinq 0.1.0-re.73 or later, or a source build); the default upstream image ignores it.
       UTOPIA_CHAT_API_KEY_HEADER:
       UTOPIA_EMBED_API_KEY_HEADER:
     volumes:

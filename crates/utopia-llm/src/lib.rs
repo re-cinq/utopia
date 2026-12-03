@@ -530,12 +530,13 @@ pub const CHAT_KEY_HEADER_ENV: &str = "UTOPIA_CHAT_API_KEY_HEADER";
 pub const EMBED_KEY_HEADER_ENV: &str = "UTOPIA_EMBED_API_KEY_HEADER";
 
 /// The header `var` names, `None` for Bearer. A name that is not a valid header falls back to Bearer and says so
-/// once: the alternative is a client that cannot be built, and a 401 with this line in the log points at the cause.
+/// once: the alternative is a client that cannot be built, and a 401 with this line in the log points at the cause. The value is
+/// not logged, since a key pasted into the variable by mistake would otherwise land in the log
 fn api_key_header(var: &str, raw: Option<&str>) -> Option<reqwest::header::HeaderName> {
     let name = raw.map(str::trim).filter(|n| !n.is_empty())?;
     reqwest::header::HeaderName::from_bytes(name.as_bytes())
         .inspect_err(|e| {
-            tracing::error!(header = name, error = %e, "{var} is not a valid header name; sending the model API key as Bearer")
+            tracing::error!(error = %e, "{var} is not a valid header name; sending the model API key as Bearer")
         })
         .ok()
 }
@@ -695,7 +696,10 @@ impl LlmClient {
 
     /// Sends the key in `header` instead of `Authorization: Bearer`; `None` keeps Bearer
     pub fn with_api_key_header(mut self, header: Option<reqwest::header::HeaderName>) -> Self {
-        self.http = http_client(self.timeouts, header.is_some() && self.api_key.is_some());
+        // Only the strict redirect policy needs a client of its own; the embedder builds one client per document, so Bearer keeps the first
+        if header.is_some() && self.api_key.is_some() {
+            self.http = http_client(self.timeouts, true);
+        }
         self.api_key_header = header;
         self
     }
