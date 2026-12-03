@@ -507,7 +507,7 @@ async fn reextracting_an_unchanged_document_reuses_the_entities_it_named() -> an
     run
 }
 
-/// 两次抽取都在第一块列出同一个被描述的东西、说同一句话（#1534）
+/// Both extractions list the same described thing in the first chunk and say the same sentence (#1534)
 fn replies_that_describe_the_harbour_office_twice() -> Vec<String> {
     let first = json!({
         "e": [["Acme", "organization", 1], ["the harbour office", "office", 0]],
@@ -519,8 +519,8 @@ fn replies_that_describe_the_harbour_office_twice() -> Vec<String> {
     vec![first.clone(), second.clone(), first, second]
 }
 
-/// 重抽一篇没改过的文档，被描述的东西按描述原文认回上一次建的那个：不多一个实体，
-/// 挂在它上面的陈述也不多一条；它照旧不进提示词清单
+/// Re-extracting an unchanged document takes back the described thing made last time by its description text: no extra entity,
+/// and no extra statement on it; it still stays out of the prompt list
 #[tokio::test]
 async fn reextracting_an_unchanged_document_reuses_what_it_described() -> anyhow::Result<()> {
     let Some(f) = Fx::new(replies_that_describe_the_harbour_office_twice(), true, None).await?
@@ -576,7 +576,7 @@ async fn reextracting_an_unchanged_document_reuses_what_it_described() -> anyhow
     run
 }
 
-/// 同一段描述只在本文档内认回：另一篇文档说同一句描述，建它自己的
+/// A description is taken back only within this document: another document saying the same description makes its own
 #[tokio::test]
 async fn the_described_seed_is_this_documents_own() -> anyhow::Result<()> {
     let Some(f) = Fx::new(replies_that_describe_the_harbour_office_twice(), true, None).await?

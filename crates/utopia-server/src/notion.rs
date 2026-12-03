@@ -43,10 +43,10 @@ const NOTION_VERSION: &str = "2026-03-11";
 const MAX_PAGES_PER_SYNC: usize = 500;
 
 /// The maximum number of blocks fetched per page across all levels, including text-less containers.
-/// 给长文留出余地。5,000 个顶层块按满批算是 50 次请求；已知读不完整的页不发布。
+/// Leaves room for long pages. 5,000 top-level blocks in full batches are 50 requests; a page known to be read incompletely is not published.
 const MAX_BLOCKS_PER_PAGE: usize = 5_000;
 
-/// 扩大块数预算时保留原先递归能到的最大层数。
+/// Keeps the deepest level the recursion reached before the block budget grew.
 const MAX_BLOCK_DEPTH: usize = 500;
 
 /// The minimum gap between two requests. Notion says "three per second on average"; 350 ms leaves a little margin:
@@ -295,7 +295,7 @@ async fn page_text(http: &mut Paced, page_id: &str) -> anyhow::Result<String> {
 }
 
 /// Each parent block is paged independently: write the parent first, then read its whole subtree, then continue with sibling blocks.
-/// 输出和块数预算由整页共享。
+/// Output and the block budget are shared by the whole page.
 async fn append_children(
     http: &mut Paced,
     parent_id: &str,
@@ -306,7 +306,7 @@ async fn append_children(
     let mut cursor: Option<String> = None;
     let limit_error = || anyhow::anyhow!("notion page has more than {MAX_BLOCKS_PER_PAGE} blocks");
 
-    // 进入子层前也要查预算，避免多发一次请求。
+    // Check the budget before entering a child level too, so no extra request goes out.
     if *block_count >= MAX_BLOCKS_PER_PAGE {
         return Err(limit_error());
     }

@@ -1546,8 +1546,8 @@ pub async fn existing_by_name(
 /// same-class entities and a batch of review pairs.
 ///
 /// It takes the subjects and objects of live facts whose evidence lies on this document's chunks (including superseded chunks of older versions),
-/// 名字事实也算；并掉的跟着 `merged_into` 走到存活者。被描述的东西不进这份清单：清单会
-/// 送进提示词、按名字认，「一家医院」不该当名字用；它们按描述原文在本文档内认回，见
+/// name facts included; merged ones follow `merged_into` to the survivor. Described things are left out of this list: the list
+/// goes into the prompt and is matched by name, and "a hospital" is no name; they are taken back within this document by their description text, see
 /// [`described_entities_of_document`]
 pub async fn named_entities_of_document(
     pool: &PgPool,
@@ -1589,16 +1589,16 @@ pub async fn named_entities_of_document(
         .collect())
 }
 
-/// 这篇文档上一次抽取建下的**被描述的**东西：`(描述原文, 存活者 id)`，同一段描述取最早
-/// 建的那个（#1534）。
+/// The **described** things this document's last extraction made: `(description text, survivor id)`, and for one description the earliest
+/// one made (#1534).
 ///
-/// 同一次抽取里，同一段描述在整篇文档内只建一个实体（`extraction_open` 的 `described`）；
-/// 重抽也按这条走，否则一篇没改过的文档每重抽一次，每个被描述的东西就多一份、挂着它的
-/// 陈述也多一份。它们只用来按描述原文认回，不进提示词清单，也不参与名字召回：描述照旧
-/// 不跨文档。
+/// Within one extraction, one description makes one entity across the whole document (`described` in `extraction_open`);
+/// a re-extraction follows the same rule, or every re-extraction of an unchanged document adds another copy of each described thing, and of the
+/// statements on it. They are used only to take back by description text, never enter the prompt list and take no part in name recall: descriptions still
+/// do not cross documents.
 ///
-/// 认的范围和 [`named_entities_of_document`] 一样：活着的事实的证据落在这篇文档的分块上，
-/// 主语或宾语是被描述的东西；并掉的跟着 `merged_into` 走到存活者
+/// The scope is the same as [`named_entities_of_document`]: live facts whose evidence lies on this document's chunks,
+/// with a described thing as subject or object; merged ones follow `merged_into` to the survivor
 pub async fn described_entities_of_document(
     pool: &PgPool,
     kb_id: Uuid,

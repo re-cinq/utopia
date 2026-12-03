@@ -18,7 +18,7 @@ export async function copyText(text: string): Promise<boolean> {
     // Permission denied, or the page does not have focus: use the old method below
   }
   const focused = document.activeElement as HTMLElement | null;
-  // 挂到 body 会让模态框的焦点陷阱把焦点从临时输入框拉走。
+  // Attached to body, the modal's focus trap would pull focus away from the temporary textarea.
   const host = focused?.closest('dialog, [role="dialog"], [role="alertdialog"]') ?? document.body;
   const area = document.createElement("textarea");
   area.value = text;

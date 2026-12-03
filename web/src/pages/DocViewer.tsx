@@ -52,7 +52,7 @@ export function DocViewer() {
     return map;
   }, [extractions.data]);
 
-  // 引用目标变了就要在本次渲染选中对应页，提交后滚动的 effect 才拿得到目标行。
+  // When the citation target changes, pick its page in this render, so the scrolling effect after commit can find the target row.
   const citation = JSON.stringify([docId, chunk, quote]);
   const [pagination, setPagination] = useState<{ citation: string; page: number | null }>({
     citation,

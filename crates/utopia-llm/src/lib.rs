@@ -970,7 +970,7 @@ impl LlmClient {
         })
     }
 
-    /// finish_reason 后还可能有用量帧，只有 [DONE] 才立即停读。
+    /// A usage frame can still follow finish_reason; only [DONE] stops the read at once.
     fn take_frame(
         &self,
         frame: &str,
