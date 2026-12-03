@@ -60,6 +60,7 @@ mod a_document_opening_is_its_first_live_chunk;
 mod a_fact_awaits_a_nod;
 mod a_fact_says_where_its_dates_came_from;
 mod a_fact_waits_for_its_new_version_to_speak;
+mod a_fact_waits_in_one_reattest_at_a_time;
 mod a_failed_job_finds_its_way_back;
 mod a_forward_reference_is_judged_at_commit;
 mod a_governor_reads_the_ledger;
