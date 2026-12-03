@@ -269,6 +269,7 @@ pub async fn replace_content_and_enqueue_processing(
     if exists.is_none() {
         return Err(AppError::NotFound);
     }
+    queue_redated_tx(&mut tx, id, doc_time).await?;
     sqlx::query(
         "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
                 doc_time = COALESCE($6, doc_time),
@@ -353,6 +354,7 @@ pub async fn upsert_source_document_tx(
         if document.sha256 == sha256 {
             return Ok(document);
         }
+        queue_redated_tx(tx, document.id, doc_time).await?;
         sqlx::query(
             "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
                     doc_time = COALESCE($6, doc_time), status = 'pending', graph_status = 'none',
@@ -405,6 +407,7 @@ pub async fn upsert_source_document_tx(
             .execute(&mut **tx)
             .await?;
         if document.sha256 != sha256 {
+            queue_redated_tx(tx, document.id, doc_time).await?;
             sqlx::query(
                 "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
                         doc_time = COALESCE($6, doc_time), status = 'pending', graph_status = 'none',
@@ -808,15 +811,91 @@ pub async fn set_time_context(
 
 /// The document's own date, read from the body (0045 decision 3): `doc_time_source = 'content'`.
 /// Only a date from the body or the source system counts as the document's date ([`Document::dated_at`]); the upload moment does not go here
+///
+/// A document that already had a date and gets another one queues the recompute of the witnesses its date can move (RC-028)
 pub async fn set_content_date(pool: &PgPool, id: Uuid, date: DateTime<Utc>) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    // `NO KEY`: evidence being copied onto this document holds a key share on it, which this need not wait for
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    queue_redated_tx(&mut tx, id, Some(date)).await?;
     sqlx::query(
         "UPDATE documents SET doc_time = $2, doc_time_source = 'content', updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
     .bind(date)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A document is about to take a new date (RC-028): `date` replaces its date when given, as the caller's update does next, in the same transaction.
+/// The caller has locked the document row (`FOR UPDATE`): a re-date of another document that counts on this one's date as proof
+/// (`FOR SHARE ... SKIP LOCKED` in the check below) then finds it changing and recomputes instead, and this one waits for a check that holds it. Queues one `reattest_facts` task with the facts whose witness the change can move.
+///
+/// Only rows dated by their documents are looked at (rows a person wrote, `known_as` and the like: not open statements, and not typed rows that
+/// follow statements). An open statement reads the date its section or its document's version kept, which a new date of the document does
+/// not change, and the dating pass that follows new content attests it; queuing it here could run the recompute before that pass writes the
+/// section dates, and the pass only moves a witness earlier. Of the rows dated by their documents:
+///
+/// - the rows whose witness the new date is earlier than, or whose witness is empty;
+/// - the rows the delete rule of RC-026 would recompute with the old date: its date is no later than the witness, or no live piece on another
+///   document carries the stored witness, checked under `FOR SHARE` locks so that a re-date of the carrying document at the same time counts
+///   as moving. A document dated for the first time has no old date, so only the second part applies
+async fn queue_redated_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    date: Option<DateTime<Utc>>,
+) -> AppResult<()> {
+    let Some((kb_id, old_time)): Option<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT kb_id, doc_time FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let Some(new_time) = date else {
+        return Ok(());
+    };
+    if old_time == Some(new_time) {
+        return Ok(());
+    }
+    // the rows dated by their documents that this document cites
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT f.id
+           FROM fact_evidence fe
+           JOIN facts f ON f.id = fe.fact_id
+          WHERE fe.document_id = $1 AND f.kb_id = $2 AND f.invalidated_at IS NULL AND f.layer <> 'open'
+            AND NOT (f.implied OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))
+          ORDER BY f.id",
+    )
+    .bind(id)
+    .bind(kb_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    // First the delete rule of RC-026 with the old date, which holds the rows it reads (`FOR SHARE`) and their proof; a first date has no old
+    // date, so only the proof counts. The check holds the proving documents, so a re-date of one of them at the same time waits for this
+    // transaction or makes this one recompute
+    let mut moving = witnesses_that_can_move_tx(tx, kb_id, id, &rows, &[]).await?;
+    // then the new date against the witnesses as held now (a row the check could not hold is in `moving` already)
+    moving.extend(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM facts WHERE id = ANY($1) AND ($2 < attested_from OR attested_from IS NULL)",
+        )
+        .bind(&rows)
+        .bind(new_time)
+        .fetch_all(&mut **tx)
+        .await?,
+    );
+    moving.sort();
+    moving.dedup();
+    defer_reattest_tx(tx, kb_id, &moving, false).await?;
     Ok(())
 }
 

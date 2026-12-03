@@ -91,6 +91,7 @@ mod a_qualifier_is_not_the_edges_identity;
 mod a_question_picks_its_definitions;
 mod a_re_push_that_moves_lines_moves_the_typed_rows_lines_too;
 mod a_reader_keeps_its_key_for_its_provider;
+mod a_redated_document_recomputes_what_its_date_moves;
 mod a_relation_points_only_inside_its_own_kb;
 mod a_remembered_episode_strips_nul;
 mod a_retired_account;
