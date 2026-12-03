@@ -2,7 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { api, type User } from "./api";
 import { liveAnswer } from "./liveAnswer";
 import { convMarks } from "./unread";
-import { kbStore, wsStore } from "./wsStore";
+import { kbStore, withLocalStorage, wsStore } from "./wsStore";
 
 /** Same-tab memory: the last session (per database) and the unsent draft; restored when switching back to the page, and a new tab starts from scratch */
 const LAST_PREFIX = "chat:last:";
@@ -15,16 +15,28 @@ export const DRAFT_KEY = "chat:draft";
  *  would still have to recognize that its draft belongs to the previous person. Remembering only in sessionStorage is not enough either: a newly opened tab is empty, so the
  *  same person would have to clear the unread markers and the chosen database once per tab. */
 const OWNER_KEY = "utopia.account";
+let tabOwnerInMemory: string | undefined;
+let sharedOwnerInMemory: string | undefined;
+
+function withSessionStorage<T>(access: (storage: Storage) => T): T | undefined {
+  try {
+    return access(sessionStorage);
+  } catch {
+    return undefined;
+  }
+}
 
 /** This tab alone: the answers outlive the page (liveAnswer), and the draft and last session outlive a refresh */
 function clearTab() {
   liveAnswer.clear();
-  sessionStorage.removeItem(DRAFT_KEY);
-  // Walk backwards: deleting a key shifts the later indexes forward
-  for (let i = sessionStorage.length - 1; i >= 0; i--) {
-    const key = sessionStorage.key(i);
-    if (key?.startsWith(LAST_PREFIX)) sessionStorage.removeItem(key);
-  }
+  withSessionStorage((storage) => {
+    storage.removeItem(DRAFT_KEY);
+    // 倒着走：删掉一个键，后面的下标会前移
+    for (let i = storage.length - 1; i >= 0; i--) {
+      const key = storage.key(i);
+      if (key?.startsWith(LAST_PREFIX)) storage.removeItem(key);
+    }
+  });
 }
 
 /** Shared by all tabs: the unread markers and the chosen database outlive closing the tab. Language and theme do not belong to any one person, so they are not in it.
@@ -41,10 +53,15 @@ function clearShared() {
  *  is recognized when `me` is fetched next. A login in another tab is recognized when this tab next fetches `me` (`me` never expires,
  *  so in practice that is on refresh) (see fetchMe) */
 export function claimFor(userId: string) {
-  if (sessionStorage.getItem(OWNER_KEY) !== userId) clearTab();
-  if (localStorage.getItem(OWNER_KEY) !== userId) clearShared();
-  sessionStorage.setItem(OWNER_KEY, userId);
-  localStorage.setItem(OWNER_KEY, userId);
+  const tabOwner = withSessionStorage((storage) => storage.getItem(OWNER_KEY));
+  if ((tabOwner === undefined ? tabOwnerInMemory : tabOwner) !== userId) clearTab();
+  const owner = withLocalStorage((storage) => storage.getItem(OWNER_KEY));
+  // 共用存储不可读时，只信这个标签页已认领过的内存状态。
+  if ((owner === undefined ? sharedOwnerInMemory : owner) !== userId) clearShared();
+  tabOwnerInMemory = userId;
+  withSessionStorage((storage) => storage.setItem(OWNER_KEY, userId));
+  sharedOwnerInMemory = userId;
+  withLocalStorage((storage) => storage.setItem(OWNER_KEY, userId));
 }
 
 /** Fetching `me`: every fetch checks first. Shell renders the child pages only after `me` returns,
@@ -59,7 +76,9 @@ export async function fetchMe(): Promise<User> {
 export function clearSessionState(queryClient: QueryClient) {
   clearTab();
   clearShared();
-  sessionStorage.removeItem(OWNER_KEY);
-  localStorage.removeItem(OWNER_KEY);
+  tabOwnerInMemory = undefined;
+  withSessionStorage((storage) => storage.removeItem(OWNER_KEY));
+  sharedOwnerInMemory = undefined;
+  withLocalStorage((storage) => storage.removeItem(OWNER_KEY));
   queryClient.clear();
 }

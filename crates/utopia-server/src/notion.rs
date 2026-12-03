@@ -43,8 +43,11 @@ const NOTION_VERSION: &str = "2026-03-11";
 const MAX_PAGES_PER_SYNC: usize = 500;
 
 /// The maximum number of blocks fetched per page across all levels, including text-less containers.
-/// A page deeper than this is truncated, which is better than letting one sync hang on one page.
-const MAX_BLOCKS_PER_PAGE: usize = 500;
+/// 给长文留出余地。5,000 个顶层块按满批算是 50 次请求；已知读不完整的页不发布。
+const MAX_BLOCKS_PER_PAGE: usize = 5_000;
+
+/// 扩大块数预算时保留原先递归能到的最大层数。
+const MAX_BLOCK_DEPTH: usize = 500;
 
 /// The minimum gap between two requests. Notion says "three per second on average"; 350 ms leaves a little margin:
 /// total time also depends on each page's nesting depth and page count.
@@ -163,6 +166,11 @@ fn retry_after(header: Option<&str>) -> Duration {
         .min(RETRY_AFTER_CAP)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_API_ROOT: String;
+}
+
 /// Fetches all pages the integration can see.
 ///
 /// **Searches pages only, not data sources.** A data source is the container of a table and has no body of its own;
@@ -173,8 +181,13 @@ pub async fn fetch(
     token: &str,
     query: Option<&str>,
 ) -> anyhow::Result<(Vec<NotionPage>, bool, Vec<String>)> {
-    let mut http = Paced::new(client(token)?);
-    fetch_pages(&mut http, query).await
+    #[cfg(test)]
+    if let Ok(api_root) = TEST_API_ROOT.try_with(Clone::clone) {
+        let mut http = Paced::new(reqwest::Client::builder().no_proxy().build()?);
+        http.api_root = api_root;
+        return fetch_pages(&mut http, query).await;
+    }
+    fetch_pages(&mut Paced::new(client(token)?), query).await
 }
 
 async fn fetch_pages(
@@ -277,21 +290,32 @@ fn page_title(page: &serde_json::Value) -> String {
 async fn page_text(http: &mut Paced, page_id: &str) -> anyhow::Result<String> {
     let mut out = String::new();
     let mut block_count = 0;
-    append_children(http, page_id, &mut out, &mut block_count).await?;
+    append_children(http, page_id, &mut out, &mut block_count, 0).await?;
     Ok(out)
 }
 
 /// Each parent block is paged independently: write the parent first, then read its whole subtree, then continue with sibling blocks.
-/// Output and budget are shared by the whole page; recursion depth is also bound by the same block cap.
+/// 输出和块数预算由整页共享。
 async fn append_children(
     http: &mut Paced,
     parent_id: &str,
     out: &mut String,
     block_count: &mut usize,
+    depth: usize,
 ) -> anyhow::Result<()> {
     let mut cursor: Option<String> = None;
+    let limit_error = || anyhow::anyhow!("notion page has more than {MAX_BLOCKS_PER_PAGE} blocks");
 
-    while *block_count < MAX_BLOCKS_PER_PAGE {
+    // 进入子层前也要查预算，避免多发一次请求。
+    if *block_count >= MAX_BLOCKS_PER_PAGE {
+        return Err(limit_error());
+    }
+    anyhow::ensure!(
+        depth < MAX_BLOCK_DEPTH,
+        "notion page has more than {MAX_BLOCK_DEPTH} levels of blocks"
+    );
+
+    loop {
         let mut url = format!(
             "{}/blocks/{parent_id}/children?page_size=100",
             http.api_root
@@ -303,7 +327,7 @@ async fn append_children(
 
         for b in v["results"].as_array().unwrap_or(&vec![]) {
             if *block_count >= MAX_BLOCKS_PER_PAGE {
-                return Ok(());
+                return Err(limit_error());
             }
             *block_count += 1;
             if let Some(line) = render_block(b) {
@@ -314,24 +338,24 @@ async fn append_children(
             // Standalone pages are ingested separately by search, and databases are not part of the parent page's body.
             let independent_content =
                 matches!(b["type"].as_str(), Some("child_page" | "child_database"));
-            if *block_count < MAX_BLOCKS_PER_PAGE
-                && b["has_children"].as_bool() == Some(true)
-                && !independent_content
-            {
+            if b["has_children"].as_bool() == Some(true) && !independent_content {
                 let id = b["id"]
                     .as_str()
                     .context("notion blocks: child block is missing id")?;
                 if b["type"].as_str() == Some("table") {
                     let mut rows = String::new();
-                    Box::pin(append_children(http, id, &mut rows, block_count)).await?;
+                    Box::pin(append_children(http, id, &mut rows, block_count, depth + 1)).await?;
                     out.push_str(&render_table(&b["table"], &rows)?);
                 } else {
-                    Box::pin(append_children(http, id, out, block_count)).await?;
+                    Box::pin(append_children(http, id, out, block_count, depth + 1)).await?;
                 }
             }
         }
         if v["has_more"].as_bool() != Some(true) {
             break;
+        }
+        if *block_count >= MAX_BLOCKS_PER_PAGE {
+            return Err(limit_error());
         }
         cursor = v["next_cursor"].as_str().map(str::to_string);
         if cursor.is_none() {
