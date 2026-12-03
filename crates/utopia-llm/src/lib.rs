@@ -699,9 +699,10 @@ impl LlmClient {
             .read_timeout(read);
         // reqwest drops `Authorization` when a redirect leaves the origin, but carries any other header along, sensitive or not.
         // With the key in its own header, a redirect to another host would hand that host the key, so only same-origin redirects are followed
-        let builder = match &api_key_header {
-            Some(_) => builder.redirect(same_origin_redirects()),
-            None => builder,
+        // Without a key nothing can leak, so a key-less endpoint keeps reqwest's own redirects
+        let builder = match (&api_key_header, api_key) {
+            (Some(_), Some(_)) => builder.redirect(same_origin_redirects()),
+            _ => builder,
         };
         Self {
             http: builder
@@ -2192,7 +2193,7 @@ mod tests {
     }
 
     /// reqwest carries a custom header across a redirect to another host; the key must not go there, while a redirect on the same
-    /// origin still arrives with it.
+    /// origin still arrives with it, and a client with no key to leak follows redirects as before.
     #[tokio::test]
     async fn a_named_key_header_follows_no_redirect_off_the_origin() {
         use wiremock::{matchers::method, matchers::path, Mock, MockServer, ResponseTemplate};
@@ -2228,6 +2229,20 @@ mod tests {
             assert!(client.embed(&["x".to_string()]).await.is_err());
         }
         assert!(elsewhere.received_requests().await.unwrap().is_empty());
+        let keyless = LlmClient::build(
+            &format!("{}/v1", gateway.uri()),
+            None,
+            "m",
+            CONNECT_TIMEOUT,
+            READ_TIMEOUT,
+            api_key_header(Some("x-api-key")),
+        );
+        assert!(keyless.embed(&["x".to_string()]).await.is_err());
+        assert_eq!(
+            elsewhere.received_requests().await.unwrap().len(),
+            1,
+            "a client with no key follows the redirect"
+        );
         let paths: Vec<_> = gateway
             .received_requests()
             .await
@@ -2247,6 +2262,7 @@ mod tests {
                 ("/v1/embeddings".to_string(), key.clone()),
                 ("/v2/embeddings".to_string(), key.clone()),
                 ("/v3/embeddings".to_string(), key),
+                ("/v1/embeddings".to_string(), None),
             ]
         );
     }
