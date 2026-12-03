@@ -181,6 +181,15 @@ jobs:
             --show-only templates/deployment.yaml | grep -A6 '^          resources:')
           expected=$'          resources:\n            limits:\n              cpu: "2"\n              memory: 8Gi\n            requests:\n              cpu: 500m\n              memory: 2Gi'
           [ "$resources" = "$expected" ] || { echo "$resources"; exit 1; }
+      - name: Health probes wait 5 s and liveness allows 6 misses
+        run: |
+          helm template utopia deploy/chart -n utopia --show-only templates/deployment.yaml | ruby -ryaml -e '
+            d = YAML.load_stream(STDIN.read).compact.find { |x| x["kind"] == "Deployment" }
+            c = d.dig("spec", "template", "spec", "containers", 0)
+            r, l = c["readinessProbe"], c["livenessProbe"]
+            ok = r["timeoutSeconds"] == 5 && l["timeoutSeconds"] == 5 && l["failureThreshold"] == 6
+            abort "probe timeouts/threshold wrong: #{r.inspect} #{l.inspect}" unless ok
+          '
       - name: The internal cluster provisions 160Gi of database storage
         run: |
           size=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
