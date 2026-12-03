@@ -206,6 +206,13 @@ jobs:
             echo "Expected temp_file_limit to be 4GB, got ${limit:-<missing>}"
             exit 1
           fi
+      - name: The chart's database defaults limit WAL growth and temporary files
+        run: |
+          got=$(helm template utopia deploy/chart -n utopia --show-only templates/database.yaml | ruby -ryaml -e 'p = YAML.safe_load(STDIN.read).dig("spec", "postgresql", "parameters"); puts [p["wal_compression"], p["max_wal_size"], p["checkpoint_timeout"], p["temp_file_limit"]].join(" ")')
+          if [ "$got" != "lz4 8GB 15min 4GB" ]; then
+            echo "Expected wal_compression lz4, max_wal_size 8GB, checkpoint_timeout 15min, temp_file_limit 4GB; got: ${got:-<missing>}"
+            exit 1
+          fi
       - name: The internal cluster's database gets 3 CPU and 16Gi with 4GB of shared buffers
         run: |
           got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
