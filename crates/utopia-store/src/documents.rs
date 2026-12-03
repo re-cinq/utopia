@@ -925,6 +925,24 @@ pub async fn list_missing(pool: &PgPool, source_id: Uuid) -> AppResult<Vec<Uuid>
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// At most `limit` of the source's documents marked missing and not yet deleted.
+pub async fn list_missing_batch(
+    pool: &PgPool,
+    source_id: Uuid,
+    limit: i64,
+) -> AppResult<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM documents
+          WHERE source_id = $1 AND missing_since IS NOT NULL AND deleted_at IS NULL
+          LIMIT $2",
+    )
+    .bind(source_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 pub async fn set_status(pool: &PgPool, id: Uuid, status: &str) -> AppResult<()> {
     // Starting processing again: the reader model that was missing last time no longer counts; if it still can't be read, it is recorded again
     sqlx::query(
@@ -1133,14 +1151,44 @@ pub async fn delete(
     id: Uuid,
     actor: Option<Uuid>,
 ) -> AppResult<DeletionReport> {
+    delete_settling(pool, kb_id, id, actor, true, None).await
+}
+
+/// [`delete`] for a bulk cleanup (RC-022, RC-024): deletes the document only while it is still marked missing under this source, decided in the delete's own
+/// transaction, so a document a push or sync found again after the cleanup listed it is left alone (`false`). The recompute of the attestations the
+/// delete leaves is left to the `reattest_facts` task committed with it, which a worker runs: a batch of deletes does not wait for one recompute each.
+pub async fn delete_marked_missing(
+    pool: &PgPool,
+    kb_id: Uuid,
+    source_id: Uuid,
+    id: Uuid,
+    actor: Option<Uuid>,
+) -> AppResult<bool> {
+    match delete_settling(pool, kb_id, id, actor, false, Some(source_id)).await {
+        Ok(_) => Ok(true),
+        Err(AppError::NotFound) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+async fn delete_settling(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Uuid,
+    actor: Option<Uuid>,
+    settle: bool,
+    marked_missing_in: Option<Uuid>,
+) -> AppResult<DeletionReport> {
     let mut tx = pool.begin().await?;
     lock_document_source_tx(&mut tx, id).await?;
     let hit = sqlx::query(
         "UPDATE documents SET deleted_at = now(), updated_at = now()
-          WHERE id = $1 AND kb_id = $2 AND deleted_at IS NULL",
+          WHERE id = $1 AND kb_id = $2 AND deleted_at IS NULL
+            AND ($3::uuid IS NULL OR (source_id = $3 AND missing_since IS NOT NULL))",
     )
     .bind(id)
     .bind(kb_id)
+    .bind(marked_missing_in)
     .execute(&mut *tx)
     .await?;
     if hit.rows_affected() == 0 {
@@ -1200,7 +1248,9 @@ pub async fn delete(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    settle_reattest(pool, reattest).await?;
+    if settle {
+        settle_reattest(pool, reattest).await?;
+    }
     Ok(DeletionReport {
         deletion_id,
         invalidated_facts: fact_ids.len(),
@@ -1384,6 +1434,28 @@ pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document
     let (document, reattest) = restore_tx(&mut tx, kb_id, id).await?;
     tx.commit().await?;
     settle_reattest(pool, reattest).await?;
+    Ok(document)
+}
+
+/// [`restore`] for a push that finds its document in the trash (RC-021): the document and its facts are live when this returns, and the recompute of their
+/// attestations is left to the `reattest_facts` task that was committed with the restore, which a worker runs. The caller's wait is the restore, not the
+/// recompute, which on a busy store takes tens of seconds to minutes (454 s at most on the internal cluster, 2026-12-01).
+pub async fn restore_queueing_reattest(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Uuid,
+) -> AppResult<Document> {
+    let mut tx = pool.begin().await?;
+    let (document, _queued) = restore_tx(&mut tx, kb_id, id).await?;
+    // The push found the document again: its missing mark goes with the restore, in one transaction, so a cleanup running beside the push
+    // never sees it live and still marked, and deletes it a second time (RC-024)
+    sqlx::query(
+        "UPDATE documents SET missing_since = NULL WHERE id = $1 AND missing_since IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(document)
 }
 

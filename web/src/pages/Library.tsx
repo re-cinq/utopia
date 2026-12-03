@@ -497,9 +497,10 @@ export function Library() {
   });
   const cleanupMissing = useMutation({
     mutationFn: (sourceId: string) => api.cleanupMissing(kb!.id, sourceId),
-    onSuccess: () => {
+    onSuccess: (r) => {
       setCleaning(false);
       invalidate();
+      if (r.more) toast.success(S.library.cleanupMore(r.deleted));
     },
   });
 

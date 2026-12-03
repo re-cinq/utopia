@@ -97,6 +97,27 @@ const FIND_QUEUED_SQL: &str = concat!(
 /// The same kind of task with the same payload already queued is not queued again: when a batch of documents each finish extraction and all want to trigger the same library-level task
 /// (type resolution, reconciliation), queuing ten times runs it ten times, and the last nine see the library as the first run left it.
 /// Returns None = one is already queued
+/// Serialize the callers that queue one kind with one payload, until the caller's transaction ends (RC-025).
+///
+/// The guarded inserts below check for a twin with `NOT EXISTS` and insert in one statement, which is not atomic against a
+/// concurrent insert: on the internal cluster on 2026-12-02 five `reattest_facts` workers that finished together each saw no
+/// queued inference run for their base and inserted one, within four milliseconds. Holding this lock first, a caller's statement
+/// starts after the previous caller committed and sees its row. The key leaves out `deferred_since`, as the twin check does.
+async fn lock_enqueue(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    payload: &serde_json::Value,
+) -> AppResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || ' ' || ($2::jsonb - 'deferred_since')::text, 25))",
+    )
+    .bind(kind)
+    .bind(payload)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Queue a thing unless the same thing is **already queued or running**.
 ///
 /// The only difference from [`enqueue_unless_queued`] is the "running" half, and that half is what batch edits
@@ -114,6 +135,7 @@ pub async fn enqueue_unless_pending(
     after: Duration,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
+    lock_enqueue(&mut tx, kind, &payload).await?;
     let row: Option<(i64,)> = sqlx::query_as(ENQUEUE_UNLESS_PENDING_SQL)
         .bind(kind)
         .bind(payload)
@@ -146,6 +168,7 @@ pub async fn enqueue_unless_queued_tx(
     kind: &str,
     payload: serde_json::Value,
 ) -> AppResult<Option<i64>> {
+    lock_enqueue(tx, kind, &payload).await?;
     let row: Option<(i64,)> = sqlx::query_as(ENQUEUE_UNLESS_QUEUED_SQL)
         .bind(kind)
         .bind(payload)
@@ -171,6 +194,7 @@ pub async fn enqueue_queued_once_tx(
             "max_attempts must be between 1 and 32".into(),
         ));
     }
+    lock_enqueue(tx, kind, &payload).await?;
     let inserted: Option<i64> = sqlx::query_scalar(ENQUEUE_QUEUED_ONCE_SQL)
         .bind(kind)
         .bind(&payload)
@@ -201,6 +225,7 @@ pub async fn enqueue_unless_queued_after(
     after: Duration,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
+    lock_enqueue(&mut tx, kind, &payload).await?;
     let row: Option<(i64,)> = sqlx::query_as(ENQUEUE_UNLESS_QUEUED_AFTER_SQL)
         .bind(kind)
         .bind(payload)
@@ -224,6 +249,32 @@ pub async fn pending_for_kb(pool: &PgPool, kind: &str, kb_id: Uuid) -> AppResult
     )
     .bind(kind)
     .bind(kb_id.to_string())
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether a job of this kind for this base that was claimed before this one is still running (RC-025).
+///
+/// A handler that works on a whole base asks this first and defers when it is true, so two runs of one base never hold the
+/// base in memory at once. "Before" is the claim time, then the id: the id alone is not the order runs start in, since a
+/// claim takes the earliest `run_at` and an older job may be waiting out a backoff. The order is total, so of two runs that
+/// ask at the same moment exactly one goes ahead.
+pub async fn running_twin_before(
+    pool: &PgPool,
+    kind: &str,
+    kb_id: Uuid,
+    job: &Job,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs
+                         WHERE kind = $1 AND status = 'running'
+                           AND payload->>'kb_id' = $2 AND id <> $3
+                           AND (locked_at, id) < ($4, $3))",
+    )
+    .bind(kind)
+    .bind(kb_id.to_string())
+    .bind(job.id)
+    .bind(job.locked_at)
     .fetch_one(pool)
     .await?)
 }
@@ -895,6 +946,116 @@ pub fn free_connections(pool: &PgPool) -> u32 {
         .saturating_add(pool.num_idle() as u32)
 }
 
+/// Put the jobs still marked running at start back in the queue, or fail the ones that have used their attempts (RC-025).
+///
+/// The claim counts an attempt, but a job that kills the process never reaches the failure branch that compares attempts with
+/// the budget. Requeued without that check, such a job is claimed again on every start: on 2026-12-02 seven inference runs of
+/// one base reached 18 attempts with a budget of 3 and killed the pod 10 times. Returns (requeued, failed).
+///
+/// What the handler of a job given up here would have closed on its own error, the reclaim closes instead:
+/// - a source sync: its open sync runs, and, unless another sync of the source is queued, the source's status, as a failed
+///   sync at this time (so the scheduler, which skips a running source, takes it up again after its interval, not at once);
+///   the checkpoint is left as it was;
+/// - an extraction: its document's graph status, unless another extraction of the document is queued;
+/// - a processing (`process_document`): its document's status, unless another processing of it is queued.
+///
+/// A payload whose id is not a UUID only skips that closing; the job itself is still failed or queued.
+pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "WITH reclaimed AS (
+             UPDATE jobs
+                SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+                    last_error = CASE WHEN attempts >= max_attempts
+                        THEN format('the process stopped while this job ran, on attempt %s of %s; not taken up again',
+                                    attempts, max_attempts)
+                        ELSE last_error END,
+                    locked_at = NULL, updated_at = now()
+              WHERE status = 'running'
+          RETURNING id, kind, payload, status, last_error),
+         -- a sync job given up here, per source
+         failed_syncs AS (
+             SELECT DISTINCT ON (r.payload->>'source_id') (r.payload->>'source_id')::uuid AS source_id, r.last_error
+               FROM reclaimed r
+              WHERE r.kind = 'sync_source' AND r.status = 'failed' AND r.payload->>'source_id' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+              ORDER BY r.payload->>'source_id', r.id
+         ),
+         -- of those, the sources no other sync is queued for (queued before, or requeued here): a queued sync sets their status itself
+         stopped_syncs AS (
+             SELECT f.* FROM failed_syncs f
+              WHERE NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind = 'sync_source' AND j.status = 'queued'
+                                   AND j.payload->>'source_id' = f.source_id::text)
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind = 'sync_source' AND q.status = 'queued'
+                                   AND q.payload->>'source_id' = f.source_id::text)
+         ),
+         -- recorded as a failed sync now, as `finish_sync` records one, so the source is due again after its interval
+         -- rather than at once; the checkpoint is left as it was
+         released AS (
+             UPDATE sources s SET last_sync_status = 'failed', last_sync_error = st.last_error, last_sync_at = now()
+               FROM stopped_syncs st
+              WHERE s.id = st.source_id AND s.last_sync_status IN ('queued', 'running')
+          RETURNING s.id),
+         -- every run still open for such a source belonged to a process that is gone; a queued sync opens a run of its own
+         closed_runs AS (
+             UPDATE source_sync_runs ru SET finished_at = now(), status = 'failed', error = f.last_error
+               FROM failed_syncs f
+              WHERE ru.source_id = f.source_id AND ru.status = 'running'
+          RETURNING ru.id),
+         -- an extraction given up here, per document, unless another extraction of it is queued
+         stopped_extractions AS (
+             SELECT DISTINCT ON (r.payload->>'document_id') (r.payload->>'document_id')::uuid AS document_id, r.last_error
+               FROM reclaimed r
+              WHERE r.kind IN ('extract_document', 'extract_statements') AND r.status = 'failed'
+                AND r.payload->>'document_id' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                AND NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind IN ('extract_document', 'extract_statements') AND j.status = 'queued'
+                                   AND j.payload->>'document_id' = r.payload->>'document_id')
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind IN ('extract_document', 'extract_statements') AND q.status = 'queued'
+                                   AND q.payload->>'document_id' = r.payload->>'document_id')
+              ORDER BY r.payload->>'document_id', r.id
+         ),
+         -- a processing (parse, index, embed) given up here, per document, unless another processing of it is queued
+         stopped_processing AS (
+             SELECT DISTINCT ON (r.payload->>'document_id') (r.payload->>'document_id')::uuid AS document_id, r.last_error
+               FROM reclaimed r
+              WHERE r.kind = 'process_document' AND r.status = 'failed'
+                AND r.payload->>'document_id' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                AND NOT EXISTS (SELECT 1 FROM jobs j
+                                 WHERE j.kind = 'process_document' AND j.status = 'queued'
+                                   AND j.payload->>'document_id' = r.payload->>'document_id')
+                AND NOT EXISTS (SELECT 1 FROM reclaimed q
+                                 WHERE q.kind = 'process_document' AND q.status = 'queued'
+                                   AND q.payload->>'document_id' = r.payload->>'document_id')
+              ORDER BY r.payload->>'document_id', r.id
+         ),
+         -- one update per document: an extraction and a processing of one document can both be given up here, and two
+         -- updates of one row in one statement would keep only one of them
+         failed_documents AS (
+             UPDATE documents d
+                SET graph_status = CASE WHEN se.document_id IS NOT NULL AND d.graph_status IN ('queued', 'extracting')
+                                        THEN 'failed' ELSE d.graph_status END,
+                    graph_error = CASE WHEN se.document_id IS NOT NULL AND d.graph_status IN ('queued', 'extracting')
+                                       THEN se.last_error ELSE d.graph_error END,
+                    status = CASE WHEN sp.document_id IS NOT NULL
+                                       AND d.status IN ('pending', 'parsing', 'indexing', 'embedding')
+                                  THEN 'failed' ELSE d.status END,
+                    error = CASE WHEN sp.document_id IS NOT NULL
+                                      AND d.status IN ('pending', 'parsing', 'indexing', 'embedding')
+                                 THEN sp.last_error ELSE d.error END,
+                    updated_at = now()
+               FROM stopped_extractions se
+               FULL JOIN stopped_processing sp ON sp.document_id = se.document_id
+              WHERE d.id = coalesce(se.document_id, sp.document_id)
+          RETURNING d.id)
+         SELECT count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'failed')
+           FROM reclaimed",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Worker scheduling loop: while the running task count is below the target concurrency, keep claiming (if work exists, dispatch again immediately),
 /// when idle wait for a queue notification, with a 2s poll as backup (#517); each task runs in its own tokio task, so long extractions no longer block synchronous work.
 /// When the regular slots are full, [`NO_CHAT_LANE`] further slots claim only tasks that do not call the chat model.
@@ -914,21 +1075,19 @@ pub async fn run_worker<M, F, Fut>(
     let running = Arc::new(AtomicUsize::new(0));
     let in_lane = Arc::new(AtomicUsize::new(0));
     // Orphan reclaim: when the process is killed, running tasks have no one to clean up, so documents stay stuck in extracting forever.
-    // In a single-process deployment, any task still marked running at startup must be an orphan: requeue all of them (handlers are all idempotent).
-    match sqlx::query(
-        "UPDATE jobs SET status = 'queued', locked_at = NULL, updated_at = now()
-         WHERE status = 'running'",
-    )
-    .execute(&pool)
-    .await
-    {
-        Ok(r) if r.rows_affected() > 0 => {
-            tracing::warn!(
-                count = r.rows_affected(),
-                "回收孤儿任务（上次进程退出时正在运行）"
-            );
+    // In a single-process deployment, any task still marked running at startup must be an orphan (RC-025: within its attempts).
+    match reclaim_orphans(&pool).await {
+        Ok((requeued, failed)) => {
+            if requeued > 0 {
+                tracing::warn!(count = requeued, "回收孤儿任务（上次进程退出时正在运行）");
+            }
+            if failed > 0 {
+                tracing::error!(
+                    count = failed,
+                    "orphaned jobs that had used their attempts were failed instead of queued again"
+                );
+            }
         }
-        Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "failed to reclaim orphaned jobs"),
     }
     tracing::info!(
@@ -1049,6 +1208,10 @@ mod plan_tests;
 #[cfg(test)]
 #[path = "jobs_headroom_tests.rs"]
 mod headroom_tests;
+
+#[cfg(test)]
+#[path = "jobs_orphan_tests.rs"]
+mod orphan_tests;
 
 #[cfg(test)]
 mod tests {

@@ -838,6 +838,7 @@ export const zh: Strings = {
       "删除会把它们移出知识库，只以它们为出处的事实随之失效；" +
       "内容会留着，删掉的文档可以恢复。",
     cleanupConfirm: "删除它们",
+    cleanupMore: (n: number) => `已删除 ${n} 个，还有剩余，请再次清理以继续。`,
     deleteSourceTitle: "删除这个来源",
     deleteSourceBody: (name: string) =>
       `输入「${name}」确认。文档会保留并移入「上传」；定时同步停止。`,
