@@ -500,6 +500,8 @@ pub struct LlmClient {
     api_key_header: Option<reqwest::header::HeaderName>,
     /// Connect and read timeouts, kept so the HTTP client can be rebuilt when a key header changes its redirect policy
     timeouts: (Duration, Duration),
+    /// Whether `http` follows only same-origin redirects, so the client is rebuilt only when that changes
+    strict_redirects: bool,
     pub model: String,
     /// `reasoning_effort` for the OpenAI-compatible endpoint; when set, it goes into every conversation request body
     reasoning_effort: Option<String>,
@@ -705,9 +707,11 @@ impl LlmClient {
 
     /// Sends the key in `header` instead of `Authorization: Bearer`; `None` keeps Bearer
     pub fn with_api_key_header(mut self, header: Option<reqwest::header::HeaderName>) -> Self {
-        // Only the strict redirect policy needs a client of its own; the embedder builds one client per document, so Bearer keeps the first
-        if header.is_some() && self.api_key.is_some() {
-            self.http = http_client(self.timeouts, true);
+        // A client is rebuilt only when the redirect policy changes; the embedder builds one client per document, so Bearer keeps the first
+        let strict = header.is_some() && self.api_key.is_some();
+        if strict != self.strict_redirects {
+            self.http = http_client(self.timeouts, strict);
+            self.strict_redirects = strict;
         }
         self.api_key_header = header;
         self
@@ -750,6 +754,7 @@ impl LlmClient {
             api_key: api_key.map(String::from),
             api_key_header: None,
             timeouts: (connect, read),
+            strict_redirects: false,
             model: model.to_string(),
             observer: None,
             reasoning_effort: None,
@@ -2315,6 +2320,28 @@ mod tests {
                 ("/v1/embeddings".to_string(), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_switched_back_to_bearer_follows_redirects_again() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let (gateway, elsewhere) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&elsewhere)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/embeddings", elsewhere.uri())),
+            )
+            .mount(&gateway)
+            .await;
+        let client = LlmClient::new(&gateway.uri(), Some("k3y"), "m")
+            .with_api_key_header(api_key_header("V", Some("x-api-key")))
+            .with_api_key_header(None);
+        assert!(client.embed(&["x".to_string()]).await.is_err());
+        assert_eq!(elsewhere.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]

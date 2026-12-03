@@ -4,6 +4,7 @@
 #[tokio::test]
 async fn the_first_single_switch_still_moves_chat_and_embedding_keys() {
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    std::env::remove_var(utopia_llm::CHAT_KEY_HEADER_ENV);
     std::env::set_var(utopia_llm::LEGACY_KEY_HEADER_ENV, "x-api-key");
     std::env::set_var(utopia_llm::EMBED_KEY_HEADER_ENV, " ");
     let server = MockServer::start().await;
