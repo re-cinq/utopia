@@ -606,17 +606,57 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
         .await?)
 }
 
+/// Which queued tasks a claim looks at
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimFrom {
+    /// every lane, the lowest `job_priority` first
+    Any,
+    /// only tasks of this `job_priority` (0, 1 or 2)
+    Lane(u8),
+}
+
+/// A claimed task and its lane (`job_priority`), so the worker gives the slot back to the right count
+#[derive(Debug, sqlx::FromRow)]
+struct Claimed {
+    #[sqlx(flatten)]
+    job: Job,
+    lane: i16,
+}
+
+/// The lanes of `job_priority`: 0 intake without the chat model, 1 time resolution and pushed statements, 2 model work and the rest
+const LANES: usize = 3;
+
+/// Regular slots kept for each of lanes 1 and 2 (RC-030): one in eight of the target concurrency, rounded down, so a worker with fewer than
+/// eight slots keeps the plain priority order. Lane 0 keeps the rest and the [`NO_CHAT_LANE`] on top. Without it a lane-0 flood (lore-tests
+/// uploads fill lane 0 all day) left lanes 1 and 2 with no slot at all: on 3 Dec model work had waited about 24.6 hours.
+fn kept_for_later_lanes(cap: usize) -> usize {
+    cap / 8
+}
+
+/// The lane the next regular claim is kept for: of lanes 1 and 2 that run fewer tasks than they keep, the one that runs fewer (lane 1 on a tie),
+/// so both move on even when memory or connections allow fewer tasks than the target. `None` claims in priority order.
+/// Only while lane 0 runs something: a worker that runs nothing (at start, or one task at a time while memory is short) takes lane 0 first, as before
+fn kept_lane(cap: usize, running: &[usize; LANES]) -> Option<u8> {
+    if running[0] == 0 {
+        return None;
+    }
+    let kept = kept_for_later_lanes(cap);
+    (1..LANES as u8)
+        .filter(|&lane| running[lane as usize] < kept)
+        .min_by_key(|&lane| running[lane as usize])
+}
+
 /// Claim one due task; return None if there is none.
 ///
 /// Tasks that do not call the chat model are queued first (`job_priority`, migration 0116, #1300): synchronous and document-ingest work, a few seconds
-/// of work, should not wait behind hundreds of earlier extractions. `no_chat_only` claims only these, for the reserved lane
-async fn claim_one(pool: &PgPool, no_chat_only: bool) -> AppResult<Option<Job>> {
-    // Written as a literal rather than a bound parameter: this makes it an index condition, so the scan stops at the end of priority 0; a bound parameter can only
+/// of work, should not wait behind hundreds of earlier extractions. [`ClaimFrom::Lane`] claims from one lane only: lane 0 for the reserved
+/// no-chat lane, lanes 1 and 2 for the slots kept for them (RC-030)
+async fn claim_one(pool: &PgPool, from: ClaimFrom) -> AppResult<Option<Claimed>> {
+    // Written as a literal rather than a bound parameter: this makes it an index condition, so the scan stops at the end of that priority; a bound parameter can only
     // filter row by row, and when model tasks pile up to tens of thousands, after the regular slots fill up it would scan them all every 200ms
-    let only = if no_chat_only {
-        "AND job_priority(kind) = 0"
-    } else {
-        ""
+    let only = match from {
+        ClaimFrom::Any => String::new(),
+        ClaimFrom::Lane(lane) => format!("AND job_priority(kind) = {lane}"),
     };
     let job = sqlx::query_as(&format!(
         "UPDATE jobs SET status = 'running', locked_at = now(),
@@ -628,11 +668,32 @@ async fn claim_one(pool: &PgPool, no_chat_only: bool) -> AppResult<Option<Job>> 
              FOR UPDATE SKIP LOCKED
              LIMIT 1
          )
-         RETURNING id, kind, payload, attempts, max_attempts, locked_at"
+         RETURNING id, kind, payload, attempts, max_attempts, locked_at, job_priority(kind) AS lane"
     ))
     .fetch_optional(pool)
     .await?;
     Ok(job)
+}
+
+/// The next task for a regular slot: first for the lane a slot is kept for, if it has a due task, else in priority order
+async fn claim_regular(
+    pool: &PgPool,
+    cap: usize,
+    running: &[usize; LANES],
+) -> AppResult<Option<Claimed>> {
+    if let Some(lane) = kept_lane(cap, running) {
+        if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(lane)).await? {
+            return Ok(Some(claimed));
+        }
+        // the kept lane has nothing due; the other later lane may still be short
+        let other = 3 - lane;
+        if running[other as usize] < kept_for_later_lanes(cap) {
+            if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(other)).await? {
+                return Ok(Some(claimed));
+            }
+        }
+    }
+    claim_one(pool, ClaimFrom::Any).await
 }
 
 /// How long to wait before the next retry; `None` = stop here.
@@ -1058,7 +1119,8 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
 
 /// Worker scheduling loop: while the running task count is below the target concurrency, keep claiming (if work exists, dispatch again immediately),
 /// when idle wait for a queue notification, with a 2s poll as backup (#517); each task runs in its own tokio task, so long extractions no longer block synchronous work.
-/// When the regular slots are full, [`NO_CHAT_LANE`] further slots claim only tasks that do not call the chat model.
+/// When the regular slots are full, [`NO_CHAT_LANE`] further slots claim only tasks that do not call the chat model. Of the regular slots, lanes 1 and 2
+/// each keep [`kept_for_later_lanes`] (RC-030), so a steady stream of lane-0 work cannot leave them without a slot.
 /// Before every claim [`may_claim`] checks free connections and memory; while either is short the worker pauses, for the regular slots and the reserved lane alike.
 /// `concurrency` is hot-read every round: changing the concurrency count in system settings takes effect immediately.
 /// Task dispatch logic is injected by the caller as a handler (the store does not depend on upper-layer crates).
@@ -1074,6 +1136,9 @@ pub async fn run_worker<M, F, Fut>(
 {
     let running = Arc::new(AtomicUsize::new(0));
     let in_lane = Arc::new(AtomicUsize::new(0));
+    // running tasks per `job_priority`, over the regular slots and the reserved lane together
+    let per_lane: Arc<[AtomicUsize; LANES]> =
+        Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
     // Orphan reclaim: when the process is killed, running tasks have no one to clean up, so documents stay stuck in extracting forever.
     // In a single-process deployment, any task still marked running at startup must be an orphan (RC-025: within its attempts).
     match reclaim_orphans(&pool).await {
@@ -1142,16 +1207,31 @@ pub async fn run_worker<M, F, Fut>(
         }
         let cap = concurrency.load(Ordering::Relaxed).max(1);
         // When the regular slots are full, claim only from the reserved lane, and stop only when that lane is full too
-        let lane = running.load(Ordering::Relaxed) >= cap;
+        // `Acquire`, then the lane counts: a finished task leaves its lane count before its slot, so a free slot seen here is never still counted
+        let lane = running.load(Ordering::Acquire) >= cap;
         if lane && in_lane.load(Ordering::Relaxed) >= NO_CHAT_LANE {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
-        match claim_one(&pool, lane).await {
-            Ok(Some(job)) => {
+        let claim = if lane {
+            claim_one(&pool, ClaimFrom::Lane(0)).await
+        } else {
+            let now: [usize; LANES] = std::array::from_fn(|l| per_lane[l].load(Ordering::Acquire));
+            claim_regular(&pool, cap, &now).await
+        };
+        match claim {
+            Ok(Some(Claimed {
+                job,
+                lane: claimed_lane,
+            })) => {
                 // Claimed from whichever side's slot; give it back to that same side when done.
                 let running = if lane { &in_lane } else { &running }.clone();
                 running.fetch_add(1, Ordering::Relaxed);
+                let claimed_lane = usize::try_from(claimed_lane)
+                    .unwrap_or(LANES - 1)
+                    .min(LANES - 1);
+                per_lane[claimed_lane].fetch_add(1, Ordering::Relaxed);
+                let per_lane = per_lane.clone();
                 let pool = pool.clone();
                 let handler = handler.clone();
                 tokio::spawn(async move {
@@ -1177,7 +1257,9 @@ pub async fn run_worker<M, F, Fut>(
                     }
                     let outcome = JobOutcome::of(&job, &result);
                     persist_with_retry(&pool, &job, &outcome, completed_at).await;
-                    running.fetch_sub(1, Ordering::Relaxed);
+                    // the lane first: once the claim loop sees the free slot, the lane count already says who left it
+                    per_lane[claimed_lane].fetch_sub(1, Ordering::Release);
+                    running.fetch_sub(1, Ordering::Release);
                 });
             }
             // Regular slots are full: one may free up at any moment, so check again in 200ms as before
