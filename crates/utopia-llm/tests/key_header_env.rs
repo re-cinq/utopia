@@ -1,19 +1,48 @@
-//! `UTOPIA_LLM_API_KEY_HEADER` is read once per process, so it is set here, in a test binary of its own, before any client is built.
-//! The unit tests in `lib.rs` cover the header logic; this one covers that the deployment's env var reaches it.
+//! The key headers are read once per process, so they are set here, in a test binary of its own, before any client is built.
+//! The unit tests in `lib.rs` cover the header logic; this one covers that each env var reaches its own kind of client and no other.
 
 #[tokio::test]
-async fn the_env_var_moves_the_key_out_of_authorization() {
+async fn chat_and_embeddings_each_take_their_own_header() {
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
-    std::env::set_var(utopia_llm::API_KEY_HEADER_ENV, "x-api-key");
+    std::env::set_var(utopia_llm::CHAT_KEY_HEADER_ENV, "x-api-key");
+    std::env::set_var(
+        utopia_llm::EMBED_KEY_HEADER_ENV,
+        "Ocp-Apim-Subscription-Key",
+    );
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(401))
         .mount(&server)
         .await;
-    let client = utopia_llm::LlmClient::new(&server.uri(), Some("k3y"), "m");
-    assert!(client.embed(&["x".to_string()]).await.is_err());
-    let sent = server.received_requests().await.unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].headers.get("x-api-key").unwrap(), "k3y");
-    assert!(sent[0].headers.get("authorization").is_none());
+    let client = || utopia_llm::LlmClient::new(&server.uri(), Some("k3y"), "m");
+    let ask = [utopia_llm::ChatMessage {
+        role: "user".into(),
+        content: "x".into(),
+    }];
+    assert!(client().for_chat().chat(&ask).await.is_err());
+    assert!(client()
+        .for_embeddings()
+        .embed(&["x".to_string()])
+        .await
+        .is_err());
+    assert!(client().embed(&["x".to_string()]).await.is_err());
+    let sent: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            ["authorization", "x-api-key", "ocp-apim-subscription-key"]
+                .map(|h| r.headers.get(h).map(|v| v.to_str().unwrap().to_string()))
+        })
+        .collect();
+    let k = || Some("k3y".to_string());
+    assert_eq!(
+        sent,
+        [
+            [None, k(), None],
+            [None, None, k()],
+            [Some("Bearer k3y".to_string()), None, None],
+        ]
+    );
 }

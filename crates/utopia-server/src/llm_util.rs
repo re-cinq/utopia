@@ -19,7 +19,8 @@ pub fn chat_client(s: &LlmSettings) -> Option<LlmClient> {
             s.chat_api_key.as_deref(),
             s.chat_model.as_deref()?,
         )
-        .with_reasoning_effort(s.chat_reasoning_effort.clone()),
+        .with_reasoning_effort(s.chat_reasoning_effort.clone())
+        .for_chat(),
     )
 }
 
@@ -38,7 +39,8 @@ pub fn chat_probe_client(s: &LlmSettings) -> Option<LlmClient> {
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(30),
         )
-        .with_reasoning_effort(s.chat_reasoning_effort.clone()),
+        .with_reasoning_effort(s.chat_reasoning_effort.clone())
+        .for_chat(),
     )
 }
 
@@ -93,11 +95,14 @@ pub fn embed_client(s: &LlmSettings) -> Option<LlmClient> {
     if !s.embed_ready() {
         return None;
     }
-    Some(LlmClient::new(
-        s.embed_base_url.as_deref()?,
-        s.embed_api_key.as_deref(),
-        s.embed_model.as_deref()?,
-    ))
+    Some(
+        LlmClient::new(
+            s.embed_base_url.as_deref()?,
+            s.embed_api_key.as_deref(),
+            s.embed_model.as_deref()?,
+        )
+        .for_embeddings(),
+    )
 }
 
 /// Per-model semaphore registry: one per model, with limits adjusted in place when they change (#1302).

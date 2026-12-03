@@ -44,8 +44,9 @@ data:
 # Extra environment for the app container. Values here are plain strings.
 env:
   UTOPIA_DB_MAX_CONNECTIONS: "32"
-  # Header for the model API key, when a gateway refuses Bearer (e.g. x-api-key or Ocp-Apim-Subscription-Key); unset: Authorization: Bearer.
-  # UTOPIA_LLM_API_KEY_HEADER: x-api-key
+  # Header for the chat / embedding model's API key, when a gateway refuses Bearer (e.g. x-api-key or Ocp-Apim-Subscription-Key); unset: Authorization: Bearer.
+  # UTOPIA_CHAT_API_KEY_HEADER: x-api-key
+  # UTOPIA_EMBED_API_KEY_HEADER: x-api-key
 
 database:
   # Pinned by digest; the digest wins over the tag.
