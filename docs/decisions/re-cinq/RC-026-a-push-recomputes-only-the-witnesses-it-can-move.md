@@ -76,5 +76,5 @@ every fact of the base moves nothing (`a_push_again_reattests_only_what_can_move
 - A fact whose stored witness is too late because another document was dated earlier without a
   recompute (a content replacement that brings an earlier date) is no longer corrected as a side
   effect of deleting or restoring an unrelated document: a live piece with the stored date still
-  proves it. Recomputing the facts of a document whose date moves is a separate change.
+  proves it. Recomputing the facts of a document whose date moves is a separate change (RC-028).
 - No model calls.

@@ -1014,19 +1014,60 @@ pub async fn attest_statement(
     at: chrono::DateTime<chrono::Utc>,
     by: &str,
 ) -> AppResult<bool> {
-    let moved = sqlx::query(
-        "UPDATE facts
-            SET attested_from = $2, attested_by = $3
-          WHERE id = $1 AND layer = 'open' AND invalidated_at IS NULL
-            AND (attested_from IS NULL OR attested_from > $2
-                 OR (attested_from = $2 AND attested_by IS DISTINCT FROM $3))",
-    )
-    .bind(fact_id)
-    .bind(at)
-    .bind(by)
-    .execute(pool)
-    .await?;
-    Ok(moved.rows_affected() > 0)
+    // The fact row stays locked until this ends, so two passes that date the same statement take turns, and the second reads the evidence the first wrote.
+    // `NO KEY`: a typed row being linked to this statement holds a key share on it, which this need not wait for
+    let mut tx = pool.begin().await?;
+    let Some((current, named)): Option<(Option<chrono::DateTime<chrono::Utc>>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT attested_from, attested_by FROM facts
+              WHERE id = $1 AND layer = 'open' AND invalidated_at IS NULL
+                FOR NO KEY UPDATE",
+        )
+        .bind(fact_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let name = match current {
+        // an earlier date: the caller's name, as before
+        None => Some(by.to_string()),
+        Some(stored) if stored > at => Some(by.to_string()),
+        // the same date again: the name the recompute would choose (`documents::reattest_tx`, RC-028), the evidence row with the lowest chunk id
+        // among those standing for this date, so the order in which documents are dated does not decide it. Read only on a tie, not on every
+        // earlier date: a statement with many evidence rows dated from the newest back would read all of them each time
+        Some(stored) if stored == at => {
+            let winner: Option<(Option<String>,)> = sqlx::query_as(
+                "SELECT CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END
+                   FROM fact_evidence fe
+                   JOIN documents d ON d.id = fe.document_id
+              LEFT JOIN document_versions v ON v.document_id = fe.document_id AND v.version = fe.doc_version
+                  WHERE fe.fact_id = $1 AND d.deleted_at IS NULL
+                    AND COALESCE(fe.attested_at,
+                                 CASE WHEN d.doc_time_source IN ('content', 'source')
+                                      THEN COALESCE(v.doc_time, d.doc_time) END) = $2
+                  ORDER BY fe.chunk_id LIMIT 1",
+            )
+            .bind(fact_id)
+            .bind(at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let wanted = winner.map_or_else(|| Some(by.to_string()), |(w,)| w);
+            if wanted == named {
+                return Ok(false);
+            }
+            wanted
+        }
+        Some(_) => return Ok(false),
+    };
+    sqlx::query("UPDATE facts SET attested_from = $2, attested_by = $3 WHERE id = $1")
+        .bind(fact_id)
+        .bind(at)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// An evidence row records the moment its original text speaks, together with that date's name; a section that states no date records empty.
