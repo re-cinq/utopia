@@ -14,13 +14,12 @@ pub fn chat_client(s: &LlmSettings) -> Option<LlmClient> {
         return None;
     }
     Some(
-        LlmClient::new(
+        LlmClient::for_chat(
             s.chat_base_url.as_deref()?,
             s.chat_api_key.as_deref(),
             s.chat_model.as_deref()?,
         )
-        .with_reasoning_effort(s.chat_reasoning_effort.clone())
-        .for_chat(),
+        .with_reasoning_effort(s.chat_reasoning_effort.clone()),
     )
 }
 
@@ -32,15 +31,14 @@ pub fn chat_probe_client(s: &LlmSettings) -> Option<LlmClient> {
         return None;
     }
     Some(
-        LlmClient::with_timeouts(
+        LlmClient::for_chat_with_timeouts(
             s.chat_base_url.as_deref()?,
             s.chat_api_key.as_deref(),
             s.chat_model.as_deref()?,
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(30),
         )
-        .with_reasoning_effort(s.chat_reasoning_effort.clone())
-        .for_chat(),
+        .with_reasoning_effort(s.chat_reasoning_effort.clone()),
     )
 }
 
@@ -95,14 +93,11 @@ pub fn embed_client(s: &LlmSettings) -> Option<LlmClient> {
     if !s.embed_ready() {
         return None;
     }
-    Some(
-        LlmClient::new(
-            s.embed_base_url.as_deref()?,
-            s.embed_api_key.as_deref(),
-            s.embed_model.as_deref()?,
-        )
-        .for_embeddings(),
-    )
+    Some(LlmClient::for_embeddings(
+        s.embed_base_url.as_deref()?,
+        s.embed_api_key.as_deref(),
+        s.embed_model.as_deref()?,
+    ))
 }
 
 /// Per-model semaphore registry: one per model, with limits adjusted in place when they change (#1302).

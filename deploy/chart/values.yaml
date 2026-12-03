@@ -47,6 +47,7 @@ env:
   # Header for the chat / embedding model's API key, when a gateway refuses Bearer (e.g. x-api-key or Ocp-Apim-Subscription-Key); unset: Authorization: Bearer.
   # UTOPIA_CHAT_API_KEY_HEADER: x-api-key
   # UTOPIA_EMBED_API_KEY_HEADER: x-api-key
+  # UTOPIA_LLM_API_KEY_HEADER, the single switch for both that came first, is read where either is unset or blank: to send one as Bearer, remove it.
 
 database:
   # Pinned by digest; the digest wins over the tag.

@@ -12,14 +12,17 @@ async fn the_first_single_switch_still_moves_chat_and_embedding_keys() {
         .respond_with(ResponseTemplate::new(401))
         .mount(&server)
         .await;
-    let client = || utopia_llm::LlmClient::new(&server.uri(), Some("k3y"), "m");
+    let uri = server.uri();
+    let (key, model) = (Some("k3y"), "m");
     let ask = [utopia_llm::ChatMessage {
         role: "user".into(),
         content: "x".into(),
     }];
-    assert!(client().for_chat().chat(&ask).await.is_err());
-    assert!(client()
-        .for_embeddings()
+    assert!(utopia_llm::LlmClient::for_chat(&uri, key, model)
+        .chat(&ask)
+        .await
+        .is_err());
+    assert!(utopia_llm::LlmClient::for_embeddings(&uri, key, model)
         .embed(&["x".to_string()])
         .await
         .is_err());

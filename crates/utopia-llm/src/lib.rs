@@ -717,16 +717,6 @@ impl LlmClient {
         self
     }
 
-    /// The key header the deployment set for chat models ([`CHAT_KEY_HEADER_ENV`])
-    pub fn for_chat(self) -> Self {
-        self.with_api_key_header(chat_key_header())
-    }
-
-    /// The key header the deployment set for embedding models ([`EMBED_KEY_HEADER_ENV`])
-    pub fn for_embeddings(self) -> Self {
-        self.with_api_key_header(embed_key_header())
-    }
-
     pub fn with_observer(mut self, observer: CallObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -748,13 +738,52 @@ impl LlmClient {
         connect: Duration,
         read: Duration,
     ) -> Self {
+        Self::build(base_url, api_key, model, (connect, read), None)
+    }
+
+    /// A chat client with the key header the deployment set for chat models ([`CHAT_KEY_HEADER_ENV`])
+    pub fn for_chat(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
+        Self::for_chat_with_timeouts(base_url, api_key, model, CONNECT_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// [`LlmClient::for_chat`] with its own timeouts, for the settings page's short probe
+    pub fn for_chat_with_timeouts(
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        connect: Duration,
+        read: Duration,
+    ) -> Self {
+        Self::build(base_url, api_key, model, (connect, read), chat_key_header())
+    }
+
+    /// An embedding client with the key header the deployment set for embedding models ([`EMBED_KEY_HEADER_ENV`])
+    pub fn for_embeddings(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
+        Self::build(
+            base_url,
+            api_key,
+            model,
+            (CONNECT_TIMEOUT, READ_TIMEOUT),
+            embed_key_header(),
+        )
+    }
+
+    /// Builds the HTTP client once, already with the redirect policy the key header needs: the embedder builds a client per document
+    fn build(
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        (connect, read): (Duration, Duration),
+        api_key_header: Option<reqwest::header::HeaderName>,
+    ) -> Self {
+        let strict_redirects = api_key_header.is_some() && api_key.is_some();
         Self {
-            http: http_client((connect, read), false),
+            http: http_client((connect, read), strict_redirects),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.map(String::from),
-            api_key_header: None,
+            api_key_header,
             timeouts: (connect, read),
-            strict_redirects: false,
+            strict_redirects,
             model: model.to_string(),
             observer: None,
             reasoning_effort: None,
@@ -2169,7 +2198,7 @@ mod tests {
             read: Duration,
             header: Option<reqwest::header::HeaderName>,
         ) -> Self {
-            Self::with_timeouts(base_url, api_key, model, connect, read).with_api_key_header(header)
+            Self::build(base_url, api_key, model, (connect, read), header)
         }
     }
 
