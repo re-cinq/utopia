@@ -73,6 +73,12 @@ services:
       UTOPIA_DB_MAX_CONNECTIONS: ${UTOPIA_DB_MAX_CONNECTIONS:-32}
       # 不设：被取代的分块一直留着向量。只写键名，理由同上面三条。
       UTOPIA_SUPERSEDED_VECTOR_DAYS:
+      # Unset: the chat / embedding model's API key goes as Authorization: Bearer. Set (x-api-key, Ocp-Apim-Subscription-Key) for a gateway that refuses Bearer.
+      # Read only by an image built from this fork with the switch (re-cinq 0.1.0-re.73 or later, or a source build); the default upstream image ignores it.
+      UTOPIA_CHAT_API_KEY_HEADER:
+      UTOPIA_EMBED_API_KEY_HEADER:
+      # The single switch for both that came first; read where the two above are unset.
+      UTOPIA_LLM_API_KEY_HEADER:
     volumes:
       # 原始文件（files/）与全文索引（index/）。不挂出来的话，容器一重建
       # 它们就没了，而库里的 documents 记录还在——引用全断且不报错。
