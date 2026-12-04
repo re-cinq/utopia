@@ -1,6 +1,7 @@
 //! RC-032: a recompute reads the evidence of each fact once, and none of a typed row that follows statements.
 //!
-//! Counted by this transaction's own table statistics (`pg_stat_xact_user_tables`), so writers beside the test do not count.
+//! Counted by this transaction's own table statistics (`pg_stat_xact_user_tables`), so writers beside the test do not count, with
+//! sequential scans off, so the size of the shared table does not count either.
 use super::reattest_tx;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -69,6 +70,10 @@ async fn a_recompute_reads_each_evidence_row_once_and_none_of_a_following_row() 
 
     let run = async {
         let mut tx = pool.begin().await?;
+        // A sequential scan reads the whole shared table, whatever the ids; the count holds for the index the steps use on a real base
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
         let before = evidence_read(&mut tx).await?;
         reattest_tx(&mut tx, kb, &[statement, following, own]).await?;
         let read = evidence_read(&mut tx).await? - before;
