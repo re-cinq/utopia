@@ -36,7 +36,10 @@ list, the step keeps the plan it had, with fewer ids.
 
 - An evidence row is read once per recompute; a typed row that follows statements is not read at
   all. No model calls are added or removed.
-- The narrowing is not visible in results, so a test cannot tell it from the old full read; the
-  test (`each_recompute_step_reads_its_own_kind.rs`) checks that every kind in one batch still gets
-  its witness, and fails when a step reads the wrong kind.
+- The test (`documents_reattest_read_tests.rs`) counts the evidence rows one recompute reads, by the
+  transaction's own table statistics: 6 for a batch of an open statement, a row of its own and a
+  row that follows the statement, 3 rows each; the old full read takes 18.
+- A row that loses its last source statement to a materialization committing between the read of
+  the list and the last step keeps its witness until its next recompute; the old order had the same
+  kind of gap between the sync and the last step.
 - Two small reads of `facts` by primary key are added per recompute, small next to the evidence.

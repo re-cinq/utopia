@@ -2998,3 +2998,7 @@ mod source_plan_tests;
 #[cfg(test)]
 #[path = "documents_restore_plan_tests.rs"]
 mod restore_plan_tests;
+
+#[cfg(test)]
+#[path = "documents_reattest_read_tests.rs"]
+mod reattest_read_tests;
