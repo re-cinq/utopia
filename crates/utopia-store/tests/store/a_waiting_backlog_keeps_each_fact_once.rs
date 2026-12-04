@@ -151,7 +151,7 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         .await?;
         let not_ids = task(
             &pool,
-            serde_json::json!({ "kb_id": kb, "fact_ids": ["not an id", a.to_string()] }),
+            serde_json::json!({ "kb_id": kb, "fact_ids": ["not an id", a.to_string(), null] }),
             "queued",
             0,
         )
@@ -250,7 +250,7 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         unreadable,
         vec![
             serde_json::Value::Null,
-            serde_json::json!(["not an id", a.to_string()])
+            serde_json::json!(["not an id", a.to_string(), null])
         ]
     );
     assert_eq!(after, expected);

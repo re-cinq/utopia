@@ -36,7 +36,7 @@ per hour however many tasks ran at once, so the backlog would have taken about t
   group over. A base whose pass fails is logged and the next base runs, so the task itself does not
   fail: a retry would be due only after the backlog it is meant to thin.
 - Migration 9023 queues the task once. Its run time is set before every waiting task, so a worker of
-  its lane takes it next. A second run of the file finds 9023 recorded and queues nothing.
+  its lane takes it next. A second run of the file queues nothing while that task's row is left.
 
 ## Consequences
 
@@ -55,9 +55,11 @@ per hour however many tasks ran at once, so the backlog would have taken about t
 - Tasks that a worker claimed while the compaction ran keep their facts, as before.
 - Two tasks with the same `run_at` count in id order here, while a worker's claim does not order by id.
   The fact can then run with the other of the two, at the same due time.
-- The migration guard knows 9023 and its own task. A copy of it under another number that ran on a
-  database without a backlog leaves no trace, and 9023 would then queue the compaction once more; that
-  run finds nothing to change.
+- The migration guard knows only its own task's row, which the job cleanup removes after its retention.
+  A later copy of the file would then queue the compaction once more; that run finds nothing to change.
+- A group whose first fact sits in many earlier tasks that lack the rest of the group is checked against
+  each of them. The facts that weigh most on the internal cluster are groups of one; a cheaper lookup
+  for large overlapping groups is a follow-up.
 - Groups that overlap across tasks without one task holding all of them (a typed row with a different
   statement in each task) stay where they are, as in RC-027. The facts that weigh most on the internal
   cluster are typed rows of their own, with no statement and no timeline.

@@ -1787,6 +1787,8 @@ macro_rules! compactable {
 /// [`compact_waiting_reattests`] for the waiting tasks of one base
 pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResult<Compacted> {
     let mut conn = pool.acquire().await?;
+    // The notes live in a temporary table of this connection: close it rather than hand it back, so the table goes with it on every path
+    conn.close_on_drop();
     let tasks: Vec<i64> = sqlx::query_scalar(concat!(
         "SELECT j.id FROM jobs j WHERE ",
         compactable!(),
@@ -1813,7 +1815,7 @@ pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResu
           WHERE jsonb_typeof(j.payload->'fact_ids') = 'array'
             AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(j.payload->'fact_ids') = 'array'
                                                                     THEN j.payload->'fact_ids' ELSE '[]' END) AS e(id)
-                             WHERE e.id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND ",
+                             WHERE e.id IS NULL OR e.id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND ",
         compactable!(),
         ""
     ))
