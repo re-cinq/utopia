@@ -1722,6 +1722,235 @@ async fn defer_reattest_tx(
     }))
 }
 
+/// The task kind that thins out the recompute tasks queued before RC-027 (RC-031); migration 9023 queues one
+pub const COMPACT_REATTEST_KIND: &str = "compact_reattest_facts";
+
+/// What [`compact_waiting_reattests`] did: tasks that lost facts, tasks removed because another task holds all of them, facts taken out,
+/// bases whose pass failed
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Compacted {
+    pub shrunk: usize,
+    pub removed: usize,
+    pub facts: usize,
+    /// Bases left as they were because their pass failed (logged)
+    pub failed_bases: usize,
+}
+
+/// Leaves each fact in one waiting `reattest_facts` task (RC-031): the tasks queued before RC-027 each hold their facts, so a fact sits in
+/// many of them and every copy recomputes all of its evidence.
+///
+/// Base by base, it notes once which waiting, untried task holds which fact, with the task's place in the claim order (`run_at`, then id),
+/// in a table of its connection. Then it visits every such task once, the last to be claimed first, each in its own transaction under a
+/// `FOR UPDATE SKIP LOCKED` lock. Its facts split into the groups of RC-027; a group with a typed row that follows source statements stays,
+/// so the row never runs before a waiting recompute of one of its statements. Another group leaves the task when a task claimed before it still
+/// waits untried and holds all of the group: the first such task in claim order takes it, held `FOR SHARE` until this commit as in RC-027,
+/// so no worker starts it in between and it reads the evidence after every cause of the visited task (one being claimed right now is
+/// skipped and the next one is tried). A task left without facts is removed; a task skipped because another transaction held it is tried
+/// once more at the end. A group only moves to a task claimed earlier, so it ends in the earliest waiting task that holds it. A fact list
+/// that is not a list of ids is left alone and takes nothing over (a worker would fail on it), and a base whose pass fails is logged and
+/// the next one runs
+pub async fn compact_waiting_reattests(pool: &PgPool) -> AppResult<Compacted> {
+    let bases: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT payload->>'kb_id' FROM jobs
+          WHERE kind = 'reattest_facts' AND status = 'queued' AND payload->>'kb_id' IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut done = Compacted::default();
+    for base in bases {
+        let Ok(kb_id) = base.parse::<Uuid>() else {
+            continue;
+        };
+        // One base that fails leaves the others to run: a retry of the whole task would be due only after the backlog it is meant to thin
+        match compact_waiting_reattests_of(pool, kb_id).await {
+            Ok(of_base) => {
+                done.shrunk += of_base.shrunk;
+                done.removed += of_base.removed;
+                done.facts += of_base.facts;
+            }
+            Err(error) => {
+                tracing::warn!(%kb_id, %error, "waiting reattest tasks of this base not compacted");
+                done.failed_bases += 1;
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// The waiting tasks [`compact_waiting_reattests`] may thin out and hand groups to: untried (RC-027), not settled by a direct delete
+macro_rules! compactable {
+    () => {
+        "j.kind = 'reattest_facts' AND j.status = 'queued' AND j.attempts = 0 AND j.last_error IS NULL
+         AND NOT j.payload ? 'inline' AND j.payload->>'kb_id' = $1"
+    };
+}
+
+/// [`compact_waiting_reattests`] for the waiting tasks of one base
+pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResult<Compacted> {
+    let mut conn = pool.acquire().await?;
+    // The notes live in a temporary table of this connection: close it rather than hand it back, so the table goes with it on every path
+    conn.close_on_drop();
+    let tasks: Vec<i64> = sqlx::query_scalar(concat!(
+        "SELECT j.id FROM jobs j WHERE ",
+        compactable!(),
+        " ORDER BY j.run_at DESC, j.id DESC"
+    ))
+    .bind(kb_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    // Which waiting task holds which fact, in a table of this connection only: each lookup below reads the holders of one fact in claim order
+    sqlx::query("DROP TABLE IF EXISTS pg_temp.reattest_holders")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "CREATE TEMP TABLE reattest_holders (fact uuid NOT NULL, run_at timestamptz NOT NULL, task bigint NOT NULL)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO reattest_holders (fact, run_at, task)
+         SELECT DISTINCT t.id::uuid, j.run_at, j.id
+           FROM jobs j
+          CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(j.payload->'fact_ids') = 'array'
+                                                           THEN j.payload->'fact_ids' ELSE '[]' END) AS t(id)
+          WHERE jsonb_typeof(j.payload->'fact_ids') = 'array'
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(j.payload->'fact_ids') = 'array'
+                                                                    THEN j.payload->'fact_ids' ELSE '[]' END) AS e(id)
+                             WHERE e.id IS NULL OR e.id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND ",
+        compactable!(),
+        ""
+    ))
+    .bind(kb_id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("CREATE INDEX ON pg_temp.reattest_holders (fact, run_at, task)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("ANALYZE pg_temp.reattest_holders")
+        .execute(&mut *conn)
+        .await?;
+    let mut done = Compacted::default();
+    let mut skipped = Vec::new();
+    for task in tasks {
+        if !compact_one(&mut conn, kb_id, task, &mut done).await? {
+            skipped.push(task);
+        }
+    }
+    for task in skipped {
+        compact_one(&mut conn, kb_id, task, &mut done).await?;
+    }
+    sqlx::query("DROP TABLE IF EXISTS pg_temp.reattest_holders")
+        .execute(&mut *conn)
+        .await?;
+    Ok(done)
+}
+
+/// One task of [`compact_waiting_reattests_of`]; false when another transaction held it
+async fn compact_one(
+    conn: &mut sqlx::pool::PoolConnection<Postgres>,
+    kb_id: Uuid,
+    task: i64,
+    done: &mut Compacted,
+) -> AppResult<bool> {
+    let mut tx = sqlx::Acquire::begin(&mut **conn).await?;
+    let row: Option<(serde_json::Value, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(concat!(
+        "SELECT j.payload, j.run_at FROM jobs j WHERE j.id = $2 AND ",
+        compactable!(),
+        " FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(kb_id.to_string())
+    .bind(task)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((payload, run_at)) = row else {
+        // gone, claimed, or held by another transaction right now: only the last is worth a second look
+        let waits: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM jobs j WHERE j.id = $2 AND ",
+            compactable!(),
+            ")"
+        ))
+        .bind(kb_id.to_string())
+        .bind(task)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Ok(!waits);
+    };
+    let fact_ids: Vec<Uuid> =
+        serde_json::from_value(payload.get("fact_ids").cloned().unwrap_or_default())
+            .unwrap_or_default();
+    if fact_ids.is_empty() {
+        return Ok(true);
+    }
+    let groups = recompute_groups_tx(&mut tx, &fact_ids).await?;
+    // A typed row that follows source statements stays where it is, with its group: moved ahead, it could run before a waiting task
+    // that recomputes one of its statements, and read that statement's old witness. A statement's own recompute does not redo the rows
+    // that follow it
+    let following: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT fact_id FROM typed_fact_sources WHERE fact_id = ANY($1)
+         UNION
+         SELECT fact_id FROM implied_fact_sources WHERE fact_id = ANY($1) AND statement_id IS NOT NULL",
+    )
+    .bind(&fact_ids)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let movable: Vec<&[Uuid]> = groups
+        .iter()
+        .map(|group| {
+            if group.iter().any(|f| following.contains(f)) {
+                &[][..]
+            } else {
+                &group[..]
+            }
+        })
+        .collect();
+    let handed: Vec<i64> = sqlx::query_scalar(concat!("SELECT g.ord
+           FROM jsonb_array_elements($2) WITH ORDINALITY AS g(ids, ord)
+          CROSS JOIN LATERAL (SELECT j.id FROM pg_temp.reattest_holders h JOIN jobs j ON j.id = h.task
+                               WHERE h.fact = (g.ids->>0)::uuid AND (h.run_at, h.task) < ($3, $4) AND ", compactable!(), "
+                                 AND j.payload->'fact_ids' @> g.ids
+                               ORDER BY h.run_at, h.task
+                               LIMIT 1
+                                 FOR SHARE OF j SKIP LOCKED) w"))
+    .bind(kb_id.to_string())
+    .bind(serde_json::json!(movable))
+    .bind(run_at)
+    .bind(task)
+    .fetch_all(&mut *tx)
+    .await?;
+    if handed.is_empty() {
+        return Ok(true);
+    }
+    let handed: std::collections::HashSet<usize> =
+        handed.into_iter().map(|ord| ord as usize - 1).collect();
+    let kept: Vec<Uuid> = groups
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !handed.contains(i))
+        .flat_map(|(_, group)| group)
+        .collect();
+    done.facts += fact_ids.len() - kept.len();
+    if kept.is_empty() {
+        sqlx::query("DELETE FROM jobs WHERE id = $1")
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+        done.removed += 1;
+    } else {
+        sqlx::query(
+            "UPDATE jobs SET payload = jsonb_set(payload, '{fact_ids}', $2), updated_at = now() WHERE id = $1",
+        )
+        .bind(task)
+        .bind(serde_json::json!(kept))
+        .execute(&mut *tx)
+        .await?;
+        done.shrunk += 1;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// These facts split into groups that are left to a waiting task only as a whole (RC-027): a typed row (materialized or implied) together with
 /// the source statements among these facts that it follows, and the facts on one uniqueness timeline, joined across shared members. Every other
 /// fact is a group of its own

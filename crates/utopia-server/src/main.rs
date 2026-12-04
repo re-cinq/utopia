@@ -591,6 +591,18 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             tracing::info!(%kb_id, %source_id, deleted, more, "cleanup of marked-missing documents continued");
             Ok(())
         }
+        // RC-031: the recompute tasks queued before RC-027 keep each fact in one task; migration 9023 queues this once
+        utopia_store::documents::COMPACT_REATTEST_KIND => {
+            let done = utopia_store::documents::compact_waiting_reattests(&st.pool).await?;
+            tracing::info!(
+                shrunk = done.shrunk,
+                removed = done.removed,
+                facts = done.facts,
+                failed_bases = done.failed_bases,
+                "waiting reattest tasks compacted"
+            );
+            Ok(())
+        }
         // RC-010: the witness recomputation left by deletion and undo-deletion is done in a transaction outside the source row
         "reattest_facts" => {
             let kb_id: Uuid = job
