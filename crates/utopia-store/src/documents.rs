@@ -1888,7 +1888,7 @@ async fn compact_one(
     let following: std::collections::HashSet<Uuid> = sqlx::query_scalar(
         "SELECT fact_id FROM typed_fact_sources WHERE fact_id = ANY($1)
          UNION
-         SELECT fact_id FROM implied_fact_sources WHERE fact_id = ANY($1)",
+         SELECT fact_id FROM implied_fact_sources WHERE fact_id = ANY($1) AND statement_id IS NOT NULL",
     )
     .bind(&fact_ids)
     .fetch_all(&mut *tx)
