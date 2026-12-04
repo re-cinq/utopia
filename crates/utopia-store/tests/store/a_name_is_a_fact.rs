@@ -453,7 +453,7 @@ async fn a_bare_name_is_not_a_quote_and_a_deleted_document_keeps_the_name() -> a
     run
 }
 
-/// 一块里的第二句话不能被第一句话挤掉；重复事实不能挤掉别的来源。
+/// The second sentence of a chunk must not be pushed out by the first; repeated facts must not push out other sources.
 #[tokio::test]
 async fn distinct_quotes_in_one_chunk_survive_without_duplicate_facts_using_the_budget(
 ) -> anyhow::Result<()> {
@@ -481,7 +481,7 @@ async fn distinct_quotes_in_one_chunk_survive_without_duplicate_facts_using_the_
                 let count = if index == 0 { 4 } else { 1 };
                 for n in if reverse { (0..count).rev().collect::<Vec<_>>() } else { (0..count).collect() } {
                     let fact = Uuid::now_v7();
-                    // 两句各由两条事实引用，第二句还覆盖实体作为宾语的读取。
+                    // Each sentence is quoted by two facts, and the second also covers reading the entity as an object.
                     let object_side = index == 0 && n % 2 == 1;
                     sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase,confidence) VALUES ($1,$2,$3,$4,'open','mentions',0.9)")
                         .bind(fact).bind(f.kb).bind(if object_side { other } else { person })

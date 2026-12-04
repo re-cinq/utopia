@@ -82,7 +82,7 @@ impl Fx {
                 .execute(&self.pool)
                 .await?;
             if let (0, Some(quote)) = (i, extra_quote) {
-                // 多条事实可以来自同一块，调查请求需要看到各自的原文。
+                // Several facts can come from one chunk, and the investigation request needs to see the source text of each.
                 let fact = Uuid::now_v7();
                 sqlx::query("UPDATE chunks SET text = text || ' ' || $1 WHERE id = $2")
                     .bind(quote)

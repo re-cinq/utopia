@@ -253,7 +253,7 @@ async fn a_traversable_child_at_the_block_limit_is_reported_without_fetching_it(
         None,
     )
     .await;
-    // 无文字容器也占一块，所以读到 toggle 时预算刚好耗尽。
+    // A container with no text still takes a slot, so the budget runs out exactly at the toggle.
     let mut block_count = MAX_BLOCKS_PER_PAGE - 2;
     let error = append_children(
         &mut paced(&server),

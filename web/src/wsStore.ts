@@ -3,7 +3,7 @@ export function withLocalStorage<T>(access: (storage: Storage) => T): T | undefi
   try {
     return access(localStorage);
   } catch {
-    // 浏览器可能在取到存储对象之前就抛出，界面仍可使用内存状态。
+    // The browser can throw before the storage object is even reached; the UI can still use in-memory state.
     return undefined;
   }
 }

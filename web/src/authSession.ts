@@ -31,7 +31,7 @@ function clearTab() {
   liveAnswer.clear();
   withSessionStorage((storage) => {
     storage.removeItem(DRAFT_KEY);
-    // 倒着走：删掉一个键，后面的下标会前移
+    // Walk backwards: deleting a key shifts the later indexes forward
     for (let i = storage.length - 1; i >= 0; i--) {
       const key = storage.key(i);
       if (key?.startsWith(LAST_PREFIX)) storage.removeItem(key);
@@ -56,7 +56,7 @@ export function claimFor(userId: string) {
   const tabOwner = withSessionStorage((storage) => storage.getItem(OWNER_KEY));
   if ((tabOwner === undefined ? tabOwnerInMemory : tabOwner) !== userId) clearTab();
   const owner = withLocalStorage((storage) => storage.getItem(OWNER_KEY));
-  // 共用存储不可读时，只信这个标签页已认领过的内存状态。
+  // When shared storage cannot be read, trust only the in-memory state this tab has already claimed.
   if ((owner === undefined ? sharedOwnerInMemory : owner) !== userId) clearShared();
   tabOwnerInMemory = userId;
   withSessionStorage((storage) => storage.setItem(OWNER_KEY, userId));

@@ -768,11 +768,11 @@ pub async fn loop_calls_today(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 /// **Name facts go last, and quotes that are just the name itself are dropped** (0041). Name facts have confidence 1.0,
 /// so ranking by confidence would always put them first in every chunk, while the quote "this chunk wrote its name" is often just the name —
 /// handing the deciding agent a bare list of names is as good as giving no source text. Aliases with a full-sentence quote ("short name Haitan 1") are
-/// 照样留着，那正是判断是不是一个东西要看的。
+/// kept as they are, since that is exactly what is needed to judge whether two are the same thing.
 ///
-/// 同块的不同引文不能去重成一条：获奖段落中两条陈述共用一个名字时，按块去重
-/// 只给裁决器管理奖那句，技术奖那句永远读不到。按块和引文去重重复事实，先给各块
-/// 一段再补后续段落，仍守调用方的条数上限，避免长块独占全部来源。
+/// Different quotes of one chunk must not collapse into one: when two statements in an awards passage share a name, deduplicating by chunk
+/// hands the adjudicator only the management award sentence, and the technology award one is never read. Repeated facts are deduplicated by chunk and quote, each chunk
+/// gives one passage before later passages are added, and the caller's limit still holds, so a long chunk cannot take every source.
 pub async fn quotes_of(
     pool: &PgPool,
     kb_id: Uuid,
