@@ -49,5 +49,10 @@ On the internal cluster on 2026-12-04 (re.75), with about 20,000 `reattest_facts
   restore that writes nothing queues no run; every such cause was committed before derivation runs
   that have since read it, except in the minutes before the rollout, and the base's interval
   covers those.
+- The compaction of RC-031 keeps a marked task, without facts, when it hands all of them on.
+- Two cases wait for the base's interval where a waiting task used to queue a run by the way: a
+  task that wrote, failed for good before it queued its run and was put back by hand (its attempts
+  start again), and a recompute settled inside a caller that derives nothing itself, beside an
+  unmarked waiting task of the same fact.
 - `timed_edges` still reads the whole of `facts` for a large base on each run. That is left as it
   is.

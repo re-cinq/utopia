@@ -3,7 +3,7 @@
 //! - A recompute that leaves every witness as it was queues no run;
 //! - one that moves a witness queues one run for the base, and a second one beside a queued run queues no other;
 //! - a base that does not derive gets none;
-//! - a task that owes a run queues it though nothing was written; a restore that revives a fact marks its task so.
+//! - a task that owes a run queues it though nothing was written; a restore that revives a fact marks its task so, and a compaction keeps a marked task.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
 
@@ -187,6 +187,29 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
         documents::restore_queueing_reattest(&pool, kb, early, true).await?;
         let restore_marks = marks(&pool, kb).await?;
 
+        // The compaction of RC-031 hands the marked task's fact to an older waiting task and keeps the mark
+        clear(&pool, kb).await?;
+        for (derive, at) in [(false, "now() - interval '1 minute'"), (true, "now()")] {
+            sqlx::query(&format!(
+                "INSERT INTO jobs (kind, payload, max_attempts, run_at)
+                 VALUES ('reattest_facts', jsonb_build_object('kb_id', $1::text, 'fact_ids', jsonb_build_array($2::text))
+                                           || CASE WHEN $3 THEN '{{\"derive\": true}}'::jsonb ELSE '{{}}'::jsonb END, 3, {at})"
+            ))
+            .bind(kb.to_string())
+            .bind(fact.to_string())
+            .bind(derive)
+            .execute(&pool)
+            .await?;
+        }
+        documents::compact_waiting_reattests_of(&pool, kb).await?;
+        let compacted: Vec<(Option<bool>, i32)> = sqlx::query_as(
+            "SELECT (payload->>'derive')::boolean, jsonb_array_length(payload->'fact_ids') FROM jobs
+              WHERE kind = 'reattest_facts' AND status = 'queued' AND payload->>'kb_id' = $1 ORDER BY run_at",
+        )
+        .bind(kb.to_string())
+        .fetch_all(&pool)
+        .await?;
+
         anyhow::Ok((
             unchanged,
             moved,
@@ -194,6 +217,7 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
             not_deriving,
             owed,
             restore_marks,
+            compacted,
         ))
     }
     .await;
@@ -213,8 +237,9 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
             (false, 0),
             (true, 1),
             vec![Some(true)],
+            vec![(None, 1), (Some(true), 0)],
         ),
-        "unchanged, moved, beside a queued run, base not deriving, owed, the restore's task"
+        "unchanged, moved, beside a queued run, base not deriving, owed, the restore's task, after a compaction"
     );
     Ok(())
 }

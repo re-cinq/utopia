@@ -1971,7 +1971,9 @@ async fn compact_one(
         .flat_map(|(_, group)| group)
         .collect();
     done.facts += fact_ids.len() - kept.len();
-    if kept.is_empty() {
+    // A task marked as owing a derivation stays, without facts, so the mark is not lost (RC-033)
+    let owes = payload.get("derive").and_then(|v| v.as_bool()) == Some(true);
+    if kept.is_empty() && !owes {
         sqlx::query("DELETE FROM jobs WHERE id = $1")
             .bind(task)
             .execute(&mut *tx)
