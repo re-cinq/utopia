@@ -44,6 +44,6 @@ they return.
   recomputes only values that differ (RC-010), so a second run changes nothing.
 - The queue gets one task per restore; 132 were created in the hour measured.
 - `reindex` still runs inside the push after the restore; it was not measured and is left as it is.
-- The `reattest_facts` task now also queues a derivation run for the base when it finishes (every run of the task, also one left over from a delete), coalesced with one already queued.
+- The `reattest_facts` task now also queues a derivation run for the base when it finishes (every run of the task, also one left over from a delete), coalesced with one already queued. Since RC-033 only when the recompute wrote something; the restore queues the run it owes itself.
 - A restore still locks the timelines of its facts, so two pushes whose facts share a timeline wait
   for each other for the restore's own time.

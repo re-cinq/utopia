@@ -1362,14 +1362,17 @@ async fn delete_settling(
 /// follow no statement, each list read from `facts` first. Typed rows that follow statements are read from their sources and never from
 /// their evidence. Before, both steps read the evidence of every fact in the batch and dropped the other kinds afterwards, so each evidence
 /// row was read twice, and a following row's tens of thousands of rows twice for nothing
+///
+/// Returns whether any witness was written (RC-033)
 async fn reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     fact_ids: &[Uuid],
-) -> AppResult<()> {
+) -> AppResult<bool> {
     if fact_ids.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut changed = false;
     let open: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM facts WHERE id = ANY($1) AND layer = 'open' AND invalidated_at IS NULL",
     )
@@ -1377,7 +1380,7 @@ async fn reattest_tx(
     .fetch_all(&mut **tx)
     .await?;
     if !open.is_empty() {
-        sqlx::query(
+        changed |= sqlx::query(
             "UPDATE facts f SET attested_from = w.at, attested_by = w.by
            FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id,
                         COALESCE(fe.attested_at, own.at) AS at,
@@ -1396,9 +1399,13 @@ async fn reattest_tx(
         )
         .bind(&open)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
     }
-    crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids)).await?;
+    changed |= !crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids))
+        .await?
+        .is_empty();
     // Read after the typed rows were synced to their sources
     let own: Vec<Uuid> = sqlx::query_scalar(
         "SELECT f.id FROM facts f
@@ -1410,7 +1417,7 @@ async fn reattest_tx(
     .fetch_all(&mut **tx)
     .await?;
     if !own.is_empty() {
-        sqlx::query(
+        changed |= sqlx::query(
             "UPDATE facts f SET attested_from = e.first
            FROM (SELECT fe.fact_id, min(d.doc_time) AS first
                    FROM fact_evidence fe
@@ -1424,9 +1431,11 @@ async fn reattest_tx(
         )
         .bind(&own)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// A fact, and the evidence chunk or the source statement that carries its witness
@@ -2059,15 +2068,37 @@ async fn settle_reattest(pool: &PgPool, deferred: Option<DeferredReattest>) -> A
 }
 
 /// Recomputes these facts' attestations from the evidence still present; their timelines are then put back in order (`reattest_facts` task, RC-010).
-/// Runs in its own transaction: first lock the timelines in a fixed order (the same order as delete), without touching the source row
-pub async fn reattest_facts(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> AppResult<()> {
+/// Runs in its own transaction: first lock the timelines in a fixed order (the same order as delete), without touching the source row.
+///
+/// Returns whether it wrote anything: a witness, or a row a timeline rewrote or sent to review (RC-033)
+pub async fn reattest_facts(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let timelines = crate::temporal::timelines_of(&mut *tx, kb_id, fact_ids, None).await?;
     crate::temporal::lock_timelines(&mut tx, kb_id, &timelines).await?;
-    reattest_tx(&mut tx, kb_id, fact_ids).await?;
-    crate::temporal::tidy_timelines_tx(&mut tx, kb_id, &timelines).await?;
+    let moved = reattest_tx(&mut tx, kb_id, fact_ids).await?;
+    let tidied = crate::temporal::tidy_timelines_tx(&mut tx, kb_id, &timelines).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(moved || !tidied.corrected.is_empty() || tidied.conflicts > 0)
+}
+
+/// The `reattest_facts` task (RC-010): [`reattest_facts`], then one derivation run for the base when the recompute wrote something and
+/// the base derives, unless one is queued already (RC-022). A recompute that wrote nothing leaves the derivations as they were, so it
+/// queues none (RC-033): on the internal cluster on 2026-12-04, 99 of 100 waiting recomputes changed nothing, and the run each one
+/// queued read the whole of `facts`, one after the other without a pause. Returns whether a run was queued
+pub async fn reattest_facts_task(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> AppResult<bool> {
+    if !reattest_facts(pool, kb_id, fact_ids).await? {
+        return Ok(false);
+    }
+    if !crate::kbs::get(pool, kb_id).await?.materialize_inferences {
+        return Ok(false);
+    }
+    Ok(crate::jobs::enqueue_unless_queued(
+        pool,
+        "materialize_inferences",
+        serde_json::json!({ "kb_id": kb_id }),
+    )
+    .await?
+    .is_some())
 }
 
 /// Locks the existing facts that reference this document, and their uniqueness timelines, then returns.
@@ -2148,6 +2179,21 @@ pub async fn restore_queueing_reattest(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // The revived facts are premises again whether or not their witnesses move, and the recompute queues a derivation only when it
+    // writes something (RC-033): the run the restore owes is queued with it
+    let derives: bool =
+        sqlx::query_scalar("SELECT materialize_inferences FROM knowledge_bases WHERE id = $1")
+            .bind(kb_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if derives {
+        crate::jobs::enqueue_unless_queued_tx(
+            &mut tx,
+            "materialize_inferences",
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(document)
 }
