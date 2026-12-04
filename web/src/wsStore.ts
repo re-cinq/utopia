@@ -1,18 +1,26 @@
 // Current workspace / knowledge library selection: persisted in localStorage, subscribed via useSyncExternalStore.
+export function withLocalStorage<T>(access: (storage: Storage) => T): T | undefined {
+  try {
+    return access(localStorage);
+  } catch {
+    // The browser can throw before the storage object is even reached; the UI can still use in-memory state.
+    return undefined;
+  }
+}
+
 function makeStore(key: string) {
-  let current: string | null =
-    typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  let current = withLocalStorage((storage) => storage.getItem(key)) ?? null;
   const listeners = new Set<() => void>();
   return {
     get: () => current,
     clear: () => {
       current = null;
-      localStorage.removeItem(key);
+      withLocalStorage((storage) => storage.removeItem(key));
       listeners.forEach((l) => l());
     },
     set: (id: string) => {
       current = id;
-      localStorage.setItem(key, id);
+      withLocalStorage((storage) => storage.setItem(key, id));
       listeners.forEach((l) => l());
     },
     subscribe: (l: () => void) => {

@@ -1546,8 +1546,9 @@ pub async fn existing_by_name(
 /// same-class entities and a batch of review pairs.
 ///
 /// It takes the subjects and objects of live facts whose evidence lies on this document's chunks (including superseded chunks of older versions),
-/// name facts included; merged ones follow `merged_into` to the survivor. Described things are left out: which hospital "a hospital"
-/// means in this document is for the next extraction to read from context again
+/// name facts included; merged ones follow `merged_into` to the survivor. Described things are left out of this list: the list
+/// goes into the prompt and is matched by name, and "a hospital" is no name; they are taken back within this document by their description text, see
+/// [`described_entities_of_document`]
 pub async fn named_entities_of_document(
     pool: &PgPool,
     kb_id: Uuid,
@@ -1586,6 +1587,51 @@ pub async fn named_entities_of_document(
         .into_iter()
         .map(|(id, kind, name, _)| (id, kind, name))
         .collect())
+}
+
+/// The **described** things this document's last extraction made: `(description text, survivor id)`, and for one description the earliest
+/// one made (#1534).
+///
+/// Within one extraction, one description makes one entity across the whole document (`described` in `extraction_open`);
+/// a re-extraction follows the same rule, or every re-extraction of an unchanged document adds another copy of each described thing, and of the
+/// statements on it. They are used only to take back by description text, never enter the prompt list and take no part in name recall: descriptions still
+/// do not cross documents.
+///
+/// The scope is the same as [`named_entities_of_document`]: live facts whose evidence lies on this document's chunks,
+/// with a described thing as subject or object; merged ones follow `merged_into` to the survivor
+pub async fn described_entities_of_document(
+    pool: &PgPool,
+    kb_id: Uuid,
+    document_id: Uuid,
+) -> AppResult<Vec<(String, Uuid)>> {
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "WITH RECURSIVE touched AS (
+             SELECT DISTINCT t.id AS entity_id
+               FROM fact_evidence fe
+               JOIN facts f ON f.id = fe.fact_id
+               CROSS JOIN LATERAL (VALUES (f.subject_id), (f.object_id)) AS t(id)
+              WHERE fe.document_id = $2 AND f.kb_id = $1
+                AND f.invalidated_at IS NULL AND t.id IS NOT NULL
+         ), up(start, id, depth) AS (
+             SELECT entity_id, entity_id, 0 FROM touched
+             UNION ALL
+             SELECT up.start, e.merged_into, up.depth + 1
+               FROM up JOIN entities e ON e.id = up.id
+              WHERE e.merged_into IS NOT NULL AND up.depth < 16
+         )
+         SELECT DISTINCT ON (o.description) o.description, s.id
+           FROM up
+           JOIN entities o ON o.id = up.start
+           JOIN entities s ON s.id = up.id
+          WHERE o.kb_id = $1 AND o.description IS NOT NULL
+            AND s.kb_id = $1 AND s.merged_into IS NULL
+          ORDER BY o.description, o.id",
+    )
+    .bind(kb_id)
+    .bind(document_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn refresh_disambiguators(pool: &PgPool, kb_id: Uuid, name: &str) -> AppResult<()> {

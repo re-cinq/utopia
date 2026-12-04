@@ -18,6 +18,8 @@ export async function copyText(text: string): Promise<boolean> {
     // Permission denied, or the page does not have focus: use the old method below
   }
   const focused = document.activeElement as HTMLElement | null;
+  // Attached to body, the modal's focus trap would pull focus away from the temporary textarea.
+  const host = focused?.closest('dialog, [role="dialog"], [role="alertdialog"]') ?? document.body;
   const area = document.createElement("textarea");
   area.value = text;
   // Read-only: on phones the keyboard does not pop up; fixed in the viewport and transparent, so it does not scroll the page away and cannot be seen
@@ -26,7 +28,7 @@ export async function copyText(text: string): Promise<boolean> {
   area.style.top = "0";
   area.style.left = "0";
   area.style.opacity = "0";
-  document.body.appendChild(area);
+  host.appendChild(area);
   try {
     area.focus();
     area.select();

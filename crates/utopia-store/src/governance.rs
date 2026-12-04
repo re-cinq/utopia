@@ -768,7 +768,11 @@ pub async fn loop_calls_today(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 /// **Name facts go last, and quotes that are just the name itself are dropped** (0041). Name facts have confidence 1.0,
 /// so ranking by confidence would always put them first in every chunk, while the quote "this chunk wrote its name" is often just the name —
 /// handing the deciding agent a bare list of names is as good as giving no source text. Aliases with a full-sentence quote ("short name Haitan 1") are
-/// kept as they are, since that is exactly what is needed to judge whether two are the same thing
+/// kept as they are, since that is exactly what is needed to judge whether two are the same thing.
+///
+/// Different quotes of one chunk must not collapse into one: when two statements in an awards passage share a name, deduplicating by chunk
+/// hands the adjudicator only the management award sentence, and the technology award one is never read. Repeated facts are deduplicated by chunk and quote, each chunk
+/// gives one passage before later passages are added, and the caller's limit still holds, so a long chunk cannot take every source.
 pub async fn quotes_of(
     pool: &PgPool,
     kb_id: Uuid,
@@ -776,9 +780,12 @@ pub async fn quotes_of(
     limit: i64,
 ) -> AppResult<Vec<(String, String)>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT filename, quote FROM (
-           SELECT DISTINCT ON (fe.chunk_id) d.filename,
-                  COALESCE(NULLIF(fe.quote, ''), left(c.text, 240)) AS quote
+        "WITH passages AS (
+           SELECT DISTINCT ON (fe.chunk_id, COALESCE(NULLIF(fe.quote, ''), left(c.text, 240)))
+                  fe.chunk_id, d.filename,
+                  COALESCE(NULLIF(fe.quote, ''), left(c.text, 240)) AS quote,
+                  coalesce(r.builtin AND r.key = 'known_as', false) AS is_name,
+                  f.confidence
            FROM facts f
            -- 谓词可以为空（0010），LEFT JOIN 才不丢那些事实
            LEFT JOIN relation_types r ON r.id = f.predicate_id
@@ -789,8 +796,14 @@ pub async fn quotes_of(
              AND (f.subject_id = $2 OR f.object_id = $2)
              AND NOT (coalesce(r.builtin AND r.key = 'known_as', false)
                       AND lower(trim(coalesce(fe.quote, ''))) = lower(f.object_value->>'value'))
-           ORDER BY fe.chunk_id, coalesce(r.builtin AND r.key = 'known_as', false), f.confidence DESC
-         ) q
+           ORDER BY fe.chunk_id, quote, is_name, f.confidence DESC, f.id
+         ), ranked AS (
+           SELECT *, row_number() OVER (
+             PARTITION BY chunk_id ORDER BY is_name, confidence DESC, quote
+           ) AS within_chunk FROM passages
+         )
+         SELECT filename, quote FROM ranked
+         ORDER BY is_name, within_chunk, chunk_id, quote
          LIMIT $3",
     )
     .bind(kb_id)

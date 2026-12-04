@@ -507,6 +507,104 @@ async fn reextracting_an_unchanged_document_reuses_the_entities_it_named() -> an
     run
 }
 
+/// Both extractions list the same described thing in the first chunk and say the same sentence (#1534)
+fn replies_that_describe_the_harbour_office_twice() -> Vec<String> {
+    let first = json!({
+        "e": [["Acme", "organization", 1], ["the harbour office", "office", 0]],
+        "s": [["Acme is based in London.", "Acme", "based in", "the harbour office", null, null, null, null]],
+        "n": []
+    })
+    .to_string();
+    let second = json!({"e": [], "s": [], "n": []}).to_string();
+    vec![first.clone(), second.clone(), first, second]
+}
+
+/// Re-extracting an unchanged document takes back the described thing made last time by its description text: no extra entity,
+/// and no extra statement on it; it still stays out of the prompt list
+#[tokio::test]
+async fn reextracting_an_unchanged_document_reuses_what_it_described() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(replies_that_describe_the_harbour_office_twice(), true, None).await?
+    else {
+        return Ok(());
+    };
+    let run = async {
+        let count_offices = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM entities
+                  WHERE kb_id=$1 AND description='the harbour office' AND merged_into IS NULL",
+            )
+            .bind(f.kb)
+            .fetch_one(&f.pool)
+            .await
+        };
+        let count_facts = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM facts WHERE kb_id=$1 AND invalidated_at IS NULL",
+            )
+            .bind(f.kb)
+            .fetch_one(&f.pool)
+            .await
+        };
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let (offices, facts) = (count_offices().await?, count_facts().await?);
+        anyhow::ensure!(
+            offices == 1,
+            "the first run describes one office: {offices}"
+        );
+        utopia_store::documents::queue_extraction_one(&f.pool, f.doc).await?;
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let offices_after = count_offices().await?;
+        anyhow::ensure!(
+            offices_after == 1,
+            "re-extract made another harbour office: {offices_after}"
+        );
+        let facts_after = count_facts().await?;
+        anyhow::ensure!(
+            facts_after == facts,
+            "re-extract added statements: {facts} -> {facts_after}"
+        );
+        let requests = f.model.requests.lock().unwrap();
+        let rerun_first = requests[2]["messages"][1]["content"].as_str().unwrap_or("");
+        anyhow::ensure!(
+            !rerun_first.contains("harbour office"),
+            "a described thing stays out of the known list: {rerun_first}"
+        );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// A description is taken back only within this document: another document saying the same description makes its own
+#[tokio::test]
+async fn the_described_seed_is_this_documents_own() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(replies_that_describe_the_harbour_office_twice(), true, None).await?
+    else {
+        return Ok(());
+    };
+    let run = async {
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let office = utopia_store::resolution::create_described(
+            &f.pool,
+            f.kb,
+            "the harbour office",
+            Some("office"),
+        )
+        .await?;
+        let seed =
+            utopia_store::resolution::described_entities_of_document(&f.pool, f.kb, f.doc).await?;
+        anyhow::ensure!(
+            seed.len() == 1 && seed[0].0 == "the harbour office" && seed[0].1 != office,
+            "only this document's office is seeded: {seed:?}"
+        );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
 /// The starting list follows merges: an entity recognized last time that was later merged into another is taken back as the survivor
 #[tokio::test]
 async fn the_rerun_seed_follows_a_merge_to_the_survivor() -> anyhow::Result<()> {

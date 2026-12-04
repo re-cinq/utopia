@@ -301,6 +301,8 @@ export const en = {
   docs: {
     /* Wordmark in the docs area: Charter, the city's founding charter, same font and size as the main wordmark */
     brand: "Utopia Charter",
+    ingestTopic: "Ingest interfaces",
+    mcpTopic: "Agents over MCP",
     backTitle: "Back to Utopia",
     searchPlaceholder: "Search the docs…",
     noResults: "No matches.",

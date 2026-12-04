@@ -1189,8 +1189,14 @@ pub(crate) async fn run_open(
         .collect();
     // Category words already bound to a class (0044 alignment, first slice): mentions go into resolution carrying their class, so same-name different-class ones can be told apart
     let bound_types = utopia_store::type_bindings::bound_map(pool, kb_id).await?;
-    // Described things are reused within this document by their description text: "the northern wing" said three times in one chunk is one thing
+    // Described things are reused within this document by their description text: "the northern wing" said three times in one chunk is one thing.
+    // A re-extraction too (#1534): the same description made in this document last time is taken back, and it stays out of the prompt list
     let mut described: HashMap<String, Uuid> = HashMap::new();
+    for (text, id) in
+        utopia_store::resolution::described_entities_of_document(pool, kb_id, document_id).await?
+    {
+        described.entry(name_key(&text)).or_insert(id);
+    }
     let mut handled_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
     let mut ambiguous_bare_cache: HashMap<String, Uuid> = HashMap::new();
     let mut touched_names: HashSet<String> = HashSet::new();

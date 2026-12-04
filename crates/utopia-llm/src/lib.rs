@@ -1049,14 +1049,17 @@ impl LlmClient {
             buf.push(&part);
             // SSE frames are separated by blank lines; the last incomplete frame stays in buf waiting for the next chunk
             while let Some(frame) = buf.next_frame() {
-                self.take_frame(
+                if self.take_frame(
                     &frame,
                     &mut answer,
                     &mut saw_frame,
                     &mut ended,
                     &mut finish_reason,
                     &mut usage,
-                );
+                ) {
+                    buf.bytes.clear();
+                    break 'read;
+                }
                 // Once it repeats, stop reading. The reply is recorded as `repeating`: extraction treats it as partial, and the complete statements before it are still kept,
                 // and it does not wait for it to reach 65,536 tokens. Dropping the response stream closes the connection, so the endpoint stops too. Check by frame,
                 // not by network chunk: one chunk may hold a whole repetition. Check once per additional 256 bytes
@@ -1116,7 +1119,7 @@ impl LlmClient {
         })
     }
 
-    /// One SSE frame: take the content delta, recognize the termination signal, and record usage on the way. Reasoning deltas are never read.
+    /// A usage frame can still follow finish_reason; only [DONE] stops the read at once.
     fn take_frame(
         &self,
         frame: &str,
@@ -1125,14 +1128,14 @@ impl LlmClient {
         ended: &mut bool,
         finish_reason: &mut Option<String>,
         usage: &mut Option<Usage>,
-    ) {
+    ) -> bool {
         for line in frame.lines() {
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
             if data == "[DONE]" {
                 *ended = true;
-                continue;
+                return true;
             }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
@@ -1161,6 +1164,7 @@ impl LlmClient {
                 });
             }
         }
+        false
     }
 
     /// Tool conversation (non-streaming): messages are raw OpenAI-protocol JSON
@@ -2777,6 +2781,46 @@ mod tests {
                 server.await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn collected_reply_returns_at_done_before_the_http_body_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = wait.await;
+        });
+
+        let client = client_at(addr);
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), client.chat_at_streaming(&[], None)).await;
+        let _ = release.send(());
+        server.await.unwrap();
+        let reply = result
+            .expect("DONE must end the reply before HTTP EOF")
+            .unwrap();
+        assert_eq!(reply.text, "hello");
+        assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            reply.usage,
+            Some(Usage {
+                prompt_tokens: 11,
+                completion_tokens: 5
+            })
+        );
     }
 
     async fn an_http_error(body: &str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

@@ -50,7 +50,7 @@ per hour however many tasks ran at once, so the backlog would have taken about t
   on the internal cluster, in a temporary table), then the groups of each waiting task and one index
   lookup per group. In the lab, 20,000 tasks with 4.6 million entries took 139 seconds and left 2.1 million. It takes one
   lane-2 worker slot while it runs and locks one task, and the holders it hands groups to, at a time.
-- `CURRENT_SCHEMA_VERSION` 137. The migration inserts one row into `jobs` and nothing else. Once it ran,
+- `CURRENT_SCHEMA_VERSION` 138. The migration inserts one row into `jobs` and nothing else. Once it ran,
   an image without 9023 no longer starts against the database (RE-CINQ.md), so a rollback is a new
   build that keeps 9023, and the compaction cannot be undone: removed copies are not restored. Nothing
   is lost by that; a fact that has to be recomputed again is queued again by the next delete or restore.
