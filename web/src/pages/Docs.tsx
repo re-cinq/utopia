@@ -24,8 +24,8 @@ import { fetchMe } from "../authSession";
 
 /** Doc list: slug → title + content (bundled into the bundle at build time) */
 const DOCS: { slug: string; title: string; body: string }[] = [
-  { slug: "ingest", title: "Ingest interfaces", body: ingestMd },
-  { slug: "mcp", title: "Agents over MCP", body: mcpMd },
+  { slug: "ingest", title: S.docs.ingestTopic, body: ingestMd },
+  { slug: "mcp", title: S.docs.mcpTopic, body: mcpMd },
 ];
 
 /** Full-text search (client-side; the docs are already in the bundle): a hit row → the doc + an excerpt centred on the matched word */

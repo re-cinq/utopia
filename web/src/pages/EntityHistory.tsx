@@ -10,7 +10,7 @@ import { api, type EntityHistoryEvent } from "../api";
 import { S } from "../i18n";
 import { predicateSentence } from "../predicateText";
 import { useKbId } from "../kb";
-import { Pager } from "../ui";
+import { LinkButton, Pager } from "../ui";
 
 const PER = 20;
 
@@ -175,6 +175,14 @@ export function EntityHistory({ kbId, entityId }: { kbId: string; entityId: stri
 
   const total = q.data?.total ?? 0;
   if (q.isPending) return <p className="p-2 text-body text-ink-2">{S.nav.loading}</p>;
+  if (q.isError && !q.data) {
+    return (
+      <div className="flex items-center gap-2 p-2">
+        <p role="alert" className="text-small text-danger">{q.error.message}</p>
+        <LinkButton onClick={() => void q.refetch()}>{S.ask.retryHistory}</LinkButton>
+      </div>
+    );
+  }
   // It is empty only when there are zero entries. The first assertion on the record axis is itself an event:
   // "// 'when and from which document did we learn this' is half of what this axis is meant to answer
   if (total === 0) return <p className="p-2 text-small text-ink-2">{S.graph.historyEmpty}</p>;
