@@ -16,38 +16,39 @@ per hour however many tasks ran at once, so the backlog would have taken about t
 **A one-off task leaves each fact in one waiting `reattest_facts` task.** Migration 9023 queues a
 `compact_reattest_facts` task when `reattest_facts` tasks wait. A worker runs it.
 
-- Base by base, it first notes for every fact its **first holder**: the waiting, untried task (the
-  tasks RC-027 counts: `queued`, `attempts = 0`, no `last_error`, not `inline`) that a worker claims
-  first among those holding it, by the claim order (`run_at`, then id). It keeps the notes in a
-  temporary table of its connection, so each later step is a key lookup and not a scan of `jobs`.
+- Base by base, it first notes which waiting, untried task (the tasks RC-027 counts: `queued`,
+  `attempts = 0`, no `last_error`, not `inline`) holds which fact, with the task's place in the claim
+  order (`run_at`, then id). It keeps the notes in a temporary table of its connection, indexed by fact,
+  so each later step reads the holders of one fact in claim order instead of scanning `jobs`.
 - Then it visits every such task once, the last to be claimed first, each in its own transaction under
   a `FOR UPDATE SKIP LOCKED` row lock. The task's facts split into the groups of RC-027 (a typed row with
-  the statements it follows, the facts on one uniqueness timeline). A group leaves the task when one
-  other task is the first holder of every fact in it, still waits untried and holds all of it.
-- That holder is locked `FOR SHARE` until this commit, as in RC-027, so no worker starts it in between.
-  It reads the evidence when it runs, after this commit, so it covers every cause of the task, including
-  a delete or a restore that left a group to the task in the meantime. A holder being claimed right now
-  is skipped, and the group stays where it is.
+  the statements it follows, the facts on one uniqueness timeline). A group leaves the task when a task
+  claimed before it still waits untried and holds all of the group. The first such task in claim order
+  takes it.
+- That task is locked `FOR SHARE` until this commit, as in RC-027, so no worker starts it in between.
+  It reads the evidence when it runs, after this commit, so it covers every cause of the visited task,
+  including a delete or a restore that left a group to it in the meantime. A task being claimed right
+  now is skipped and the next waiting holder is tried.
 - A task left without facts is removed. A task skipped because another transaction held it is tried once
   more at the end.
-- The first holder is never thinned itself: it is the first holder of the facts it keeps, and a group
-  of its own that holds one of them stays. So every fact ends in the task a worker claims first.
+- A group only moves to a task claimed earlier, so it ends in the earliest waiting task that holds it.
 - Migration 9023 queues the task once. Its run time is set before every waiting task, so a worker of
-  its lane takes it next. A second run changes nothing.
+  its lane takes it next. A second run of the file finds 9023 recorded and queues nothing.
 
 ## Consequences
 
 - The backlog shrinks to one entry per fact (on the internal cluster, from 4.8 to about 2.5 million),
   and a fact with hundreds of thousands of evidence rows is recomputed once instead of thousands of
   times. No model calls are added; recomputes are removed.
-- A fact now waits in the task that a worker claims first among those that held it. No recompute is
-  delayed.
-- The task reads every waiting fact list once to take its notes, then the groups of each waiting task
-  and a key lookup per fact. It takes one lane-2 worker slot while it runs and locks one task, and the
-  holders it hands groups to, at a time.
-- `CURRENT_SCHEMA_VERSION` 137. The migration inserts one row into `jobs` and nothing else. Rolling back
-  needs no migration: the work is done or not; removed copies are not restored, and a fact that should
-  run again is queued again by the next delete or restore.
+- A fact now waits in the earliest waiting task that held it. No recompute is delayed.
+- The task reads every waiting fact list once to take its notes (one row per fact and task, 4.8 million
+  on the internal cluster, in a temporary table), then the groups of each waiting task and one index
+  lookup per group. In the lab, 20,000 tasks with 4.6 million entries took about ten minutes. It takes one
+  lane-2 worker slot while it runs and locks one task, and the holders it hands groups to, at a time.
+- `CURRENT_SCHEMA_VERSION` 137. The migration inserts one row into `jobs` and nothing else. Once it ran,
+  an image without 9023 no longer starts against the database (RE-CINQ.md), so a rollback is a new
+  build that keeps 9023, and the compaction cannot be undone: removed copies are not restored. Nothing
+  is lost by that; a fact that has to be recomputed again is queued again by the next delete or restore.
 - Tasks that a worker claimed while the compaction ran keep their facts, as before.
 - Groups that overlap across tasks without one task holding all of them (a typed row with a different
   statement in each task) stay where they are, as in RC-027. The facts that weigh most on the internal

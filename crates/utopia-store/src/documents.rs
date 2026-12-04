@@ -1736,16 +1736,13 @@ pub struct Compacted {
 /// Leaves each fact in one waiting `reattest_facts` task (RC-031): the tasks queued before RC-027 each hold their facts, so a fact sits in
 /// many of them and every copy recomputes all of its evidence.
 ///
-/// Base by base, it first notes for every fact the waiting, untried task that a worker claims first among those holding it (the claim
-/// order: `run_at`, then id). Then it visits every such task once, the last to be claimed first, each in its own transaction under a
-/// `FOR UPDATE SKIP LOCKED` lock. Its facts split into the groups of RC-027; a group leaves the task when one other task is the first
-/// holder of every fact in it, and that task then holds the whole group. A task left without facts is removed. A task skipped because
-/// another transaction held it is tried once more at the end.
-///
-/// The first holder takes a group only while it still waits untried, held `FOR SHARE` until this commit, as in RC-027: it reads the
-/// evidence when it runs, after this commit, so it covers every cause of the visited task, including a delete or a restore that left a group
-/// to that task in the meantime. A holder being claimed right now is skipped and the group stays. The first holder is never thinned itself:
-/// it is the first holder of the facts it keeps, and any group of its own that holds one of them stays
+/// Base by base, it notes once which waiting, untried task holds which fact, with the task's place in the claim order (`run_at`, then id),
+/// in a table of its connection. Then it visits every such task once, the last to be claimed first, each in its own transaction under a
+/// `FOR UPDATE SKIP LOCKED` lock. Its facts split into the groups of RC-027. A group leaves the task when a task claimed before it still
+/// waits untried and holds all of the group: the first such task in claim order takes it, held `FOR SHARE` until this commit as in RC-027,
+/// so no worker starts it in between and it reads the evidence after every cause of the visited task (one being claimed right now is
+/// skipped and the next one is tried). A task left without facts is removed; a task skipped because another transaction held it is tried
+/// once more at the end. A group only moves to a task claimed earlier, so it ends in the earliest waiting task that holds it
 pub async fn compact_waiting_reattests(pool: &PgPool) -> AppResult<Compacted> {
     let bases: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT payload->>'kb_id' FROM jobs
@@ -1766,39 +1763,51 @@ pub async fn compact_waiting_reattests(pool: &PgPool) -> AppResult<Compacted> {
     Ok(done)
 }
 
-/// The waiting tasks [`compact_waiting_reattests`] may thin out and hand facts to: untried (RC-027), not settled by a direct delete
-const COMPACTABLE: &str =
-    "kind = 'reattest_facts' AND status = 'queued' AND attempts = 0 AND last_error IS NULL
-                           AND NOT payload ? 'inline' AND payload->>'kb_id' = $1";
+/// The waiting tasks [`compact_waiting_reattests`] may thin out and hand groups to: untried (RC-027), not settled by a direct delete
+macro_rules! compactable {
+    () => {
+        "j.kind = 'reattest_facts' AND j.status = 'queued' AND j.attempts = 0 AND j.last_error IS NULL
+         AND NOT j.payload ? 'inline' AND j.payload->>'kb_id' = $1"
+    };
+}
 
 /// [`compact_waiting_reattests`] for the waiting tasks of one base
 pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResult<Compacted> {
     let mut conn = pool.acquire().await?;
-    let tasks: Vec<i64> = sqlx::query_scalar(&format!(
-        "SELECT id FROM jobs WHERE {COMPACTABLE} ORDER BY run_at DESC, id DESC"
+    let tasks: Vec<i64> = sqlx::query_scalar(concat!(
+        "SELECT j.id FROM jobs j WHERE ",
+        compactable!(),
+        " ORDER BY j.run_at DESC, j.id DESC"
     ))
     .bind(kb_id.to_string())
     .fetch_all(&mut *conn)
     .await?;
-    // The first holder of each fact, in a table of this connection only
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS pg_temp.reattest_first_holder;
-         CREATE TEMP TABLE reattest_first_holder (fact uuid PRIMARY KEY, task bigint NOT NULL)",
+    // Which waiting task holds which fact, in a table of this connection only: each lookup below reads the holders of one fact in claim order
+    sqlx::query("DROP TABLE IF EXISTS pg_temp.reattest_holders")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "CREATE TEMP TABLE reattest_holders (fact uuid NOT NULL, run_at timestamptz NOT NULL, task bigint NOT NULL)",
     )
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "INSERT INTO reattest_first_holder (fact, task)
-         SELECT DISTINCT ON (x.fact) x.fact, j.id
+    sqlx::query(concat!(
+        "INSERT INTO reattest_holders (fact, run_at, task)
+         SELECT DISTINCT t.id::uuid, j.run_at, j.id
            FROM jobs j CROSS JOIN LATERAL jsonb_array_elements_text(j.payload->'fact_ids') AS t(id)
-          CROSS JOIN LATERAL (SELECT t.id::uuid AS fact) x
-          WHERE j.kind = 'reattest_facts' AND j.status = 'queued' AND j.attempts = 0 AND j.last_error IS NULL
-            AND NOT j.payload ? 'inline' AND j.payload->>'kb_id' = $1
-          ORDER BY x.fact, j.run_at, j.id",
-    )
+          WHERE ",
+        compactable!(),
+        ""
+    ))
     .bind(kb_id.to_string())
     .execute(&mut *conn)
     .await?;
+    sqlx::query("CREATE INDEX ON pg_temp.reattest_holders (fact, run_at, task)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("ANALYZE pg_temp.reattest_holders")
+        .execute(&mut *conn)
+        .await?;
     let mut done = Compacted::default();
     let mut skipped = Vec::new();
     for task in tasks {
@@ -1809,7 +1818,7 @@ pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResu
     for task in skipped {
         compact_one(&mut conn, kb_id, task, &mut done).await?;
     }
-    sqlx::query("DROP TABLE IF EXISTS pg_temp.reattest_first_holder")
+    sqlx::query("DROP TABLE IF EXISTS pg_temp.reattest_holders")
         .execute(&mut *conn)
         .await?;
     Ok(done)
@@ -1817,23 +1826,27 @@ pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResu
 
 /// One task of [`compact_waiting_reattests_of`]; false when another transaction held it
 async fn compact_one(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut sqlx::pool::PoolConnection<Postgres>,
     kb_id: Uuid,
     task: i64,
     done: &mut Compacted,
 ) -> AppResult<bool> {
-    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let payload: Option<serde_json::Value> = sqlx::query_scalar(&format!(
-        "SELECT payload FROM jobs WHERE id = $2 AND {COMPACTABLE} FOR UPDATE SKIP LOCKED"
+    let mut tx = sqlx::Acquire::begin(&mut **conn).await?;
+    let row: Option<(serde_json::Value, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(concat!(
+        "SELECT j.payload, j.run_at FROM jobs j WHERE j.id = $2 AND ",
+        compactable!(),
+        " FOR UPDATE SKIP LOCKED"
     ))
     .bind(kb_id.to_string())
     .bind(task)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(payload) = payload else {
+    let Some((payload, run_at)) = row else {
         // gone, claimed, or held by another transaction right now: only the last is worth a second look
-        let waits: bool = sqlx::query_scalar(&format!(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $2 AND {COMPACTABLE})"
+        let waits: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM jobs j WHERE j.id = $2 AND ",
+            compactable!(),
+            ")"
         ))
         .bind(kb_id.to_string())
         .bind(task)
@@ -1841,59 +1854,38 @@ async fn compact_one(
         .await?;
         return Ok(!waits);
     };
-    let Ok(fact_ids) =
-        serde_json::from_value::<Vec<Uuid>>(payload.get("fact_ids").cloned().unwrap_or_default())
-    else {
-        return Ok(true);
-    };
+    let fact_ids: Vec<Uuid> =
+        serde_json::from_value(payload.get("fact_ids").cloned().unwrap_or_default())
+            .unwrap_or_default();
     if fact_ids.is_empty() {
         return Ok(true);
     }
     let groups = recompute_groups_tx(&mut tx, &fact_ids).await?;
-    let first: std::collections::HashMap<Uuid, i64> = sqlx::query_as::<_, (Uuid, i64)>(
-        "SELECT fact, task FROM pg_temp.reattest_first_holder WHERE fact = ANY($1)",
-    )
-    .bind(&fact_ids)
+    let handed: Vec<i64> = sqlx::query_scalar(concat!("SELECT g.ord
+           FROM jsonb_array_elements($2) WITH ORDINALITY AS g(ids, ord)
+          CROSS JOIN LATERAL (SELECT j.id FROM pg_temp.reattest_holders h JOIN jobs j ON j.id = h.task
+                               WHERE h.fact = (g.ids->>0)::uuid AND (h.run_at, h.task) < ($3, $4) AND ", compactable!(), "
+                                 AND j.payload->'fact_ids' @> g.ids
+                               ORDER BY h.run_at, h.task
+                               LIMIT 1
+                                 FOR SHARE OF j SKIP LOCKED) w"))
+    .bind(kb_id.to_string())
+    .bind(serde_json::json!(groups))
+    .bind(run_at)
+    .bind(task)
     .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .collect();
-    // Only a first holder that still waits untried takes a group, held `FOR SHARE` until this commit so no worker starts it before (RC-027);
-    // one being claimed right now is skipped and its groups stay here
-    let mut holders: Vec<i64> = first.values().copied().filter(|h| *h != task).collect();
-    holders.sort_unstable();
-    holders.dedup();
-    let waiting: std::collections::HashMap<i64, std::collections::HashSet<Uuid>> =
-        sqlx::query_as::<_, (i64, sqlx::types::Json<Vec<Uuid>>)>(&format!(
-            "SELECT id, payload->'fact_ids' FROM jobs WHERE id = ANY($2) AND {COMPACTABLE}
-              ORDER BY id FOR SHARE SKIP LOCKED"
-        ))
-        .bind(kb_id.to_string())
-        .bind(&holders)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(|(id, facts)| (id, facts.0.into_iter().collect()))
-        .collect();
-    let handed = |group: &Vec<Uuid>| {
-        let Some(holder) = group.first().and_then(|f| first.get(f)) else {
-            return false;
-        };
-        *holder != task
-            && group.iter().all(|f| first.get(f) == Some(holder))
-            && waiting
-                .get(holder)
-                .is_some_and(|facts| group.iter().all(|f| facts.contains(f)))
-    };
-    let kept: Vec<Uuid> = groups
-        .iter()
-        .filter(|group| !handed(group))
-        .flatten()
-        .copied()
-        .collect();
-    if kept.len() == fact_ids.len() {
+    .await?;
+    if handed.is_empty() {
         return Ok(true);
     }
+    let handed: std::collections::HashSet<usize> =
+        handed.into_iter().map(|ord| ord as usize - 1).collect();
+    let kept: Vec<Uuid> = groups
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !handed.contains(i))
+        .flat_map(|(_, group)| group)
+        .collect();
     done.facts += fact_ids.len() - kept.len();
     if kept.is_empty() {
         sqlx::query("DELETE FROM jobs WHERE id = $1")

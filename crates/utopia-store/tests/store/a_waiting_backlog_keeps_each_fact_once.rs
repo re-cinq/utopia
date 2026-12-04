@@ -3,7 +3,7 @@
 //! - A fact that an older waiting, untried task of the base holds leaves the newer task; the oldest task keeps it, and a task left without facts is removed;
 //! - a running task, a task that failed once, a task put back by hand, a task a direct delete settles itself (`inline`) and a task of another base take over nothing;
 //! - a typed row and the statement it follows leave a task only together, when one older task holds both;
-//! - the task a worker claims first (by `run_at`, then id) keeps the fact; a task being claimed right now takes over nothing;
+//! - the task a worker claims first (by `run_at`, then id) keeps the fact; a task being claimed right now takes over nothing, and the next waiting task takes its place;
 //! - a second pass changes nothing.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
@@ -351,6 +351,7 @@ async fn the_task_claimed_first_keeps_the_fact_and_a_task_being_claimed_takes_no
         // a first holder that a worker is claiming right now
         let being_claimed = waiting(&pool, kb, &[m]).await?;
         let after_it = waiting(&pool, kb, &[m]).await?;
+        let last = waiting(&pool, kb, &[m]).await?;
         let mut claim = pool.begin().await?;
         sqlx::query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE")
             .bind(being_claimed)
@@ -359,7 +360,11 @@ async fn the_task_claimed_first_keeps_the_fact_and_a_task_being_claimed_takes_no
         compact_waiting_reattests_of(&pool, kb).await?;
         claim.rollback().await?;
         anyhow::Ok((
-            facts_of(&pool, &[queued_first, due_first, being_claimed, after_it]).await?,
+            facts_of(
+                &pool,
+                &[queued_first, due_first, being_claimed, after_it, last],
+            )
+            .await?,
             k,
             m,
         ))
@@ -375,7 +380,7 @@ async fn the_task_claimed_first_keeps_the_fact_and_a_task_being_claimed_takes_no
     let (after, k, m) = run?;
     assert_eq!(
         after,
-        vec![None, Some(vec![k]), Some(vec![m]), Some(vec![m])]
+        vec![None, Some(vec![k]), Some(vec![m]), Some(vec![m]), None]
     );
     Ok(())
 }
