@@ -22,9 +22,11 @@ per hour however many tasks ran at once, so the backlog would have taken about t
   so each later step reads the holders of one fact in claim order instead of scanning `jobs`.
 - Then it visits every such task once, the last to be claimed first, each in its own transaction under
   a `FOR UPDATE SKIP LOCKED` row lock. The task's facts split into the groups of RC-027 (a typed row with
-  the statements it follows, the facts on one uniqueness timeline). A group leaves the task when a task
-  claimed before it still waits untried and holds all of the group. The first such task in claim order
-  takes it.
+  the statements it follows, the facts on one uniqueness timeline). A group with a typed row that follows
+  source statements stays: moved ahead, the row could run before a waiting task that recomputes one of
+  its statements and read that statement's old witness, because a statement's own recompute does not
+  redo the rows that follow it. Any other group leaves the task when a task claimed before it still waits
+  untried and holds all of the group. The first such task in claim order takes it.
 - That task is locked `FOR SHARE` until this commit, as in RC-027, so no worker starts it in between.
   It reads the evidence when it runs, after this commit, so it covers every cause of the visited task,
   including a delete or a restore that left a group to it in the meantime. A task being claimed right
@@ -57,9 +59,10 @@ per hour however many tasks ran at once, so the backlog would have taken about t
   The fact can then run with the other of the two, at the same due time.
 - The migration guard knows only its own task's row, which the job cleanup removes after its retention.
   A later copy of the file would then queue the compaction once more; that run finds nothing to change.
+- Typed rows that follow statements keep their copies. The facts that weigh most on the internal cluster
+  are typed rows without source statements and are not affected.
 - A group whose first fact sits in many earlier tasks that lack the rest of the group is checked against
-  each of them. The facts that weigh most on the internal cluster are groups of one; a cheaper lookup
-  for large overlapping groups is a follow-up.
+  each of them. Those are timeline groups now; a cheaper lookup for them is a follow-up.
 - Groups that overlap across tasks without one task holding all of them (a typed row with a different
   statement in each task) stay where they are, as in RC-027. The facts that weigh most on the internal
   cluster are typed rows of their own, with no statement and no timeline.

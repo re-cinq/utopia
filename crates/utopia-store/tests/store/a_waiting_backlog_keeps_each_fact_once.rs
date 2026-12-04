@@ -2,7 +2,7 @@
 //!
 //! - A fact that an older waiting, untried task of the base holds leaves the newer task; the oldest task keeps it, and a task left without facts is removed;
 //! - a running task, a task that failed once, a task put back by hand, a task a direct delete settles itself (`inline`) and a task of another base take over nothing;
-//! - a typed row and the statement it follows leave a task only together, when one older task holds both;
+//! - a typed row that follows a statement stays in its task, with that statement; a statement on its own moves like any fact;
 //! - the task a worker claims first (by `run_at`, then id) keeps the fact; a task being claimed right now takes over nothing, and the next waiting task takes its place;
 //! - a task whose fact list is not a list of ids is left alone, takes over nothing and stops nothing;
 //! - a second pass changes nothing.
@@ -276,7 +276,7 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn a_typed_row_leaves_a_task_only_with_its_statement() -> anyhow::Result<()> {
+async fn a_typed_row_that_follows_a_statement_stays_in_its_task() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
@@ -324,14 +324,14 @@ async fn a_typed_row_leaves_a_task_only_with_its_statement() -> anyhow::Result<(
             .execute(&pool)
             .await?;
         let mut seen = Vec::new();
-        for (name, older) in [
-            ("older holds the statement alone", vec![statement]),
-            ("older holds the row alone", vec![row]),
-            ("older holds both and more", vec![row, statement, other]),
+        for (name, older, newer) in [
+            ("older holds the statement alone", vec![statement], vec![row, statement]),
+            ("older holds both and more", vec![row, statement, other], vec![row, statement]),
+            ("newer holds the statement alone", vec![row, statement], vec![statement]),
         ] {
             clear_tasks(&pool, &[kb]).await?;
             let older_task = waiting(&pool, kb, &older).await?;
-            let newer_task = waiting(&pool, kb, &[row, statement]).await?;
+            let newer_task = waiting(&pool, kb, &newer).await?;
             compact_waiting_reattests_of(&pool, kb).await?;
             seen.push((name, facts_of(&pool, &[older_task, newer_task]).await?));
         }
@@ -349,7 +349,7 @@ async fn a_typed_row_leaves_a_task_only_with_its_statement() -> anyhow::Result<(
         .execute(&pool)
         .await?;
     pool.close().await;
-    let (seen, both, all, statement, row) = run?;
+    let (seen, both, all, statement, _row) = run?;
     assert_eq!(
         seen,
         vec![
@@ -358,10 +358,10 @@ async fn a_typed_row_leaves_a_task_only_with_its_statement() -> anyhow::Result<(
                 vec![Some(vec![statement]), Some(both.clone())]
             ),
             (
-                "older holds the row alone",
-                vec![Some(vec![row]), Some(both.clone())]
+                "older holds both and more",
+                vec![Some(all), Some(both.clone())]
             ),
-            ("older holds both and more", vec![Some(all), None]),
+            ("newer holds the statement alone", vec![Some(both), None]),
         ]
     );
     Ok(())

@@ -1741,7 +1741,8 @@ pub struct Compacted {
 ///
 /// Base by base, it notes once which waiting, untried task holds which fact, with the task's place in the claim order (`run_at`, then id),
 /// in a table of its connection. Then it visits every such task once, the last to be claimed first, each in its own transaction under a
-/// `FOR UPDATE SKIP LOCKED` lock. Its facts split into the groups of RC-027. A group leaves the task when a task claimed before it still
+/// `FOR UPDATE SKIP LOCKED` lock. Its facts split into the groups of RC-027; a group with a typed row that follows source statements stays,
+/// so the row never runs before a waiting recompute of one of its statements. Another group leaves the task when a task claimed before it still
 /// waits untried and holds all of the group: the first such task in claim order takes it, held `FOR SHARE` until this commit as in RC-027,
 /// so no worker starts it in between and it reads the evidence after every cause of the visited task (one being claimed right now is
 /// skipped and the next one is tried). A task left without facts is removed; a task skipped because another transaction held it is tried
@@ -1881,6 +1882,29 @@ async fn compact_one(
         return Ok(true);
     }
     let groups = recompute_groups_tx(&mut tx, &fact_ids).await?;
+    // A typed row that follows source statements stays where it is, with its group: moved ahead, it could run before a waiting task
+    // that recomputes one of its statements, and read that statement's old witness. A statement's own recompute does not redo the rows
+    // that follow it
+    let following: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT fact_id FROM typed_fact_sources WHERE fact_id = ANY($1)
+         UNION
+         SELECT fact_id FROM implied_fact_sources WHERE fact_id = ANY($1)",
+    )
+    .bind(&fact_ids)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let movable: Vec<&[Uuid]> = groups
+        .iter()
+        .map(|group| {
+            if group.iter().any(|f| following.contains(f)) {
+                &[][..]
+            } else {
+                &group[..]
+            }
+        })
+        .collect();
     let handed: Vec<i64> = sqlx::query_scalar(concat!("SELECT g.ord
            FROM jsonb_array_elements($2) WITH ORDINALITY AS g(ids, ord)
           CROSS JOIN LATERAL (SELECT j.id FROM pg_temp.reattest_holders h JOIN jobs j ON j.id = h.task
@@ -1890,7 +1914,7 @@ async fn compact_one(
                                LIMIT 1
                                  FOR SHARE OF j SKIP LOCKED) w"))
     .bind(kb_id.to_string())
-    .bind(serde_json::json!(groups))
+    .bind(serde_json::json!(movable))
     .bind(run_at)
     .bind(task)
     .fetch_all(&mut *tx)
