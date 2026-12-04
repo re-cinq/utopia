@@ -895,7 +895,7 @@ async fn queue_redated_tx(
     );
     moving.sort();
     moving.dedup();
-    defer_reattest_tx(tx, kb_id, &moving, false).await?;
+    defer_reattest_tx(tx, kb_id, &moving, false, false).await?;
     Ok(())
 }
 
@@ -1312,7 +1312,7 @@ async fn delete_settling(
     let chunk_ids: Vec<Uuid> = chunks.into_iter().map(|(c,)| c).collect();
     let fact_ids: Vec<Uuid> = facts.into_iter().map(|(f,)| f).collect();
     let moving = witnesses_that_can_move_tx(&mut tx, kb_id, id, &cited, &fact_ids).await?;
-    let reattest = defer_reattest_tx(&mut tx, kb_id, &moving, settle).await?;
+    let reattest = defer_reattest_tx(&mut tx, kb_id, &moving, settle, !fact_ids.is_empty()).await?;
     let deletion_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO document_deletions
@@ -1707,11 +1707,15 @@ pub struct DeferredReattest {
 ///
 /// `inline`: the caller recomputes these facts itself after the commit ([`settle_reattest`]) and then removes the task. Such a task is marked and
 /// never takes over another delete's or push's facts: once its recompute has read the evidence, nothing would run them again
+///
+/// `derive`: this transaction voided or revived facts, so a derivation run is owed whether or not a witness moves (RC-033). The new task
+/// is marked with it, and is queued even when a waiting task took all the facts, so the mark is not lost
 async fn defer_reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     fact_ids: &[Uuid],
     inline: bool,
+    derive: bool,
 ) -> AppResult<Option<DeferredReattest>> {
     if fact_ids.is_empty() {
         return Ok(None);
@@ -1739,14 +1743,16 @@ async fn defer_reattest_tx(
         .filter(|(i, _)| !waiting.contains(i))
         .flat_map(|(_, group)| group)
         .collect();
-    let job_id = if fresh.is_empty() {
+    let job_id = if fresh.is_empty() && !derive {
         None
     } else {
-        let payload = if inline {
-            serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh, "inline": true })
-        } else {
-            serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh })
-        };
+        let mut payload = serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh });
+        if inline {
+            payload["inline"] = true.into();
+        }
+        if derive {
+            payload["derive"] = true.into();
+        }
         Some(crate::jobs::enqueue_with_max_attempts_tx(tx, "reattest_facts", payload, 3).await?)
     };
     Ok(Some(DeferredReattest {
@@ -2081,15 +2087,20 @@ pub async fn reattest_facts(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> Ap
     Ok(moved || !tidied.corrected.is_empty() || tidied.conflicts > 0)
 }
 
-/// The `reattest_facts` task (RC-010): [`reattest_facts`], then one derivation run for the base when the recompute wrote something and
-/// the base derives, unless one is queued already (RC-022). A recompute that wrote nothing leaves the derivations as they were, so it
-/// queues none (RC-033): on the internal cluster on 2026-12-04, 99 of 100 waiting recomputes changed nothing, and the run each one
-/// queued read the whole of `facts`, one after the other without a pause. Returns whether a run was queued
-pub async fn reattest_facts_task(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> AppResult<bool> {
-    if !reattest_facts(pool, kb_id, fact_ids).await? {
-        return Ok(false);
-    }
-    if !crate::kbs::get(pool, kb_id).await?.materialize_inferences {
+/// The `reattest_facts` task (RC-010): [`reattest_facts`], then one derivation run for the base, unless one is queued already (RC-022)
+/// or the base does not derive. The run is queued when the recompute wrote something, or when one is `owed`: the task's cause voided or
+/// revived facts, or this is a second attempt, whose first may have written and stopped before it queued. A recompute that wrote nothing and
+/// owes nothing leaves the derivations as they were and queues none (RC-033): on the internal cluster on 2026-12-04, 99 of 100 waiting
+/// recomputes changed nothing, and the run each one queued read the whole of `facts`, one after the other without a pause. Returns
+/// whether a run was queued
+pub async fn reattest_facts_task(
+    pool: &PgPool,
+    kb_id: Uuid,
+    fact_ids: &[Uuid],
+    owed: bool,
+) -> AppResult<bool> {
+    let wrote = reattest_facts(pool, kb_id, fact_ids).await?;
+    if !(wrote || owed) || !crate::kbs::get(pool, kb_id).await?.materialize_inferences {
         return Ok(false);
     }
     Ok(crate::jobs::enqueue_unless_queued(
@@ -2179,21 +2190,6 @@ pub async fn restore_queueing_reattest(
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    // The revived facts are premises again whether or not their witnesses move, and the recompute queues a derivation only when it
-    // writes something (RC-033): the run the restore owes is queued with it
-    let derives: bool =
-        sqlx::query_scalar("SELECT materialize_inferences FROM knowledge_bases WHERE id = $1")
-            .bind(kb_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if derives {
-        crate::jobs::enqueue_unless_queued_tx(
-            &mut tx,
-            "materialize_inferences",
-            serde_json::json!({ "kb_id": kb_id }),
-        )
-        .await?;
-    }
     tx.commit().await?;
     Ok(document)
 }
@@ -2299,7 +2295,7 @@ async fn restore_tx(
     } else {
         touched
     };
-    let reattest = defer_reattest_tx(tx, kb_id, &moving, inline).await?;
+    let reattest = defer_reattest_tx(tx, kb_id, &moving, inline, !revived.is_empty()).await?;
     sqlx::query("UPDATE document_deletions SET reverted_at = now() WHERE id = $1")
         .bind(deletion_id)
         .execute(&mut **tx)

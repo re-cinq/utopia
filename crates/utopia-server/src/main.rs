@@ -615,8 +615,11 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 serde_json::from_value(job.payload.get("fact_ids").cloned().unwrap_or_default())?;
             // A derivation reads the attestations just recomputed, so it is queued after them: one queued run per base covers any number of these
             // tasks (a cleanup of 500 documents queues 500 of them), and a run that is already queued has not read anything yet (RC-021, RC-022).
-            // A recompute that wrote nothing queues none (RC-033)
-            utopia_store::documents::reattest_facts_task(&st.pool, kb_id, &fact_ids).await?;
+            // A recompute that wrote nothing queues none, unless its cause voided or revived facts (`derive`) or an earlier attempt may have
+            // written already (RC-033)
+            let owed = job.payload.get("derive").and_then(|v| v.as_bool()) == Some(true)
+                || job.attempts > 1;
+            utopia_store::documents::reattest_facts_task(&st.pool, kb_id, &fact_ids, owed).await?;
             st.emit_graph(kb_id);
             Ok(())
         }

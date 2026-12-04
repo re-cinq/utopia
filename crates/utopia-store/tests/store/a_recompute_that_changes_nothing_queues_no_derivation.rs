@@ -3,7 +3,7 @@
 //! - A recompute that leaves every witness as it was queues no run;
 //! - one that moves a witness queues one run for the base, and a second one beside a queued run queues no other;
 //! - a base that does not derive gets none;
-//! - a push restore queues the run it owes itself, with the restore.
+//! - a task that owes a run queues it though nothing was written; a restore that revives a fact marks its task so.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
 
@@ -41,6 +41,17 @@ async fn clear(pool: &PgPool, kb: Uuid) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The `derive` mark of each recompute task waiting for this base
+async fn marks(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Option<bool>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT (payload->>'derive')::boolean FROM jobs
+          WHERE kind = 'reattest_facts' AND status = 'queued' AND payload->>'kb_id' = $1",
+    )
+    .bind(kb.to_string())
+    .fetch_all(pool)
+    .await?)
 }
 
 /// A stale witness, so the next recompute has something to write
@@ -124,17 +135,17 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
         clear(&pool, kb).await?;
 
         let unchanged = (
-            reattest_facts_task(&pool, kb, &[fact]).await?,
+            reattest_facts_task(&pool, kb, &[fact], false).await?,
             runs(&pool, kb).await?,
         );
         stale(&pool, fact).await?;
         let moved = (
-            reattest_facts_task(&pool, kb, &[fact]).await?,
+            reattest_facts_task(&pool, kb, &[fact], false).await?,
             runs(&pool, kb).await?,
         );
         stale(&pool, fact).await?;
         let beside_a_queued_run = (
-            reattest_facts_task(&pool, kb, &[fact]).await?,
+            reattest_facts_task(&pool, kb, &[fact], false).await?,
             runs(&pool, kb).await?,
         );
 
@@ -145,7 +156,7 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
             .await?;
         stale(&pool, fact).await?;
         let not_deriving = (
-            reattest_facts_task(&pool, kb, &[fact]).await?,
+            reattest_facts_task(&pool, kb, &[fact], false).await?,
             runs(&pool, kb).await?,
         );
         sqlx::query("UPDATE knowledge_bases SET materialize_inferences = TRUE WHERE id = $1")
@@ -153,17 +164,36 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
             .execute(&pool)
             .await?;
 
+        clear(&pool, kb).await?;
+        let owed = (
+            reattest_facts_task(&pool, kb, &[fact], true).await?,
+            runs(&pool, kb).await?,
+        );
+
+        // A premise only the early document holds: the delete voids it, the push restore revives it
+        let (premise, _) = graph::insert_open_statement(
+            &pool,
+            kb,
+            world,
+            "is home to",
+            FactObject::Entity(watch),
+            None,
+            0.9,
+        )
+        .await?;
+        graph::add_evidence(&pool, premise, early_chunk, Some("sold worldwide"), None).await?;
         documents::delete(&pool, kb, early, None).await?;
         clear(&pool, kb).await?;
         documents::restore_queueing_reattest(&pool, kb, early, true).await?;
-        let restored = runs(&pool, kb).await?;
+        let restore_marks = marks(&pool, kb).await?;
 
         anyhow::Ok((
             unchanged,
             moved,
             beside_a_queued_run,
             not_deriving,
-            restored,
+            owed,
+            restore_marks,
         ))
     }
     .await;
@@ -176,8 +206,15 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
     pool.close().await;
     assert_eq!(
         run?,
-        ((false, 0), (true, 1), (false, 1), (false, 0), 1),
-        "unchanged, moved, beside a queued run, base not deriving, push restore"
+        (
+            (false, 0),
+            (true, 1),
+            (false, 1),
+            (false, 0),
+            (true, 1),
+            vec![Some(true)],
+        ),
+        "unchanged, moved, beside a queued run, base not deriving, owed, the restore's task"
     );
     Ok(())
 }

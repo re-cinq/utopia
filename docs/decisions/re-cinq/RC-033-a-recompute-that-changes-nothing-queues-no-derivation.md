@@ -22,25 +22,32 @@ On the internal cluster on 2026-12-04 (re.75), with about 20,000 `reattest_facts
 
 ## Decision
 
-**The task queues a derivation run only when its recompute wrote something.**
+**The task queues a derivation run only when its recompute wrote something, or when one is owed.**
 
 - `documents::reattest_facts` returns whether it wrote: a witness (either evidence step, or
   `sync_typed_attestation`), or a row a timeline rewrote or sent to review
   (`tidy_timelines_tx`).
+- A delete that voids facts and a restore that revives facts owe a derivation whether or not a
+  witness moves: the facts are premises no more, or again. Their `reattest_facts` task is marked
+  `"derive": true`. When a waiting task took all the facts (RC-027), a task without facts is still
+  queued to carry the mark. A new document date voids and revives nothing and sets no mark.
 - `documents::reattest_facts_task` is what the worker runs: the recompute, then
-  `enqueue_unless_queued` for the base when it wrote something and the base derives.
-- A push restore (`restore_queueing_reattest`, RC-021) left its own derivation to the task. The
-  revived facts are premises again whether or not their witnesses move, so the restore now queues
-  that run itself, in its transaction. When the recompute then moves a witness, the task queues
-  another, as before.
+  `enqueue_unless_queued` for the base, after the recompute's commit as before, when the recompute
+  wrote something, the task is marked, or it is a second attempt (the first may have written and
+  stopped before it queued the run).
 
 ## Consequences
 
 - A backlog of recomputes that change nothing no longer drives derivation runs; the base's own
   interval still runs one. No model calls are added or removed.
-- A push restore whose recompute moves a witness can get two derivation runs, one from the restore
-  and one after the recompute, where it got one.
-- A `reattest_facts` task that was left by a restore before this change and writes nothing queues
-  no run; its base is derived at its next interval.
+- A push restore or a cleanup delete still gets its derivation after its recompute, as in RC-021
+  and RC-022.
+- A marked task that a waiting task relieved of its facts can run before that task; the run it
+  queues then reads witnesses not yet recomputed, and the waiting task queues another when it moves
+  one.
+- A `reattest_facts` task queued before this change carries no mark. One left by a delete or a
+  restore that writes nothing queues no run; every such cause was committed before derivation runs
+  that have since read it, except in the minutes before the rollout, and the base's interval
+  covers those.
 - `timed_edges` still reads the whole of `facts` for a large base on each run. That is left as it
   is.
