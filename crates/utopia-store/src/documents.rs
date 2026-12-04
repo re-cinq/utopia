@@ -57,7 +57,8 @@ pub async fn create_from_upload(
     .fetch_optional(&mut *tx)
     .await?;
     let document = if let Some(id) = deleted {
-        let (document, _) = restore_tx(&mut tx, kb_id, id).await?;
+        // The upload may date the document anew after this: every fact citing it is recomputed
+        let (document, _) = restore_tx(&mut tx, kb_id, id, false, false).await?;
         crate::jobs::enqueue_with_max_attempts_tx(
             &mut tx,
             "process_document",
@@ -268,6 +269,7 @@ pub async fn replace_content_and_enqueue_processing(
     if exists.is_none() {
         return Err(AppError::NotFound);
     }
+    queue_redated_tx(&mut tx, id, doc_time).await?;
     sqlx::query(
         "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
                 doc_time = COALESCE($6, doc_time),
@@ -336,7 +338,8 @@ pub async fn upsert_source_document_tx(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some(id) = deleted {
-        restore_tx(tx, kb_id, id).await?;
+        // The item may come back with a new date below: every fact citing it is recomputed
+        restore_tx(tx, kb_id, id, false, false).await?;
     }
     let existing: Option<Document> = sqlx::query_as(
         "SELECT * FROM documents
@@ -351,6 +354,7 @@ pub async fn upsert_source_document_tx(
         if document.sha256 == sha256 {
             return Ok(document);
         }
+        queue_redated_tx(tx, document.id, doc_time).await?;
         sqlx::query(
             "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
                     doc_time = COALESCE($6, doc_time), status = 'pending', graph_status = 'none',
@@ -403,6 +407,7 @@ pub async fn upsert_source_document_tx(
             .execute(&mut **tx)
             .await?;
         if document.sha256 != sha256 {
+            queue_redated_tx(tx, document.id, doc_time).await?;
             sqlx::query(
                 "UPDATE documents SET filename = $2, mime = $3, size_bytes = $4, sha256 = $5,
                         doc_time = COALESCE($6, doc_time), status = 'pending', graph_status = 'none',
@@ -806,15 +811,91 @@ pub async fn set_time_context(
 
 /// The document's own date, read from the body (0045 decision 3): `doc_time_source = 'content'`.
 /// Only a date from the body or the source system counts as the document's date ([`Document::dated_at`]); the upload moment does not go here
+///
+/// A document that already had a date and gets another one queues the recompute of the witnesses its date can move (RC-028)
 pub async fn set_content_date(pool: &PgPool, id: Uuid, date: DateTime<Utc>) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    // `NO KEY`: evidence being copied onto this document holds a key share on it, which this need not wait for
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    queue_redated_tx(&mut tx, id, Some(date)).await?;
     sqlx::query(
         "UPDATE documents SET doc_time = $2, doc_time_source = 'content', updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
     .bind(date)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A document is about to take a new date (RC-028): `date` replaces its date when given, as the caller's update does next, in the same transaction.
+/// The caller has locked the document row (`FOR UPDATE`): a re-date of another document that counts on this one's date as proof
+/// (`FOR SHARE ... SKIP LOCKED` in the check below) then finds it changing and recomputes instead, and this one waits for a check that holds it. Queues one `reattest_facts` task with the facts whose witness the change can move.
+///
+/// Only rows dated by their documents are looked at (rows a person wrote, `known_as` and the like: not open statements, and not typed rows that
+/// follow statements). An open statement reads the date its section or its document's version kept, which a new date of the document does
+/// not change, and the dating pass that follows new content attests it; queuing it here could run the recompute before that pass writes the
+/// section dates, and the pass only moves a witness earlier. Of the rows dated by their documents:
+///
+/// - the rows whose witness the new date is earlier than, or whose witness is empty;
+/// - the rows the delete rule of RC-026 would recompute with the old date: its date is no later than the witness, or no live piece on another
+///   document carries the stored witness, checked under `FOR SHARE` locks so that a re-date of the carrying document at the same time counts
+///   as moving. A document dated for the first time has no old date, so only the second part applies
+async fn queue_redated_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    date: Option<DateTime<Utc>>,
+) -> AppResult<()> {
+    let Some((kb_id, old_time)): Option<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT kb_id, doc_time FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let Some(new_time) = date else {
+        return Ok(());
+    };
+    if old_time == Some(new_time) {
+        return Ok(());
+    }
+    // the rows dated by their documents that this document cites
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT f.id
+           FROM fact_evidence fe
+           JOIN facts f ON f.id = fe.fact_id
+          WHERE fe.document_id = $1 AND f.kb_id = $2 AND f.invalidated_at IS NULL AND f.layer <> 'open'
+            AND NOT (f.implied OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))
+          ORDER BY f.id",
+    )
+    .bind(id)
+    .bind(kb_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    // First the delete rule of RC-026 with the old date, which holds the rows it reads (`FOR SHARE`) and their proof; a first date has no old
+    // date, so only the proof counts. The check holds the proving documents, so a re-date of one of them at the same time waits for this
+    // transaction or makes this one recompute
+    let mut moving = witnesses_that_can_move_tx(tx, kb_id, id, &rows, &[]).await?;
+    // then the new date against the witnesses as held now (a row the check could not hold is in `moving` already)
+    moving.extend(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM facts WHERE id = ANY($1) AND ($2 < attested_from OR attested_from IS NULL)",
+        )
+        .bind(&rows)
+        .bind(new_time)
+        .fetch_all(&mut **tx)
+        .await?,
+    );
+    moving.sort();
+    moving.dedup();
+    defer_reattest_tx(tx, kb_id, &moving, false).await?;
     Ok(())
 }
 
@@ -1230,7 +1311,8 @@ async fn delete_settling(
     .await?;
     let chunk_ids: Vec<Uuid> = chunks.into_iter().map(|(c,)| c).collect();
     let fact_ids: Vec<Uuid> = facts.into_iter().map(|(f,)| f).collect();
-    let reattest = defer_reattest_tx(&mut tx, kb_id, &cited).await?;
+    let moving = witnesses_that_can_move_tx(&mut tx, kb_id, id, &cited, &fact_ids).await?;
+    let reattest = defer_reattest_tx(&mut tx, kb_id, &moving, settle).await?;
     let deletion_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO document_deletions
@@ -1322,32 +1404,317 @@ async fn reattest_tx(
     Ok(())
 }
 
-/// Attestation recompute scheduled by delete or undelete (RC-010): the fact ids and that task.
+/// A fact, and the evidence chunk or the source statement that carries its witness
+type CarryingPiece = (Uuid, Option<Uuid>, Option<Uuid>);
+
+/// Of the facts that cite this document, the ones the delete or the restore has to recompute (RC-026); the rest keep their witness.
+///
+/// A witness is a minimum: the earliest date among a fact's evidence (open statements, and rows dated by their documents), or the
+/// earliest witness among a typed row's source statements. A fact is recomputed when:
+///
+/// - the delete voided it or the restore revived it (`always`): its timeline changes with it;
+/// - its witness is empty;
+/// - one of its evidence rows here is dated no later than its witness, each row read by the earliest date it could stand for (its
+///   section's, its version's, its document's): taking it away or giving it back can move the minimum;
+/// - it is a typed row following a statement recomputed above whose witness, or evidence here, is no later than the row's;
+/// - or nothing else proves its witness: the stored date is skipped only while a live piece elsewhere still carries it, an
+///   evidence row of another live document whose date is exactly the witness, or for a typed row a live source statement with
+///   that witness that is not recomputed here. That piece's row is locked `FOR SHARE` until this transaction ends, so a delete
+///   of it waits for this one and then sees this fact; a piece another transaction is changing right now (`SKIP LOCKED`) proves
+///   nothing. A witness that an earlier pass left behind, or that a recompute running beside this one is about to replace, has no
+///   such piece, so the fact is recomputed as before.
+///
+/// The facts themselves are locked `FOR SHARE` first, so their witnesses hold while they are read; a fact a recompute is writing right
+/// now is recomputed here too.
+///
+/// The search for that piece is bounded: the first 200 evidence rows or sources of the fact, and the base's live documents of that
+/// date (`documents_kb_doc_time_live_idx`, 9021). Not found means recomputed. A fact cited by thousands of documents, whose witness is
+/// a year older than any of them, is no longer recomputed over all its evidence every time one of those documents is pushed again
+/// (lore-security, 2026-12-03: one row with more than 200,000 evidence rows sat in 59% of the queued recomputes)
+async fn witnesses_that_can_move_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    kb_id: Uuid,
+    document_id: Uuid,
+    cited: &[Uuid],
+    always: &[Uuid],
+) -> AppResult<Vec<Uuid>> {
+    if cited.is_empty() && always.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The witnesses read below hold until this transaction ends: a recompute that is writing one of these facts right now
+    // (`SKIP LOCKED`) leaves it to be recomputed here too, and one that starts later waits for this transaction
+    let held: std::collections::HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM facts WHERE id = ANY($1) ORDER BY id FOR SHARE SKIP LOCKED",
+    )
+    .bind(cited)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+    let mut moving: Vec<Uuid> = sqlx::query_scalar(
+        "WITH here AS MATERIALIZED (
+             SELECT fe.fact_id, LEAST(fe.attested_at, v.doc_time, d.doc_time) AS at
+               FROM fact_evidence fe
+               JOIN documents d ON d.id = fe.document_id
+          LEFT JOIN document_versions v ON v.document_id = fe.document_id
+                                       AND v.version = fe.doc_version
+              WHERE fe.document_id = $2 AND fe.fact_id = ANY($3)
+         ),
+         earliest AS MATERIALIZED (
+             SELECT fact_id, min(at) AS at FROM here GROUP BY fact_id
+         ),
+         own AS MATERIALIZED (
+             SELECT f.id, f.attested_from FROM facts f
+              WHERE f.kb_id = $1 AND f.id = ANY($3)
+                AND (f.id = ANY($4)
+                     OR f.attested_from IS NULL
+                     OR EXISTS (SELECT 1 FROM earliest h
+                                 WHERE h.fact_id = f.id AND h.at <= f.attested_from))
+         ),
+         sources AS MATERIALIZED (
+             SELECT ts.fact_id, ts.statement_id FROM typed_fact_sources ts
+              WHERE ts.statement_id IN (SELECT id FROM own)
+             UNION
+             SELECT i.fact_id, i.statement_id FROM implied_fact_sources i
+              WHERE i.statement_id IN (SELECT id FROM own)
+         )
+         SELECT id FROM own
+         UNION
+         SELECT t.id FROM sources src
+           JOIN own s ON s.id = src.statement_id
+           JOIN facts t ON t.id = src.fact_id
+          WHERE t.kb_id = $1 AND t.id = ANY($3)
+            AND (s.attested_from IS NULL
+                 OR s.attested_from <= t.attested_from
+                 OR EXISTS (SELECT 1 FROM earliest h
+                             WHERE h.fact_id = s.id AND h.at <= t.attested_from))",
+    )
+    .bind(kb_id)
+    .bind(document_id)
+    .bind(cited)
+    .bind(always)
+    .fetch_all(&mut **tx)
+    .await?;
+    moving.extend_from_slice(always);
+    moving.extend(cited.iter().filter(|id| !held.contains(id)));
+    let already: std::collections::HashSet<Uuid> = moving.iter().copied().collect();
+    let rest: Vec<Uuid> = cited
+        .iter()
+        .filter(|id| !already.contains(id))
+        .copied()
+        .collect();
+    if !rest.is_empty() {
+        // One live piece per fact that carries its witness (date and name): an evidence row of another document, or a source statement
+        let carried: Vec<CarryingPiece> = sqlx::query_as(
+            "WITH r AS (
+                 SELECT f.id, f.layer, f.attested_from, f.attested_by,
+                        (f.layer <> 'open'
+                         AND (f.implied
+                              OR EXISTS (SELECT 1 FROM typed_fact_sources ts
+                                          WHERE ts.fact_id = f.id))) AS follows
+                   FROM facts f
+                  WHERE f.kb_id = $1 AND f.id = ANY($3) AND f.attested_from IS NOT NULL
+             )
+             SELECT r.id, piece.chunk_id, piece.statement_id FROM r
+             CROSS JOIN LATERAL (
+                 (SELECT e.chunk_id, NULL::uuid AS statement_id
+                    FROM (SELECT fe.chunk_id, fe.document_id, fe.doc_version, fe.attested_at,
+                                 fe.attested_by
+                            FROM fact_evidence fe WHERE fe.fact_id = r.id
+                           ORDER BY fe.chunk_id LIMIT 200) e
+                    JOIN documents d ON d.id = e.document_id
+               LEFT JOIN document_versions v ON v.document_id = e.document_id
+                                            AND v.version = e.doc_version
+                   WHERE NOT r.follows AND d.id <> $2 AND d.deleted_at IS NULL
+                     AND (CASE WHEN r.layer = 'open'
+                               THEN COALESCE(e.attested_at,
+                                             CASE WHEN d.doc_time_source IN ('content', 'source')
+                                                  THEN COALESCE(v.doc_time, d.doc_time) END)
+                               ELSE d.doc_time END) = r.attested_from
+                     AND (r.layer <> 'open'
+                          OR (CASE WHEN e.attested_at IS NOT NULL THEN e.attested_by END)
+                             IS NOT DISTINCT FROM r.attested_by)
+                   LIMIT 1)
+                 UNION ALL
+                 (SELECT fe.chunk_id, NULL::uuid
+                    FROM (SELECT dd.id, dd.doc_time, dd.doc_time_source FROM documents dd
+                           WHERE dd.kb_id = $1 AND dd.doc_time = r.attested_from
+                             AND dd.deleted_at IS NULL AND dd.id <> $2
+                           LIMIT 200) d
+                    JOIN chunks c ON c.document_id = d.id
+                    JOIN fact_evidence fe ON fe.fact_id = r.id AND fe.chunk_id = c.id
+               LEFT JOIN document_versions v ON v.document_id = d.id
+                                            AND v.version = fe.doc_version
+                   WHERE NOT r.follows
+                     AND (CASE WHEN r.layer = 'open'
+                               THEN COALESCE(fe.attested_at,
+                                             CASE WHEN d.doc_time_source IN ('content', 'source')
+                                                  THEN COALESCE(v.doc_time, d.doc_time) END)
+                               ELSE d.doc_time END) = r.attested_from
+                     AND (r.layer <> 'open'
+                          OR (CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END)
+                             IS NOT DISTINCT FROM r.attested_by)
+                   LIMIT 1)
+                 UNION ALL
+                 (SELECT NULL::uuid, s.id
+                    FROM ((SELECT ts.statement_id FROM typed_fact_sources ts
+                            WHERE ts.fact_id = r.id ORDER BY ts.statement_id LIMIT 200)
+                          UNION ALL
+                          (SELECT i.statement_id FROM implied_fact_sources i
+                            WHERE i.fact_id = r.id AND i.statement_id IS NOT NULL
+                            ORDER BY i.statement_id LIMIT 200)) src
+                    JOIN facts s ON s.id = src.statement_id AND s.invalidated_at IS NULL
+                   WHERE r.follows AND s.attested_from = r.attested_from
+                     AND s.attested_by IS NOT DISTINCT FROM r.attested_by
+                     AND s.id <> ALL($4)
+                   LIMIT 1)
+                 LIMIT 1
+             ) piece",
+        )
+        .bind(kb_id)
+        .bind(document_id)
+        .bind(&rest)
+        .bind(&moving)
+        .fetch_all(&mut **tx)
+        .await?;
+        let (evidence_facts, evidence_chunks): (Vec<Uuid>, Vec<Uuid>) = carried
+            .iter()
+            .filter_map(|(fact, chunk, _)| Some((*fact, (*chunk)?)))
+            .unzip();
+        let (statement_facts, statements): (Vec<Uuid>, Vec<Uuid>) = carried
+            .iter()
+            .filter_map(|(fact, _, statement)| Some((*fact, (*statement)?)))
+            .unzip();
+        // Hold the fact and its piece until this transaction ends, checking the piece again on the rows as locked; a row another
+        // transaction is changing right now (`SKIP LOCKED`) proves nothing
+        let mut proven: std::collections::HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+            "SELECT f.id
+               FROM unnest($1::uuid[], $2::uuid[]) AS p(fact, chunk)
+               JOIN facts f ON f.id = p.fact
+               JOIN fact_evidence fe ON fe.fact_id = p.fact AND fe.chunk_id = p.chunk
+               JOIN documents d ON d.id = fe.document_id
+          LEFT JOIN document_versions v ON v.document_id = fe.document_id
+                                       AND v.version = fe.doc_version
+              WHERE d.deleted_at IS NULL AND d.id <> $3 AND f.invalidated_at IS NULL
+                AND (CASE WHEN f.layer = 'open'
+                          THEN COALESCE(fe.attested_at,
+                                        CASE WHEN d.doc_time_source IN ('content', 'source')
+                                             THEN COALESCE(v.doc_time, d.doc_time) END)
+                          ELSE d.doc_time END) = f.attested_from
+                AND (f.layer <> 'open'
+                     OR (CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END)
+                        IS NOT DISTINCT FROM f.attested_by)
+              ORDER BY f.id
+                FOR SHARE OF f, fe, d SKIP LOCKED",
+        )
+        .bind(&evidence_facts)
+        .bind(&evidence_chunks)
+        .bind(document_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
+        proven.extend(
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT t.id
+                   FROM unnest($1::uuid[], $2::uuid[]) AS p(fact, statement)
+                   JOIN facts t ON t.id = p.fact
+                   JOIN facts s ON s.id = p.statement
+                  WHERE t.invalidated_at IS NULL AND s.invalidated_at IS NULL
+                    AND s.attested_from = t.attested_from
+                    AND s.attested_by IS NOT DISTINCT FROM t.attested_by
+                  ORDER BY t.id
+                    FOR SHARE OF t, s SKIP LOCKED",
+            )
+            .bind(&statement_facts)
+            .bind(&statements)
+            .fetch_all(&mut **tx)
+            .await?,
+        );
+        let unproven: Vec<Uuid> = rest.into_iter().filter(|id| !proven.contains(id)).collect();
+        // A statement recomputed only now may move the typed rows that follow it, including one that counted on it above
+        let following: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT ts.fact_id FROM typed_fact_sources ts
+              WHERE ts.statement_id = ANY($1) AND ts.fact_id = ANY($2)
+             UNION
+             SELECT i.fact_id FROM implied_fact_sources i
+              WHERE i.statement_id = ANY($1) AND i.fact_id = ANY($2)",
+        )
+        .bind(&unproven)
+        .bind(cited)
+        .fetch_all(&mut **tx)
+        .await?;
+        moving.extend(unproven);
+        moving.extend(following);
+    }
+    moving.sort_unstable();
+    moving.dedup();
+    Ok(moving)
+}
+
+/// Attestation recompute scheduled by delete or undelete (RC-010): the fact ids and the task queued for those no other task was waiting with (RC-027).
 #[derive(Debug)]
 pub struct DeferredReattest {
     kb_id: Uuid,
     fact_ids: Vec<Uuid>,
-    job_id: i64,
+    job_id: Option<i64>,
 }
 
 /// Attestation recompute does not run inside the delete transaction (RC-010): that transaction starts by locking the source row, and recomputing a document that references thousands of facts
 /// takes tens of seconds, during which every push from the same source queues behind that lock. Here we only queue one `reattest_facts`,
-/// committed together with the voiding — if the process exits after the commit, the task is still there
+/// committed together with the voiding — if the process exits after the commit, the task is still there.
+///
+/// A fact already in a `reattest_facts` of this base that waits for a worker and has never been tried (a failed task put back by hand keeps its error) is left out of the new task (RC-027): that task reads the
+/// evidence when it runs, which is after this commit. A typed row and the source statements it follows go together, and so do the facts on one
+/// uniqueness timeline: they are left to a waiting task only when one task holds all of them, because one task recomputes the statements before
+/// the rows that follow them, and recomputes every fact of a timeline before it tidies that timeline. One waiting task per
+/// group is enough: only that one is held `FOR SHARE` until this commit, so no worker starts it in between (a claim skips a held row). A task being
+/// claimed right now is skipped here, and the next waiting task, or the new one, takes the group.
+///
+/// `inline`: the caller recomputes these facts itself after the commit ([`settle_reattest`]) and then removes the task. Such a task is marked and
+/// never takes over another delete's or push's facts: once its recompute has read the evidence, nothing would run them again
 async fn defer_reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     fact_ids: &[Uuid],
+    inline: bool,
 ) -> AppResult<Option<DeferredReattest>> {
     if fact_ids.is_empty() {
         return Ok(None);
     }
-    let job_id = crate::jobs::enqueue_with_max_attempts_tx(
-        tx,
-        "reattest_facts",
-        serde_json::json!({ "kb_id": kb_id, "fact_ids": fact_ids }),
-        3,
+    let groups = recompute_groups_tx(tx, fact_ids).await?;
+    let waiting: Vec<i64> = sqlx::query_scalar(
+        "SELECT g.ord
+           FROM jsonb_array_elements($2) WITH ORDINALITY AS g(ids, ord)
+          CROSS JOIN LATERAL (SELECT j.id FROM jobs j
+                               WHERE j.kind = 'reattest_facts' AND j.status = 'queued' AND j.attempts = 0 AND j.last_error IS NULL
+                                 AND j.payload->>'kb_id' = $1 AND NOT j.payload ? 'inline'
+                                 AND j.payload->'fact_ids' @> g.ids
+                               LIMIT 1
+                                 FOR SHARE OF j SKIP LOCKED) w",
     )
+    .bind(kb_id.to_string())
+    .bind(serde_json::json!(groups))
+    .fetch_all(&mut **tx)
     .await?;
+    let waiting: std::collections::HashSet<usize> =
+        waiting.into_iter().map(|ord| ord as usize - 1).collect();
+    let fresh: Vec<Uuid> = groups
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !waiting.contains(i))
+        .flat_map(|(_, group)| group)
+        .collect();
+    let job_id = if fresh.is_empty() {
+        None
+    } else {
+        let payload = if inline {
+            serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh, "inline": true })
+        } else {
+            serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh })
+        };
+        Some(crate::jobs::enqueue_with_max_attempts_tx(tx, "reattest_facts", payload, 3).await?)
+    };
     Ok(Some(DeferredReattest {
         kb_id,
         fact_ids: fact_ids.to_vec(),
@@ -1355,17 +1722,85 @@ async fn defer_reattest_tx(
     }))
 }
 
+/// These facts split into groups that are left to a waiting task only as a whole (RC-027): a typed row (materialized or implied) together with
+/// the source statements among these facts that it follows, and the facts on one uniqueness timeline, joined across shared members. Every other
+/// fact is a group of its own
+async fn recompute_groups_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    fact_ids: &[Uuid],
+) -> AppResult<Vec<Vec<Uuid>>> {
+    let links: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT ts.fact_id, ts.statement_id FROM typed_fact_sources ts
+          WHERE ts.fact_id = ANY($1) AND ts.statement_id = ANY($1)
+         UNION
+         SELECT i.fact_id, i.statement_id FROM implied_fact_sources i
+          WHERE i.fact_id = ANY($1) AND i.statement_id = ANY($1)",
+    )
+    .bind(fact_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    // Facts on one uniqueness timeline: a recompute tidies the whole timeline and may rewrite a row it did not recompute into a new one, which a
+    // task holding the old id would then miss. The key is the timeline's lock scope (`temporal::Timeline`)
+    let placed: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT f.id,
+                CASE WHEN r.functional AND r.inverse_functional THEN 'both:' || f.predicate_id
+                     WHEN r.functional THEN 'subject:' || f.predicate_id || ':' || f.subject_id
+                     ELSE 'object:' || f.predicate_id || ':' || coalesce(f.object_id::text, '') END
+           FROM facts f JOIN relation_types r ON r.id = f.predicate_id
+          WHERE f.id = ANY($1) AND r.temporal = 'state' AND (r.functional OR r.inverse_functional)",
+    )
+    .bind(fact_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut first_on: std::collections::HashMap<String, Uuid> = Default::default();
+    let mut links = links;
+    for (fact, timeline) in placed {
+        match first_on.get(&timeline) {
+            Some(first) => links.push((fact, *first)),
+            None => {
+                first_on.insert(timeline, fact);
+            }
+        }
+    }
+    let index: std::collections::HashMap<Uuid, usize> =
+        fact_ids.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+    let mut parent: Vec<usize> = (0..fact_ids.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for (row, statement) in links {
+        let (a, b) = (
+            root(&mut parent, index[&row]),
+            root(&mut parent, index[&statement]),
+        );
+        parent[a.max(b)] = a.min(b);
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<Uuid>> = Default::default();
+    for (i, fact) in fact_ids.iter().enumerate() {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(*fact);
+    }
+    Ok(groups.into_values().collect())
+}
+
 /// After commit, with the source row released, run the queued recompute right away: when it returns, attestations and timelines have caught up, same
-/// promise as before; then remove the task if it has not been claimed yet. If a worker claimed it first, that is fine too: the recompute only writes values that differ
+/// promise as before; then remove the task if it has not been claimed yet. If a worker claimed it first, that is fine too: the recompute only writes values that differ.
+/// No other delete or push leaves its facts to this task (it is queued `inline`, RC-027), so removing it loses nothing
 async fn settle_reattest(pool: &PgPool, deferred: Option<DeferredReattest>) -> AppResult<()> {
     let Some(deferred) = deferred else {
         return Ok(());
     };
     reattest_facts(pool, deferred.kb_id, &deferred.fact_ids).await?;
-    sqlx::query("DELETE FROM jobs WHERE id = $1 AND status = 'queued'")
-        .bind(deferred.job_id)
-        .execute(pool)
-        .await?;
+    if let Some(job_id) = deferred.job_id {
+        sqlx::query("DELETE FROM jobs WHERE id = $1 AND status = 'queued'")
+            .bind(job_id)
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1431,7 +1866,7 @@ async fn lock_cited_timelines(
 /// are not on the list. All three paths go through here: a person clicks undo, a sync hits a tombstone, or the same content is re-uploaded
 pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
-    let (document, reattest) = restore_tx(&mut tx, kb_id, id).await?;
+    let (document, reattest) = restore_tx(&mut tx, kb_id, id, true, true).await?;
     tx.commit().await?;
     settle_reattest(pool, reattest).await?;
     Ok(document)
@@ -1440,13 +1875,17 @@ pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document
 /// [`restore`] for a push that finds its document in the trash (RC-021): the document and its facts are live when this returns, and the recompute of their
 /// attestations is left to the `reattest_facts` task that was committed with the restore, which a worker runs. The caller's wait is the restore, not the
 /// recompute, which on a busy store takes tens of seconds to minutes (454 s at most on the internal cluster, 2026-12-01).
+///
+/// `same_content`: the push brings the bytes the document held. When it does not, the caller replaces the content and its date after this,
+/// so every fact citing the document is recomputed rather than only those whose witness the old date can move (RC-026)
 pub async fn restore_queueing_reattest(
     pool: &PgPool,
     kb_id: Uuid,
     id: Uuid,
+    same_content: bool,
 ) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
-    let (document, _queued) = restore_tx(&mut tx, kb_id, id).await?;
+    let (document, _queued) = restore_tx(&mut tx, kb_id, id, same_content, false).await?;
     // The push found the document again: its missing mark goes with the restore, in one transaction, so a cleanup running beside the push
     // never sees it live and still marked, and deletes it a second time (RC-024)
     sqlx::query(
@@ -1459,10 +1898,15 @@ pub async fn restore_queueing_reattest(
     Ok(document)
 }
 
+/// `narrow`: queue only the facts whose witness the restore can move (RC-026); `false` when the caller changes the document's content or date
+/// in the same transaction after this, so the witnesses are read against a date that is about to change. `inline`: the caller settles the recompute
+/// itself after the commit (RC-027)
 async fn restore_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     id: Uuid,
+    narrow: bool,
+    inline: bool,
 ) -> AppResult<(Document, Option<DeferredReattest>)> {
     lock_document_source_tx(tx, id).await?;
     // The document and the facts voided by this delete share the same transaction time; remember it before clearing the tombstone.
@@ -1550,7 +1994,12 @@ async fn restore_tx(
         .execute(&mut **tx)
         .await?;
     let touched: Vec<Uuid> = cited.iter().chain(&restored).copied().collect();
-    let reattest = defer_reattest_tx(tx, kb_id, &touched).await?;
+    let moving = if narrow {
+        witnesses_that_can_move_tx(tx, kb_id, id, &touched, &restored).await?
+    } else {
+        touched
+    };
+    let reattest = defer_reattest_tx(tx, kb_id, &moving, inline).await?;
     sqlx::query("UPDATE document_deletions SET reverted_at = now() WHERE id = $1")
         .bind(deletion_id)
         .execute(&mut **tx)

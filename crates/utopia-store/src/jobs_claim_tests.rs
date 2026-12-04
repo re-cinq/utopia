@@ -2,7 +2,7 @@
 //!
 //! `claim_one` claims tasks across the whole database, so these two are set a hundred years in the past, ahead of everything else in it.
 
-use super::claim_one;
+use super::{claim_one, claim_regular, ClaimFrom};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
 
@@ -23,7 +23,7 @@ async fn a_later_intake_job_is_claimed_before_an_earlier_extraction() -> anyhow:
         .fetch_all(&pool)
         .await?;
 
-        let claimed = claim_one(&pool, false).await?.map(|job| job.kind);
+        let claimed = claim_one(&pool, ClaimFrom::Any).await?.map(|c| c.job.kind);
         sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
             .bind(&ids)
             .execute(&pool)
@@ -63,7 +63,12 @@ async fn isolated_queue(rows: &[(&str, &str, &str)]) -> anyhow::Result<Option<Pg
 /// Claims until the queue is empty, returning labels in claim order.
 async fn claimed_labels(pool: &PgPool, fast_lane: bool) -> anyhow::Result<Vec<String>> {
     let mut labels = Vec::new();
-    while let Some(job) = claim_one(pool, fast_lane).await? {
+    let from = if fast_lane {
+        ClaimFrom::Lane(0)
+    } else {
+        ClaimFrom::Any
+    };
+    while let Some(super::Claimed { job, .. }) = claim_one(pool, from).await? {
         labels.push(
             sqlx::query_scalar("SELECT payload->>'label' FROM jobs WHERE id = $1")
                 .bind(job.id)
@@ -787,5 +792,56 @@ async fn migration_9015_keeps_the_oldest_queued_materialize_job_per_base() -> an
             "materialize_inferences/queued/a#8",
         ]
     );
+    Ok(())
+}
+
+/// RC-030: lanes 1 and 2 each keep one regular slot in eight; below eight slots the plain priority order stays
+#[test]
+fn later_lanes_keep_one_slot_in_eight() {
+    use super::{kept_for_later_lanes, kept_lane};
+    assert_eq!([1, 7, 8, 16, 25].map(kept_for_later_lanes), [0, 0, 1, 2, 3]);
+    assert_eq!(kept_lane(7, &[1, 0, 0]), None);
+    // nothing running (at start, or one task at a time while memory is short): lane 0 first
+    assert_eq!(kept_lane(8, &[0, 0, 0]), None);
+    assert_eq!(kept_lane(8, &[8, 0, 0]), Some(1));
+    assert_eq!(kept_lane(8, &[8, 1, 0]), Some(2));
+    assert_eq!(kept_lane(8, &[6, 1, 1]), None);
+    assert_eq!(kept_lane(25, &[19, 3, 2]), Some(2));
+    // fewer tasks allowed than the target: the lane that runs fewer goes first, so lane 2 is not left behind lane 1
+    assert_eq!(kept_lane(25, &[1, 2, 0]), Some(2));
+    assert_eq!(kept_lane(25, &[1, 1, 1]), Some(1));
+}
+
+/// RC-030: a regular claim takes the lane a slot is kept for; when lane 1 has nothing due, lane 2 takes its own slot; when both have theirs,
+/// lane 0 comes first again
+#[tokio::test]
+async fn a_regular_claim_takes_the_kept_lane_first() -> anyhow::Result<()> {
+    let Some(pool) = isolated_queue(&[
+        ("intake 1", "sync_source", "-1 hour"),
+        ("intake 2", "sync_source", "-1 hour"),
+        ("intake 3", "sync_source", "-1 hour"),
+        ("time", "resolve_time", "-1 hour"),
+        ("model 1", "align_phrases", "-1 hour"),
+        ("model 2", "align_phrases", "-1 hour"),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut labels = Vec::new();
+    // eight slots, lane 0 running six: lane 1, then lane 2 (lane 1 runs its one), then lane 2 again with lane 1 empty, then lane 0
+    for running in [[6, 0, 0], [6, 1, 0], [6, 0, 0], [6, 0, 1]] {
+        let claimed = claim_regular(&pool, 8, &running).await?.map(|c| c.job.id);
+        labels.push(match claimed {
+            Some(id) => {
+                sqlx::query_scalar("SELECT payload->>'label' FROM jobs WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await?
+            }
+            None => String::new(),
+        });
+    }
+    assert_eq!(labels, ["time", "model 1", "model 2", "intake 1"]);
     Ok(())
 }
