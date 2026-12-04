@@ -1,0 +1,329 @@
+//! RC-031: the recompute tasks queued before RC-027 keep each fact in one waiting task.
+//!
+//! - A fact that an older waiting, untried task of the base holds leaves the newer task; the oldest task keeps it, and a task left without facts is removed;
+//! - a running task, a task that failed once, a task put back by hand, a task a direct delete settles itself (`inline`) and a task of another base take over nothing;
+//! - a typed row and the statement it follows leave a task only together, when one older task holds both;
+//! - a second pass changes nothing.
+//!
+//! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
+
+use sqlx::PgPool;
+use utopia_store::documents::{compact_waiting_reattests_of, Compacted};
+use utopia_store::graph::{self, FactObject};
+use uuid::Uuid;
+
+const ORG: &str = "a-waiting-backlog-keeps-each-fact-once-test";
+
+/// A task as a worker would find it: of this base, with these facts, in this state and after this many attempts
+async fn task(
+    pool: &PgPool,
+    payload: serde_json::Value,
+    status: &str,
+    attempts: i32,
+) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+         VALUES ('reattest_facts', $1, $2, $3, 3, CASE WHEN $2 = 'running' THEN now() END)
+         RETURNING id",
+    )
+    .bind(payload)
+    .bind(status)
+    .bind(attempts)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn waiting(pool: &PgPool, kb: Uuid, facts: &[Uuid]) -> anyhow::Result<i64> {
+    task(
+        pool,
+        serde_json::json!({ "kb_id": kb, "fact_ids": facts }),
+        "queued",
+        0,
+    )
+    .await
+}
+
+/// The facts of each task, sorted, or `None` when the task is gone
+async fn facts_of(pool: &PgPool, tasks: &[i64]) -> anyhow::Result<Vec<Option<Vec<Uuid>>>> {
+    let mut out = Vec::new();
+    for id in tasks {
+        let payload: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT payload FROM jobs WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+        out.push(match payload {
+            Some(p) => {
+                let mut facts: Vec<Uuid> = serde_json::from_value(p["fact_ids"].clone())?;
+                facts.sort();
+                Some(facts)
+            }
+            None => None,
+        });
+    }
+    Ok(out)
+}
+
+async fn clear_tasks(pool: &PgPool, kbs: &[Uuid]) -> anyhow::Result<()> {
+    let kbs: Vec<String> = kbs.iter().map(Uuid::to_string).collect();
+    sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = ANY($1)")
+        .bind(&kbs)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn base(pool: &PgPool, name: &str) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
+    sqlx::query("DELETE FROM organizations WHERE name = $1")
+        .bind(name)
+        .execute(pool)
+        .await?;
+    let (org, ws, kb, other_kb) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    sqlx::raw_sql(&format!(
+        "INSERT INTO organizations(id,name) VALUES ('{org}','{name}');
+         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','{name}');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','{name}'), ('{other_kb}','{ws}','{name}-other');"
+    ))
+    .execute(pool)
+    .await?;
+    Ok((org, kb, other_kb, ws))
+}
+
+/// Open statements about one entity, one per object
+async fn statements(pool: &PgPool, kb: Uuid, n: usize) -> anyhow::Result<Vec<Uuid>> {
+    let watch = Uuid::now_v7();
+    sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,'watch')")
+        .bind(watch)
+        .bind(kb)
+        .execute(pool)
+        .await?;
+    let mut out = Vec::new();
+    for i in 0..n {
+        let object = Uuid::now_v7();
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name) VALUES ($1,$2,$3)")
+            .bind(object)
+            .bind(kb)
+            .bind(format!("thing {i}"))
+            .execute(pool)
+            .await?;
+        let (fact, _) = graph::insert_open_statement(
+            pool,
+            kb,
+            watch,
+            &format!("relates {i}"),
+            FactObject::Entity(object),
+            None,
+            0.9,
+        )
+        .await?;
+        out.push(fact);
+    }
+    Ok(out)
+}
+
+#[tokio::test]
+async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, other_kb, _) = base(&pool, ORG).await?;
+
+    let run = async {
+        let f = statements(&pool, kb, 8).await?;
+        let (a, b, c, d, e, g, h, i) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        // an older task of another base that holds `d`
+        let other_base = waiting(&pool, other_kb, &[d]).await?;
+        let first = waiting(&pool, kb, &[a, b]).await?;
+        let second = waiting(&pool, kb, &[a, c]).await?;
+        let third = waiting(&pool, kb, &[b, c, d]).await?;
+        let fourth = waiting(&pool, kb, &[a]).await?;
+        // older tasks that must take over nothing, each with a newer waiting task beside it
+        let running = task(
+            &pool,
+            serde_json::json!({ "kb_id": kb, "fact_ids": [e] }),
+            "running",
+            0,
+        )
+        .await?;
+        let failed_once = task(
+            &pool,
+            serde_json::json!({ "kb_id": kb, "fact_ids": [g] }),
+            "queued",
+            1,
+        )
+        .await?;
+        let put_back = waiting(&pool, kb, &[h]).await?;
+        sqlx::query("UPDATE jobs SET last_error = 'it failed' WHERE id = $1")
+            .bind(put_back)
+            .execute(&pool)
+            .await?;
+        let inline = task(
+            &pool,
+            serde_json::json!({ "kb_id": kb, "fact_ids": [i], "inline": true }),
+            "queued",
+            0,
+        )
+        .await?;
+        let after_running = waiting(&pool, kb, &[e]).await?;
+        let after_failed = waiting(&pool, kb, &[g]).await?;
+        let after_put_back = waiting(&pool, kb, &[h]).await?;
+        let after_inline = waiting(&pool, kb, &[i]).await?;
+
+        let done = compact_waiting_reattests_of(&pool, kb).await?;
+        let tasks = [
+            first,
+            second,
+            third,
+            fourth,
+            running,
+            failed_once,
+            put_back,
+            inline,
+            other_base,
+            after_running,
+            after_failed,
+            after_put_back,
+            after_inline,
+        ];
+        let after = facts_of(&pool, &tasks).await?;
+        let again = compact_waiting_reattests_of(&pool, kb).await?;
+        let sorted = |mut v: Vec<Uuid>| {
+            v.sort();
+            Some(v)
+        };
+        let expected = vec![
+            sorted(vec![a, b]),
+            sorted(vec![c]),
+            sorted(vec![d]),
+            None,
+            sorted(vec![e]),
+            sorted(vec![g]),
+            sorted(vec![h]),
+            sorted(vec![i]),
+            sorted(vec![d]),
+            sorted(vec![e]),
+            sorted(vec![g]),
+            sorted(vec![h]),
+            sorted(vec![i]),
+        ];
+        anyhow::Ok((done, after, again, expected))
+    }
+    .await;
+
+    clear_tasks(&pool, &[kb, other_kb]).await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let (done, after, again, expected) = run?;
+    assert_eq!(after, expected);
+    assert_eq!(
+        done,
+        Compacted {
+            shrunk: 2,
+            removed: 1,
+            facts: 4
+        }
+    );
+    assert_eq!(again, Compacted::default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_typed_row_leaves_a_task_only_with_its_statement() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, other_kb, _) = base(&pool, &format!("{ORG}-typed")).await?;
+
+    let run = async {
+        let f = statements(&pool, kb, 2).await?;
+        let (statement, other) = (f[0], f[1]);
+        let (watch, market, sold_in): (Uuid, Uuid, Uuid) = (
+            sqlx::query_scalar("SELECT subject_id FROM facts WHERE id = $1")
+                .bind(statement)
+                .fetch_one(&pool)
+                .await?,
+            sqlx::query_scalar("SELECT object_id FROM facts WHERE id = $1")
+                .bind(statement)
+                .fetch_one(&pool)
+                .await?,
+            Uuid::now_v7(),
+        );
+        sqlx::query(
+            "INSERT INTO relation_types(id,kb_id,key,label,kind,temporal,description)
+             VALUES ($1,$2,'sold_in','sold in','relation','state','')",
+        )
+        .bind(sold_in)
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+        let row = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO facts (id, kb_id, subject_id, object_id, predicate_id, layer, from_statement_id)
+             VALUES ($1, $2, $3, $4, $5, 'typed', $6)",
+        )
+        .bind(row)
+        .bind(kb)
+        .bind(watch)
+        .bind(market)
+        .bind(sold_in)
+        .bind(statement)
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2)")
+            .bind(row)
+            .bind(statement)
+            .execute(&pool)
+            .await?;
+        let mut seen = Vec::new();
+        for (name, older) in [
+            ("older holds the statement alone", vec![statement]),
+            ("older holds the row alone", vec![row]),
+            ("older holds both and more", vec![row, statement, other]),
+        ] {
+            clear_tasks(&pool, &[kb]).await?;
+            let older_task = waiting(&pool, kb, &older).await?;
+            let newer_task = waiting(&pool, kb, &[row, statement]).await?;
+            compact_waiting_reattests_of(&pool, kb).await?;
+            seen.push((name, facts_of(&pool, &[older_task, newer_task]).await?));
+        }
+        let mut both = vec![row, statement];
+        both.sort();
+        let mut all = vec![row, statement, other];
+        all.sort();
+        anyhow::Ok((seen, both, all, statement, row))
+    }
+    .await;
+
+    clear_tasks(&pool, &[kb, other_kb]).await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let (seen, both, all, statement, row) = run?;
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "older holds the statement alone",
+                vec![Some(vec![statement]), Some(both.clone())]
+            ),
+            (
+                "older holds the row alone",
+                vec![Some(vec![row]), Some(both.clone())]
+            ),
+            ("older holds both and more", vec![Some(all), None]),
+        ]
+    );
+    Ok(())
+}

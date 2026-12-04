@@ -134,6 +134,7 @@ mod a_trimmed_description_is_not_stale;
 mod a_typed_fact_is_as_confirmed_as_its_statement;
 mod a_typed_row_is_attested_by_its_live_statements;
 mod a_viewer_never_sees_a_credential;
+mod a_waiting_backlog_keeps_each_fact_once;
 mod a_wide_embedding_is_ranked_at_full_precision;
 mod a_wrong_time_can_be_corrected;
 mod adopting_an_iri_adopts_the_shape;

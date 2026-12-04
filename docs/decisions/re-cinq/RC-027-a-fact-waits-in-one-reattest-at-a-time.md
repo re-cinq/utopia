@@ -55,7 +55,7 @@ what this delete or restore changed.
   concurrently and holds writes to `jobs` while it builds, so no task is queued or claimed during that
   time: 15 seconds in the lab for 18,000 waiting tasks of 281 facts each (374 MB). Rolling back means
   a forward migration that drops it.
-- Tasks that were queued before this change still each run once.
+- Tasks that were queued before this change still each run once, until RC-031 leaves each fact in one of them.
 - A recompute that tidies a timeline can rewrite a fact it did not recompute into a new row, and a
   task still waiting with the old id then misses the new row. That was possible before this change
   between any two tasks on one timeline; resolving rewritten ids before a recompute is a separate

@@ -1722,6 +1722,130 @@ async fn defer_reattest_tx(
     }))
 }
 
+/// The task kind that thins out the recompute tasks queued before RC-027 (RC-031); migration 9023 queues one
+pub const COMPACT_REATTEST_KIND: &str = "compact_reattest_facts";
+
+/// What [`compact_waiting_reattests`] did: tasks that lost facts, tasks removed because another task holds all of them, facts taken out
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Compacted {
+    pub shrunk: usize,
+    pub removed: usize,
+    pub facts: usize,
+}
+
+/// Leaves each fact in one waiting `reattest_facts` task (RC-031): the tasks queued before RC-027 each hold their facts, so a fact sits in
+/// many of them and every copy recomputes all of its evidence.
+///
+/// Every waiting, untried task is visited once, base by base and newest first, each in its own transaction. Its facts split into the groups of RC-027; a group
+/// leaves the task when an older waiting, untried task of the same base holds all of it, the same rule a delete or a restore applies when it
+/// queues. All the causes of a waiting task are committed before it was queued, and the older task reads the evidence when it runs, after this
+/// commit, so it covers them. The older task is held `FOR SHARE` until this commit, so no worker starts it in between; one being claimed right
+/// now is skipped (`SKIP LOCKED`) and the group stays. A task left without facts is removed. The chain ends at the oldest task holding a group:
+/// a task gives a group away only to an older one, and that one gives its own larger group (it holds the same links) only to one older still
+pub async fn compact_waiting_reattests(pool: &PgPool) -> AppResult<Compacted> {
+    let bases: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT payload->>'kb_id' FROM jobs
+          WHERE kind = 'reattest_facts' AND status = 'queued' AND payload->>'kb_id' IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut done = Compacted::default();
+    for base in bases {
+        let Ok(kb_id) = base.parse::<Uuid>() else {
+            continue;
+        };
+        let of_base = compact_waiting_reattests_of(pool, kb_id).await?;
+        done.shrunk += of_base.shrunk;
+        done.removed += of_base.removed;
+        done.facts += of_base.facts;
+    }
+    Ok(done)
+}
+
+/// [`compact_waiting_reattests`] for the waiting tasks of one base
+pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResult<Compacted> {
+    let tasks: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM jobs
+          WHERE kind = 'reattest_facts' AND status = 'queued' AND attempts = 0 AND last_error IS NULL AND NOT payload ? 'inline'
+            AND payload->>'kb_id' = $1
+          ORDER BY id DESC",
+    )
+    .bind(kb_id.to_string())
+    .fetch_all(pool)
+    .await?;
+    let mut done = Compacted::default();
+    for task in tasks {
+        let mut tx = pool.begin().await?;
+        let payload: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM jobs
+              WHERE id = $1 AND kind = 'reattest_facts' AND status = 'queued' AND attempts = 0 AND last_error IS NULL
+                AND NOT payload ? 'inline' AND payload->>'kb_id' = $2
+                FOR UPDATE SKIP LOCKED",
+        )
+        .bind(task)
+        .bind(kb_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(payload) = payload else {
+            continue;
+        };
+        let Ok(fact_ids) = serde_json::from_value::<Vec<Uuid>>(
+            payload.get("fact_ids").cloned().unwrap_or_default(),
+        ) else {
+            continue;
+        };
+        if fact_ids.is_empty() {
+            continue;
+        }
+        let groups = recompute_groups_tx(&mut tx, &fact_ids).await?;
+        let held: Vec<i64> = sqlx::query_scalar(
+            "SELECT g.ord
+               FROM jsonb_array_elements($2) WITH ORDINALITY AS g(ids, ord)
+              CROSS JOIN LATERAL (SELECT j.id FROM jobs j
+                                   WHERE j.kind = 'reattest_facts' AND j.status = 'queued' AND j.attempts = 0 AND j.last_error IS NULL
+                                     AND j.payload->>'kb_id' = $1 AND NOT j.payload ? 'inline'
+                                     AND j.payload->'fact_ids' @> g.ids AND j.id < $3
+                                   LIMIT 1
+                                     FOR SHARE OF j SKIP LOCKED) w",
+        )
+        .bind(kb_id.to_string())
+        .bind(serde_json::json!(groups))
+        .bind(task)
+        .fetch_all(&mut *tx)
+        .await?;
+        if held.is_empty() {
+            continue;
+        }
+        let held: std::collections::HashSet<usize> =
+            held.into_iter().map(|ord| ord as usize - 1).collect();
+        let kept: Vec<Uuid> = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !held.contains(i))
+            .flat_map(|(_, group)| group)
+            .collect();
+        done.facts += fact_ids.len() - kept.len();
+        if kept.is_empty() {
+            sqlx::query("DELETE FROM jobs WHERE id = $1")
+                .bind(task)
+                .execute(&mut *tx)
+                .await?;
+            done.removed += 1;
+        } else {
+            sqlx::query(
+                "UPDATE jobs SET payload = jsonb_set(payload, '{fact_ids}', $2), updated_at = now() WHERE id = $1",
+            )
+            .bind(task)
+            .bind(serde_json::json!(kept))
+            .execute(&mut *tx)
+            .await?;
+            done.shrunk += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok(done)
+}
+
 /// These facts split into groups that are left to a waiting task only as a whole (RC-027): a typed row (materialized or implied) together with
 /// the source statements among these facts that it follows, and the facts on one uniqueness timeline, joined across shared members. Every other
 /// fact is a group of its own
