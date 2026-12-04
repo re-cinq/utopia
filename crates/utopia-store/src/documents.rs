@@ -1357,6 +1357,11 @@ async fn delete_settling(
 ///   this batch; the caller has already locked the timeline;
 /// - **the rest** (written by people, or before this layering): the earliest document date among the remaining documents; if none of the remaining documents has a date,
 ///   the original value is kept — that date came from another source (written by a person)
+///
+/// Each step reads the evidence of its own kind only (RC-032): the open step the live open statements, the last step the live rows that
+/// follow no statement, each list read from `facts` first. Typed rows that follow statements are read from their sources and never from
+/// their evidence. Before, both steps read the evidence of every fact in the batch and dropped the other kinds afterwards, so each evidence
+/// row was read twice, and a following row's tens of thousands of rows twice for nothing
 async fn reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
@@ -1365,8 +1370,15 @@ async fn reattest_tx(
     if fact_ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "UPDATE facts f SET attested_from = w.at, attested_by = w.by
+    let open: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM facts WHERE id = ANY($1) AND layer = 'open' AND invalidated_at IS NULL",
+    )
+    .bind(fact_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !open.is_empty() {
+        sqlx::query(
+            "UPDATE facts f SET attested_from = w.at, attested_by = w.by
            FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id,
                         COALESCE(fe.attested_at, own.at) AS at,
                         CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END AS by
@@ -1381,13 +1393,25 @@ async fn reattest_tx(
                   ORDER BY fe.fact_id, COALESCE(fe.attested_at, own.at) NULLS LAST, fe.chunk_id) w
           WHERE f.id = w.fact_id AND f.layer = 'open' AND f.invalidated_at IS NULL
             AND (f.attested_from IS DISTINCT FROM w.at OR f.attested_by IS DISTINCT FROM w.by)",
+        )
+        .bind(&open)
+        .execute(&mut **tx)
+        .await?;
+    }
+    crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids)).await?;
+    // Read after the typed rows were synced to their sources
+    let own: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT f.id FROM facts f
+          WHERE f.id = ANY($1) AND f.layer <> 'open' AND f.invalidated_at IS NULL
+            AND NOT (f.implied
+                     OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))",
     )
     .bind(fact_ids)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids)).await?;
-    sqlx::query(
-        "UPDATE facts f SET attested_from = e.first
+    if !own.is_empty() {
+        sqlx::query(
+            "UPDATE facts f SET attested_from = e.first
            FROM (SELECT fe.fact_id, min(d.doc_time) AS first
                    FROM fact_evidence fe
                    JOIN documents d ON d.id = fe.document_id
@@ -1397,10 +1421,11 @@ async fn reattest_tx(
             AND NOT (f.implied
                      OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))
             AND f.attested_from IS DISTINCT FROM e.first",
-    )
-    .bind(fact_ids)
-    .execute(&mut **tx)
-    .await?;
+        )
+        .bind(&own)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 

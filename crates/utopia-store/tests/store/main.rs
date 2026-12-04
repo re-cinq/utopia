@@ -172,6 +172,7 @@ mod closing_an_unconfirmed_fact_clears_the_queue;
 mod concurrent_chunk_replacement;
 mod cross_kb_provenance_fails_closed;
 mod derived_facts_are_second_class;
+mod each_recompute_step_reads_its_own_kind;
 mod ended_when_unknown;
 mod evidence_is_read_by_document_through_an_index;
 mod evidence_stays_inside_its_base;
