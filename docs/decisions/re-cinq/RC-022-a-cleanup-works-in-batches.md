@@ -39,7 +39,8 @@ On the internal cluster on 2026-12-02 (re.66, after RC-020 and RC-021):
   is unchanged.
 - The `reattest_facts` task no longer runs a derivation itself: it queues one `materialize_inferences`
   run for the base unless one is already queued (RC-021 had it run one each, which a batch of 500
-  would have turned into 500 full runs). The derivation run at the end of the batch stays in the
+  would have turned into 500 full runs). Since RC-033 it queues one only when the recompute wrote
+  something or its delete voided facts. The derivation run at the end of the batch stays in the
   request, so a cleanup still retires what its documents concluded (#875).
 
 ## Consequences

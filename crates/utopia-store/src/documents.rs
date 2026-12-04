@@ -895,7 +895,7 @@ async fn queue_redated_tx(
     );
     moving.sort();
     moving.dedup();
-    defer_reattest_tx(tx, kb_id, &moving, false).await?;
+    defer_reattest_tx(tx, kb_id, &moving, false, false).await?;
     Ok(())
 }
 
@@ -1312,7 +1312,7 @@ async fn delete_settling(
     let chunk_ids: Vec<Uuid> = chunks.into_iter().map(|(c,)| c).collect();
     let fact_ids: Vec<Uuid> = facts.into_iter().map(|(f,)| f).collect();
     let moving = witnesses_that_can_move_tx(&mut tx, kb_id, id, &cited, &fact_ids).await?;
-    let reattest = defer_reattest_tx(&mut tx, kb_id, &moving, settle).await?;
+    let reattest = defer_reattest_tx(&mut tx, kb_id, &moving, settle, !fact_ids.is_empty()).await?;
     let deletion_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO document_deletions
@@ -1362,14 +1362,17 @@ async fn delete_settling(
 /// follow no statement, each list read from `facts` first. Typed rows that follow statements are read from their sources and never from
 /// their evidence. Before, both steps read the evidence of every fact in the batch and dropped the other kinds afterwards, so each evidence
 /// row was read twice, and a following row's tens of thousands of rows twice for nothing
+///
+/// Returns whether any witness was written (RC-033)
 async fn reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     fact_ids: &[Uuid],
-) -> AppResult<()> {
+) -> AppResult<bool> {
     if fact_ids.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut changed = false;
     let open: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM facts WHERE id = ANY($1) AND layer = 'open' AND invalidated_at IS NULL",
     )
@@ -1377,7 +1380,7 @@ async fn reattest_tx(
     .fetch_all(&mut **tx)
     .await?;
     if !open.is_empty() {
-        sqlx::query(
+        changed |= sqlx::query(
             "UPDATE facts f SET attested_from = w.at, attested_by = w.by
            FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id,
                         COALESCE(fe.attested_at, own.at) AS at,
@@ -1396,9 +1399,13 @@ async fn reattest_tx(
         )
         .bind(&open)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
     }
-    crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids)).await?;
+    changed |= !crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids))
+        .await?
+        .is_empty();
     // Read after the typed rows were synced to their sources
     let own: Vec<Uuid> = sqlx::query_scalar(
         "SELECT f.id FROM facts f
@@ -1410,7 +1417,7 @@ async fn reattest_tx(
     .fetch_all(&mut **tx)
     .await?;
     if !own.is_empty() {
-        sqlx::query(
+        changed |= sqlx::query(
             "UPDATE facts f SET attested_from = e.first
            FROM (SELECT fe.fact_id, min(d.doc_time) AS first
                    FROM fact_evidence fe
@@ -1424,9 +1431,11 @@ async fn reattest_tx(
         )
         .bind(&own)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// A fact, and the evidence chunk or the source statement that carries its witness
@@ -1698,11 +1707,15 @@ pub struct DeferredReattest {
 ///
 /// `inline`: the caller recomputes these facts itself after the commit ([`settle_reattest`]) and then removes the task. Such a task is marked and
 /// never takes over another delete's or push's facts: once its recompute has read the evidence, nothing would run them again
+///
+/// `derive`: this transaction voided or revived facts, so a derivation run is owed whether or not a witness moves (RC-033). The new task
+/// is marked with it, and is queued even when a waiting task took all the facts, so the mark is not lost
 async fn defer_reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     fact_ids: &[Uuid],
     inline: bool,
+    derive: bool,
 ) -> AppResult<Option<DeferredReattest>> {
     if fact_ids.is_empty() {
         return Ok(None);
@@ -1730,14 +1743,16 @@ async fn defer_reattest_tx(
         .filter(|(i, _)| !waiting.contains(i))
         .flat_map(|(_, group)| group)
         .collect();
-    let job_id = if fresh.is_empty() {
+    let job_id = if fresh.is_empty() && !derive {
         None
     } else {
-        let payload = if inline {
-            serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh, "inline": true })
-        } else {
-            serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh })
-        };
+        let mut payload = serde_json::json!({ "kb_id": kb_id, "fact_ids": fresh });
+        if inline {
+            payload["inline"] = true.into();
+        }
+        if derive {
+            payload["derive"] = true.into();
+        }
         Some(crate::jobs::enqueue_with_max_attempts_tx(tx, "reattest_facts", payload, 3).await?)
     };
     Ok(Some(DeferredReattest {
@@ -1956,7 +1971,9 @@ async fn compact_one(
         .flat_map(|(_, group)| group)
         .collect();
     done.facts += fact_ids.len() - kept.len();
-    if kept.is_empty() {
+    // A task marked as owing a derivation stays, without facts, so the mark is not lost (RC-033)
+    let owes = payload.get("derive").and_then(|v| v.as_bool()) == Some(true);
+    if kept.is_empty() && !owes {
         sqlx::query("DELETE FROM jobs WHERE id = $1")
             .bind(task)
             .execute(&mut *tx)
@@ -2059,15 +2076,42 @@ async fn settle_reattest(pool: &PgPool, deferred: Option<DeferredReattest>) -> A
 }
 
 /// Recomputes these facts' attestations from the evidence still present; their timelines are then put back in order (`reattest_facts` task, RC-010).
-/// Runs in its own transaction: first lock the timelines in a fixed order (the same order as delete), without touching the source row
-pub async fn reattest_facts(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> AppResult<()> {
+/// Runs in its own transaction: first lock the timelines in a fixed order (the same order as delete), without touching the source row.
+///
+/// Returns whether it wrote anything: a witness, or a row a timeline rewrote or sent to review (RC-033)
+pub async fn reattest_facts(pool: &PgPool, kb_id: Uuid, fact_ids: &[Uuid]) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let timelines = crate::temporal::timelines_of(&mut *tx, kb_id, fact_ids, None).await?;
     crate::temporal::lock_timelines(&mut tx, kb_id, &timelines).await?;
-    reattest_tx(&mut tx, kb_id, fact_ids).await?;
-    crate::temporal::tidy_timelines_tx(&mut tx, kb_id, &timelines).await?;
+    let moved = reattest_tx(&mut tx, kb_id, fact_ids).await?;
+    let tidied = crate::temporal::tidy_timelines_tx(&mut tx, kb_id, &timelines).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(moved || !tidied.corrected.is_empty() || tidied.conflicts > 0)
+}
+
+/// The `reattest_facts` task (RC-010): [`reattest_facts`], then one derivation run for the base, unless one is queued already (RC-022)
+/// or the base does not derive. The run is queued when the recompute wrote something, or when one is `owed`: the task's cause voided or
+/// revived facts, or this is a second attempt, whose first may have written and stopped before it queued. A recompute that wrote nothing and
+/// owes nothing leaves the derivations as they were and queues none (RC-033): on the internal cluster on 2026-12-04, 99 of 100 waiting
+/// recomputes changed nothing, and the run each one queued read the whole of `facts`, one after the other without a pause. Returns
+/// whether a run was queued
+pub async fn reattest_facts_task(
+    pool: &PgPool,
+    kb_id: Uuid,
+    fact_ids: &[Uuid],
+    owed: bool,
+) -> AppResult<bool> {
+    let wrote = reattest_facts(pool, kb_id, fact_ids).await?;
+    if !(wrote || owed) || !crate::kbs::get(pool, kb_id).await?.materialize_inferences {
+        return Ok(false);
+    }
+    Ok(crate::jobs::enqueue_unless_queued(
+        pool,
+        "materialize_inferences",
+        serde_json::json!({ "kb_id": kb_id }),
+    )
+    .await?
+    .is_some())
 }
 
 /// Locks the existing facts that reference this document, and their uniqueness timelines, then returns.
@@ -2253,7 +2297,7 @@ async fn restore_tx(
     } else {
         touched
     };
-    let reattest = defer_reattest_tx(tx, kb_id, &moving, inline).await?;
+    let reattest = defer_reattest_tx(tx, kb_id, &moving, inline, !revived.is_empty()).await?;
     sqlx::query("UPDATE document_deletions SET reverted_at = now() WHERE id = $1")
         .bind(deletion_id)
         .execute(&mut **tx)
