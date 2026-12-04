@@ -151,7 +151,14 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         .await?;
         let not_ids = task(
             &pool,
-            serde_json::json!({ "kb_id": kb, "fact_ids": ["not an id", a.to_string(), null] }),
+            serde_json::json!({ "kb_id": kb, "fact_ids": ["not an id", a.to_string()] }),
+            "queued",
+            0,
+        )
+        .await?;
+        let with_null = task(
+            &pool,
+            serde_json::json!({ "kb_id": kb, "fact_ids": [a.to_string(), null] }),
             "queued",
             0,
         )
@@ -212,7 +219,7 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         let unreadable: Vec<serde_json::Value> = sqlx::query_scalar(
             "SELECT payload->'fact_ids' FROM jobs WHERE id = ANY($1) ORDER BY id",
         )
-        .bind([no_list, not_ids])
+        .bind([no_list, not_ids, with_null])
         .fetch_all(&pool)
         .await?;
         let again = compact_waiting_reattests_of(&pool, kb).await?;
@@ -250,7 +257,8 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         unreadable,
         vec![
             serde_json::Value::Null,
-            serde_json::json!(["not an id", a.to_string(), null])
+            serde_json::json!(["not an id", a.to_string()]),
+            serde_json::json!([a.to_string(), null])
         ]
     );
     assert_eq!(after, expected);
