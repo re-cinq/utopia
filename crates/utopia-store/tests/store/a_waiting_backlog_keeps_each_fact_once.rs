@@ -3,6 +3,7 @@
 //! - A fact that an older waiting, untried task of the base holds leaves the newer task; the oldest task keeps it, and a task left without facts is removed;
 //! - a running task, a task that failed once, a task put back by hand, a task a direct delete settles itself (`inline`) and a task of another base take over nothing;
 //! - a typed row and the statement it follows leave a task only together, when one older task holds both;
+//! - the task a worker claims first (by `run_at`, then id) keeps the fact; a task being claimed right now takes over nothing;
 //! - a second pass changes nothing.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
@@ -324,6 +325,57 @@ async fn a_typed_row_leaves_a_task_only_with_its_statement() -> anyhow::Result<(
             ),
             ("older holds both and more", vec![Some(all), None]),
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_task_claimed_first_keeps_the_fact_and_a_task_being_claimed_takes_none(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, other_kb, _) = base(&pool, &format!("{ORG}-order")).await?;
+
+    let run = async {
+        let f = statements(&pool, kb, 2).await?;
+        let (k, m) = (f[0], f[1]);
+        // queued later but due earlier: a worker claims it first
+        let queued_first = waiting(&pool, kb, &[k]).await?;
+        let due_first = waiting(&pool, kb, &[k]).await?;
+        sqlx::query("UPDATE jobs SET run_at = now() - interval '1 hour' WHERE id = $1")
+            .bind(due_first)
+            .execute(&pool)
+            .await?;
+        // a first holder that a worker is claiming right now
+        let being_claimed = waiting(&pool, kb, &[m]).await?;
+        let after_it = waiting(&pool, kb, &[m]).await?;
+        let mut claim = pool.begin().await?;
+        sqlx::query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE")
+            .bind(being_claimed)
+            .execute(&mut *claim)
+            .await?;
+        compact_waiting_reattests_of(&pool, kb).await?;
+        claim.rollback().await?;
+        anyhow::Ok((
+            facts_of(&pool, &[queued_first, due_first, being_claimed, after_it]).await?,
+            k,
+            m,
+        ))
+    }
+    .await;
+
+    clear_tasks(&pool, &[kb, other_kb]).await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let (after, k, m) = run?;
+    assert_eq!(
+        after,
+        vec![None, Some(vec![k]), Some(vec![m]), Some(vec![m])]
     );
     Ok(())
 }

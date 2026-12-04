@@ -6,9 +6,10 @@
 -- migration changes no task itself and writes no table besides this one row.
 --
 -- Its run time is set before every waiting task, so a worker of its lane takes it next. Queued only when
--- a `reattest_facts` task waits, and not again while one waits or runs.
+-- a `reattest_facts` task waits, and only once: a second run of this file queues nothing while any
+-- `compact_reattest_facts` row is left (a later run of the task would change nothing anyway).
 INSERT INTO jobs (kind, payload, max_attempts, run_at)
 SELECT 'compact_reattest_facts', '{}'::jsonb, 3,
        LEAST(now(), (SELECT min(run_at) FROM jobs WHERE status = 'queued')) - interval '1 second'
  WHERE EXISTS (SELECT 1 FROM jobs WHERE kind = 'reattest_facts' AND status = 'queued')
-   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'compact_reattest_facts' AND status IN ('queued', 'running'));
+   AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = 'compact_reattest_facts');
