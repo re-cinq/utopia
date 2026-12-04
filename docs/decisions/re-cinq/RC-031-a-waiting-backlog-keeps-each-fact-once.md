@@ -32,6 +32,9 @@ per hour however many tasks ran at once, so the backlog would have taken about t
 - A task left without facts is removed. A task skipped because another transaction held it is tried once
   more at the end.
 - A group only moves to a task claimed earlier, so it ends in the earliest waiting task that holds it.
+- A task whose fact list is not a list of ids (a worker would fail on it) is left alone and takes no
+  group over. A base whose pass fails is logged and the next base runs, so the task itself does not
+  fail: a retry would be due only after the backlog it is meant to thin.
 - Migration 9023 queues the task once. Its run time is set before every waiting task, so a worker of
   its lane takes it next. A second run of the file finds 9023 recorded and queues nothing.
 
@@ -43,13 +46,18 @@ per hour however many tasks ran at once, so the backlog would have taken about t
 - A fact now waits in the earliest waiting task that held it. No recompute is delayed.
 - The task reads every waiting fact list once to take its notes (one row per fact and task, 4.8 million
   on the internal cluster, in a temporary table), then the groups of each waiting task and one index
-  lookup per group. In the lab, 20,000 tasks with 4.6 million entries took about ten minutes. It takes one
+  lookup per group. In the lab, 20,000 tasks with 4.6 million entries took 139 seconds and left 2.1 million. It takes one
   lane-2 worker slot while it runs and locks one task, and the holders it hands groups to, at a time.
 - `CURRENT_SCHEMA_VERSION` 137. The migration inserts one row into `jobs` and nothing else. Once it ran,
   an image without 9023 no longer starts against the database (RE-CINQ.md), so a rollback is a new
   build that keeps 9023, and the compaction cannot be undone: removed copies are not restored. Nothing
   is lost by that; a fact that has to be recomputed again is queued again by the next delete or restore.
 - Tasks that a worker claimed while the compaction ran keep their facts, as before.
+- Two tasks with the same `run_at` count in id order here, while a worker's claim does not order by id.
+  The fact can then run with the other of the two, at the same due time.
+- The migration guard knows 9023 and its own task. A copy of it under another number that ran on a
+  database without a backlog leaves no trace, and 9023 would then queue the compaction once more; that
+  run finds nothing to change.
 - Groups that overlap across tasks without one task holding all of them (a typed row with a different
   statement in each task) stay where they are, as in RC-027. The facts that weigh most on the internal
   cluster are typed rows of their own, with no statement and no timeline.

@@ -1725,12 +1725,15 @@ async fn defer_reattest_tx(
 /// The task kind that thins out the recompute tasks queued before RC-027 (RC-031); migration 9023 queues one
 pub const COMPACT_REATTEST_KIND: &str = "compact_reattest_facts";
 
-/// What [`compact_waiting_reattests`] did: tasks that lost facts, tasks removed because another task holds all of them, facts taken out
+/// What [`compact_waiting_reattests`] did: tasks that lost facts, tasks removed because another task holds all of them, facts taken out,
+/// bases whose pass failed
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Compacted {
     pub shrunk: usize,
     pub removed: usize,
     pub facts: usize,
+    /// Bases left as they were because their pass failed (logged)
+    pub failed_bases: usize,
 }
 
 /// Leaves each fact in one waiting `reattest_facts` task (RC-031): the tasks queued before RC-027 each hold their facts, so a fact sits in
@@ -1742,7 +1745,9 @@ pub struct Compacted {
 /// waits untried and holds all of the group: the first such task in claim order takes it, held `FOR SHARE` until this commit as in RC-027,
 /// so no worker starts it in between and it reads the evidence after every cause of the visited task (one being claimed right now is
 /// skipped and the next one is tried). A task left without facts is removed; a task skipped because another transaction held it is tried
-/// once more at the end. A group only moves to a task claimed earlier, so it ends in the earliest waiting task that holds it
+/// once more at the end. A group only moves to a task claimed earlier, so it ends in the earliest waiting task that holds it. A fact list
+/// that is not a list of ids is left alone and takes nothing over (a worker would fail on it), and a base whose pass fails is logged and
+/// the next one runs
 pub async fn compact_waiting_reattests(pool: &PgPool) -> AppResult<Compacted> {
     let bases: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT payload->>'kb_id' FROM jobs
@@ -1755,10 +1760,18 @@ pub async fn compact_waiting_reattests(pool: &PgPool) -> AppResult<Compacted> {
         let Ok(kb_id) = base.parse::<Uuid>() else {
             continue;
         };
-        let of_base = compact_waiting_reattests_of(pool, kb_id).await?;
-        done.shrunk += of_base.shrunk;
-        done.removed += of_base.removed;
-        done.facts += of_base.facts;
+        // One base that fails leaves the others to run: a retry of the whole task would be due only after the backlog it is meant to thin
+        match compact_waiting_reattests_of(pool, kb_id).await {
+            Ok(of_base) => {
+                done.shrunk += of_base.shrunk;
+                done.removed += of_base.removed;
+                done.facts += of_base.facts;
+            }
+            Err(error) => {
+                tracing::warn!(%kb_id, %error, "waiting reattest tasks of this base not compacted");
+                done.failed_bases += 1;
+            }
+        }
     }
     Ok(done)
 }
@@ -1794,8 +1807,13 @@ pub async fn compact_waiting_reattests_of(pool: &PgPool, kb_id: Uuid) -> AppResu
     sqlx::query(concat!(
         "INSERT INTO reattest_holders (fact, run_at, task)
          SELECT DISTINCT t.id::uuid, j.run_at, j.id
-           FROM jobs j CROSS JOIN LATERAL jsonb_array_elements_text(j.payload->'fact_ids') AS t(id)
-          WHERE ",
+           FROM jobs j
+          CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(j.payload->'fact_ids') = 'array'
+                                                           THEN j.payload->'fact_ids' ELSE '[]' END) AS t(id)
+          WHERE jsonb_typeof(j.payload->'fact_ids') = 'array'
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(j.payload->'fact_ids') = 'array'
+                                                                    THEN j.payload->'fact_ids' ELSE '[]' END) AS e(id)
+                             WHERE e.id !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND ",
         compactable!(),
         ""
     ))

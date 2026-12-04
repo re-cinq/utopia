@@ -598,6 +598,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 shrunk = done.shrunk,
                 removed = done.removed,
                 facts = done.facts,
+                failed_bases = done.failed_bases,
                 "waiting reattest tasks compacted"
             );
             Ok(())

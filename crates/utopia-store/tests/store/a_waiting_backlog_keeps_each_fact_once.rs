@@ -4,6 +4,7 @@
 //! - a running task, a task that failed once, a task put back by hand, a task a direct delete settles itself (`inline`) and a task of another base take over nothing;
 //! - a typed row and the statement it follows leave a task only together, when one older task holds both;
 //! - the task a worker claims first (by `run_at`, then id) keeps the fact; a task being claimed right now takes over nothing, and the next waiting task takes its place;
+//! - a task whose fact list is not a list of ids is left alone, takes over nothing and stops nothing;
 //! - a second pass changes nothing.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
@@ -140,6 +141,21 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         let (a, b, c, d, e, g, h, i) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
         // an older task of another base that holds `d`
         let other_base = waiting(&pool, other_kb, &[d]).await?;
+        // older tasks whose fact list a worker could not read: left alone, and they stop nothing
+        let no_list = task(
+            &pool,
+            serde_json::json!({ "kb_id": kb, "fact_ids": null }),
+            "queued",
+            0,
+        )
+        .await?;
+        let not_ids = task(
+            &pool,
+            serde_json::json!({ "kb_id": kb, "fact_ids": ["not an id", a.to_string()] }),
+            "queued",
+            0,
+        )
+        .await?;
         let first = waiting(&pool, kb, &[a, b]).await?;
         let second = waiting(&pool, kb, &[a, c]).await?;
         let third = waiting(&pool, kb, &[b, c, d]).await?;
@@ -193,6 +209,12 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
             after_inline,
         ];
         let after = facts_of(&pool, &tasks).await?;
+        let unreadable: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload->'fact_ids' FROM jobs WHERE id = ANY($1) ORDER BY id",
+        )
+        .bind([no_list, not_ids])
+        .fetch_all(&pool)
+        .await?;
         let again = compact_waiting_reattests_of(&pool, kb).await?;
         let sorted = |mut v: Vec<Uuid>| {
             v.sort();
@@ -213,7 +235,7 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
             sorted(vec![h]),
             sorted(vec![i]),
         ];
-        anyhow::Ok((done, after, again, expected))
+        anyhow::Ok((done, after, again, expected, unreadable, a))
     }
     .await;
 
@@ -223,14 +245,22 @@ async fn a_fact_stays_only_in_the_oldest_waiting_task() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
     pool.close().await;
-    let (done, after, again, expected) = run?;
+    let (done, after, again, expected, unreadable, a) = run?;
+    assert_eq!(
+        unreadable,
+        vec![
+            serde_json::Value::Null,
+            serde_json::json!(["not an id", a.to_string()])
+        ]
+    );
     assert_eq!(after, expected);
     assert_eq!(
         done,
         Compacted {
             shrunk: 2,
             removed: 1,
-            facts: 4
+            facts: 4,
+            failed_bases: 0
         }
     );
     assert_eq!(again, Compacted::default());
