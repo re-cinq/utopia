@@ -7,7 +7,8 @@
 Lore traces which tests cover a file through the code graph, then reads the mirrored test items of
 every covering test file back by their external id:
 `GET /kbs/{kb}/sources/{source}/documents/by-external-id`. For one source file that is hundreds to
-thousands of reads, sent at the same time.
+thousands of reads; Lore keeps at most 8 of one trace call in flight, and several trace calls and
+other Lore reads can run at once.
 
 That route queried through the main pool, which background work holds: extraction, reattestation and
 source syncs. On the internal cluster on 2026-12-07 (re.77) Lore's 10 s limit for a trace read was
@@ -26,8 +27,8 @@ connections, at least one.** ([validated by reads_by_external_id_get_half_of_the
 wait for a connection.** ([validated by reading_back_by_external_id_answers_503_while_every_slot_is_taken](crates/utopia-server/src/api/sources_statements_tests.rs#L1017))
 
 A read can hold its connection for a while: it locks the document row, waits if a writer holds
-it, and reads the original from storage before it commits. Without the slots, hundreds of reads
-from one trace could take every interactive connection, and graph, chat and MCP reads would fail
+it, and reads the original from storage before it commits. Without the slots, the reads of one or
+two trace calls could take every interactive connection, and graph, chat and MCP reads would fail
 after the 10 s connection wait although the main pool was free.
 
 ## Consequences
