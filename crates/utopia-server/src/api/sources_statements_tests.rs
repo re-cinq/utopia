@@ -965,3 +965,48 @@ async fn an_identity_tombstoned_while_the_read_waits_for_its_row_reads_back_as_4
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     f.cleanup().await
 }
+
+/// The read back queries through the interactive pool: with every interactive connection held it answers 500,
+/// and once they are free it serves the document, while the main pool stays free throughout
+#[tokio::test]
+async fn reading_back_by_external_id_waits_on_the_interactive_pool() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let (status, body) = f
+        .push(
+            f.source,
+            &f.token,
+            &observation("08:14:03", "kitchen table"),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = f.read_token(None).await?;
+    let url = utopia_store::test_db::url().expect("the fixture ran, so the URL is set");
+    let interactive = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_millis(400))
+        .connect(&url)
+        .await?;
+    let cfg = utopia_core::config::AppConfig {
+        data_dir: f._dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let app = super::super::router(
+        f.state.clone().with_interactive_pool(interactive.clone()),
+        &cfg,
+    );
+
+    let held = (interactive.acquire().await?, interactive.acquire().await?);
+    let (while_held, body) = read_back(app.clone(), f.kb, f.source, &token, "obs-000412").await?;
+    assert_eq!(while_held, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    drop(held);
+    let (once_free, body) = read_back(app, f.kb, f.source, &token, "obs-000412").await?;
+    assert_eq!(
+        (once_free, &body["external_id"]),
+        (StatusCode::OK, &json!("obs-000412")),
+        "{body}"
+    );
+    interactive.close().await;
+    f.cleanup().await
+}

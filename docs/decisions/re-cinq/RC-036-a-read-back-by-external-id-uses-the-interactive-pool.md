@@ -1,0 +1,31 @@
+# RC-036 · A read back by external id uses the interactive pool
+
+> re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+
+## Context
+
+Lore traces which tests cover a file through the code graph, then reads the mirrored test items of
+every covering test file back by their external id:
+`GET /kbs/{kb}/sources/{source}/documents/by-external-id`. For one source file that is hundreds to
+thousands of reads, sent at the same time.
+
+That route queried through the main pool, which background work holds: extraction, reattestation and
+source syncs. On the internal cluster on 2026-12-07 (re.77) Lore's 10 s limit for a trace read was
+missed on every manual `testsCovering` read, and no statement serving those reads ran for longer than
+1 s in that window. The reads waited for a connection; they did not run slowly.
+
+## Decision
+
+**The route runs its queries on the interactive pool: the base and source lookups, the document
+lookup, the locked read of the retained original and its version list.** ([validated by reading_back_by_external_id_waits_on_the_interactive_pool](crates/utopia-server/src/api/sources_statements_tests.rs#L972))
+
+## Consequences
+
+- These reads no longer queue behind background work, and they run without JIT and under the
+  interactive statement timeout (RC-034).
+- They share the interactive pool with the graph routes, chat and MCP tool calls. That pool is a
+  quarter of the main pool: 8 connections with the default of 32. Lore's reads for one file now queue
+  on those 8.
+- Authentication still runs on the main pool. Each request with a personal token updates that
+  token's `last_used_at`, so many parallel requests with one token also wait on that row's lock.
+  That is a separate change.

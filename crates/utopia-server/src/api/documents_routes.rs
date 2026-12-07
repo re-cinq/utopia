@@ -221,12 +221,16 @@ pub struct ExternalIdQuery {
 /// credential here, so a leaked key stays push-only (0052). A document in the
 /// trash, a tombstoned identity and one never pushed are all 404, and purge
 /// erases the identity, so a purged one is 404 too.
+///
+/// Its queries run on the interactive pool (RC-036): Lore reads one document
+/// per mirrored test while it traces, and background work holds the main pool.
 pub async fn by_external_id(
     State(state): State<AppState>,
     reader: SessionOrToken,
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<ExternalIdQuery>,
 ) -> ApiResult<Response> {
+    let state = state.for_interactive_reads();
     require_reader_kb(&state, &reader, kb_id).await?;
     let source = super::sources_routes::source_in_kb(&state, kb_id, source_id).await?;
     if !crate::pushed_keys::is_push_kind(&source.kind) {
