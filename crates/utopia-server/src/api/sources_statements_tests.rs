@@ -1011,10 +1011,10 @@ async fn reading_back_by_external_id_waits_on_the_interactive_pool() -> anyhow::
     f.cleanup().await
 }
 
-/// While every slot for reads by external id is taken, a read back waits instead of taking an interactive connection,
-/// and it is served once a slot is free
+/// While every slot for reads by external id is taken, a read back answers 503 with Retry-After once its wait is over,
+/// instead of taking an interactive connection; with a slot free it is served
 #[tokio::test]
-async fn reading_back_by_external_id_waits_for_a_free_slot() -> anyhow::Result<()> {
+async fn reading_back_by_external_id_answers_503_while_every_slot_is_taken() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
@@ -1027,15 +1027,41 @@ async fn reading_back_by_external_id_waits_for_a_free_slot() -> anyhow::Result<(
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     let token = f.read_token(None).await?;
-    let slots = f.state.reads_by_external_id.clone();
-    let all = slots.available_permits() as u32;
-    let taken = slots.clone().acquire_many_owned(all).await?;
-    let (app, kb, source) = (f.app.clone(), f.kb, f.source);
-    let read = tokio::spawn(async move { read_back(app, kb, source, &token, "obs-000412").await });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let waited = !read.is_finished();
+    let mut state = f.state.clone();
+    state.reads_by_external_id.wait = std::time::Duration::from_millis(200);
+    let slots = state.reads_by_external_id.slots.clone();
+    let cfg = utopia_core::config::AppConfig {
+        data_dir: f._dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let app = super::super::router(state, &cfg);
+
+    let taken = slots
+        .clone()
+        .acquire_many_owned(slots.available_permits() as u32)
+        .await?;
+    let path = format!(
+        "/api/v1/kbs/{}/sources/{}/documents/by-external-id?external_id=obs-000412",
+        f.kb, f.source
+    );
+    let busy = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let retry_after = busy.headers().get("retry-after").cloned();
+    assert_eq!(
+        (
+            busy.status(),
+            retry_after.as_ref().map(|v| v.to_str().unwrap_or(""))
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
+    );
     drop(taken);
-    let (status, body) = read.await??;
-    assert_eq!((waited, status), (true, StatusCode::OK), "{body}");
+    let (status, body) = read_back(app, f.kb, f.source, &token, "obs-000412").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
     f.cleanup().await
 }

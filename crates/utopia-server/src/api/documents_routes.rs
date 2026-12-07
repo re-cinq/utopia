@@ -225,19 +225,25 @@ pub struct ExternalIdQuery {
 /// Its queries run on the interactive pool (RC-036): Lore reads one document
 /// per mirrored test while it traces, and background work holds the main pool.
 /// A read first takes one of `reads_by_external_id`'s slots, so these reads
-/// never hold more than half of the interactive pool.
+/// never hold more than half of the interactive pool; one that gets no slot in
+/// time answers 503 with Retry-After.
 pub async fn by_external_id(
     State(state): State<AppState>,
     reader: SessionOrToken,
     Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<ExternalIdQuery>,
 ) -> ApiResult<Response> {
-    let _slot = state
-        .reads_by_external_id
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(anyhow::Error::from)?;
+    let slots = &state.reads_by_external_id;
+    let Ok(slot) = tokio::time::timeout(slots.wait, slots.slots.clone().acquire_owned()).await
+    else {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({ "error": "Too many reads by external id at once; retry shortly" })),
+        )
+            .into_response());
+    };
+    let _slot = slot.map_err(anyhow::Error::from)?;
     let state = state.for_interactive_reads();
     require_reader_kb(&state, &reader, kb_id).await?;
     let source = super::sources_routes::source_in_kb(&state, kb_id, source_id).await?;

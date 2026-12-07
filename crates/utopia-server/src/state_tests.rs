@@ -51,15 +51,15 @@ async fn interactive_reads_use_the_interactive_pool_and_leave_the_main_pool() ->
 #[tokio::test]
 async fn reads_by_external_id_get_half_of_the_interactive_pool() -> anyhow::Result<()> {
     let state = state_over(lazy_pool(MAIN_SIZE))?;
-    let alone = state.reads_by_external_id.available_permits();
+    let alone = state.reads_by_external_id.slots.available_permits();
     let state = state.with_interactive_pool(lazy_pool(8));
-    let beside = state.reads_by_external_id.available_permits();
+    let beside = state.reads_by_external_id.slots.available_permits();
     let small = state.with_interactive_pool(lazy_pool(1));
     assert_eq!(
         [
             alone,
             beside,
-            small.reads_by_external_id.available_permits()
+            small.reads_by_external_id.slots.available_permits()
         ],
         [1, 4, 1]
     );

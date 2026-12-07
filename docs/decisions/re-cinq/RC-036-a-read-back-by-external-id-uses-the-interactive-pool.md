@@ -20,7 +20,10 @@ missed on every manual `testsCovering` read, and no statement serving those read
 lookup, the locked read of the retained original and its version list.** ([validated by reading_back_by_external_id_waits_on_the_interactive_pool](crates/utopia-server/src/api/sources_statements_tests.rs#L972))
 
 **Before its first query a read takes a slot, and there are half as many slots as interactive
-connections, at least one.** ([validated by reading_back_by_external_id_waits_for_a_free_slot](crates/utopia-server/src/api/sources_statements_tests.rs#L1017), [validated by reads_by_external_id_get_half_of_the_interactive_pool](crates/utopia-server/src/state_tests.rs#L52))
+connections, at least one.** ([validated by reads_by_external_id_get_half_of_the_interactive_pool](crates/utopia-server/src/state_tests.rs#L52))
+
+**A read that gets no slot within 10 s answers 503 with `Retry-After: 1`, as long as the pool's own
+wait for a connection.** ([validated by reading_back_by_external_id_answers_503_while_every_slot_is_taken](crates/utopia-server/src/api/sources_statements_tests.rs#L1017))
 
 A read can hold its connection for a while: it locks the document row, waits if a writer holds
 it, and reads the original from storage before it commits. Without the slots, hundreds of reads

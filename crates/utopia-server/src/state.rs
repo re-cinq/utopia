@@ -24,7 +24,7 @@ pub struct AppState {
     pub interactive_pool: PgPool,
     /// Reads back by external id take a slot here before they query: Lore sends hundreds at once while it traces,
     /// and they may hold only half of the interactive pool, so graph, chat and MCP reads still get a connection (RC-036)
-    pub reads_by_external_id: Arc<tokio::sync::Semaphore>,
+    pub reads_by_external_id: ReadSlots,
     pub jwt_secret: String,
     pub search: Arc<SearchIndex>,
     /// In-memory index of the Charter (built-in documents): used by the chat's search_docs tool
@@ -55,8 +55,20 @@ pub struct AppState {
     pub jobs: Option<crate::telemetry::JobMetrics>,
 }
 
+/// Slots a kind of read takes before it queries, and how long it waits for one.
+#[derive(Clone)]
+pub struct ReadSlots {
+    pub slots: Arc<tokio::sync::Semaphore>,
+    /// Past this a read answers 503 with Retry-After, as long as the pool's own wait for a connection
+    pub wait: std::time::Duration,
+}
+
+impl ReadSlots {
+    pub const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+}
+
 /// Half of the pool's connections, at least one.
-fn slots_for_reads_by_external_id(pool: &PgPool) -> Arc<tokio::sync::Semaphore> {
+fn half_of(pool: &PgPool) -> Arc<tokio::sync::Semaphore> {
     let half = (pool.options().get_max_connections() / 2).max(1);
     Arc::new(tokio::sync::Semaphore::new(half as usize))
 }
@@ -64,7 +76,10 @@ fn slots_for_reads_by_external_id(pool: &PgPool) -> Arc<tokio::sync::Semaphore> 
 impl AppState {
     pub fn with_interactive_pool(self, pool: PgPool) -> Self {
         Self {
-            reads_by_external_id: slots_for_reads_by_external_id(&pool),
+            reads_by_external_id: ReadSlots {
+                slots: half_of(&pool),
+                ..self.reads_by_external_id
+            },
             interactive_pool: pool,
             ..self
         }
@@ -89,7 +104,10 @@ impl AppState {
         let data_dir = PathBuf::from(&cfg.data_dir);
         let blob = Arc::new(crate::blob::LocalBlobStore::new(data_dir.join("files")));
         Self {
-            reads_by_external_id: slots_for_reads_by_external_id(&pool),
+            reads_by_external_id: ReadSlots {
+                slots: half_of(&pool),
+                wait: ReadSlots::WAIT,
+            },
             interactive_pool: pool.clone(),
             pool,
             jwt_secret,
