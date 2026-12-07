@@ -22,6 +22,9 @@ pub struct AppState {
     pub pool: PgPool,
     /// Chat/MCP tool calls and graph reads run here, so they can never hold more than its size of the main pool
     pub interactive_pool: PgPool,
+    /// Reads back by external id take a slot here before they query: Lore sends hundreds at once while it traces,
+    /// and they may hold only half of the interactive pool, so graph, chat and MCP reads still get a connection (RC-036)
+    pub reads_by_external_id: Arc<tokio::sync::Semaphore>,
     pub jwt_secret: String,
     pub search: Arc<SearchIndex>,
     /// In-memory index of the Charter (built-in documents): used by the chat's search_docs tool
@@ -52,9 +55,16 @@ pub struct AppState {
     pub jobs: Option<crate::telemetry::JobMetrics>,
 }
 
+/// Half of the pool's connections, at least one.
+fn slots_for_reads_by_external_id(pool: &PgPool) -> Arc<tokio::sync::Semaphore> {
+    let half = (pool.options().get_max_connections() / 2).max(1);
+    Arc::new(tokio::sync::Semaphore::new(half as usize))
+}
+
 impl AppState {
     pub fn with_interactive_pool(self, pool: PgPool) -> Self {
         Self {
+            reads_by_external_id: slots_for_reads_by_external_id(&pool),
             interactive_pool: pool,
             ..self
         }
@@ -79,6 +89,7 @@ impl AppState {
         let data_dir = PathBuf::from(&cfg.data_dir);
         let blob = Arc::new(crate::blob::LocalBlobStore::new(data_dir.join("files")));
         Self {
+            reads_by_external_id: slots_for_reads_by_external_id(&pool),
             interactive_pool: pool.clone(),
             pool,
             jwt_secret,

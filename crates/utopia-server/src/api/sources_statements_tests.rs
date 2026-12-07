@@ -1010,3 +1010,32 @@ async fn reading_back_by_external_id_waits_on_the_interactive_pool() -> anyhow::
     interactive.close().await;
     f.cleanup().await
 }
+
+/// While every slot for reads by external id is taken, a read back waits instead of taking an interactive connection,
+/// and it is served once a slot is free
+#[tokio::test]
+async fn reading_back_by_external_id_waits_for_a_free_slot() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let (status, body) = f
+        .push(
+            f.source,
+            &f.token,
+            &observation("08:14:03", "kitchen table"),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = f.read_token(None).await?;
+    let slots = f.state.reads_by_external_id.clone();
+    let all = slots.available_permits() as u32;
+    let taken = slots.clone().acquire_many_owned(all).await?;
+    let (app, kb, source) = (f.app.clone(), f.kb, f.source);
+    let read = tokio::spawn(async move { read_back(app, kb, source, &token, "obs-000412").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let waited = !read.is_finished();
+    drop(taken);
+    let (status, body) = read.await??;
+    assert_eq!((waited, status), (true, StatusCode::OK), "{body}");
+    f.cleanup().await
+}

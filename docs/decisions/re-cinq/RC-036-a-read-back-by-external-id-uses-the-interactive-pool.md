@@ -19,13 +19,21 @@ missed on every manual `testsCovering` read, and no statement serving those read
 **The route runs its queries on the interactive pool: the base and source lookups, the document
 lookup, the locked read of the retained original and its version list.** ([validated by reading_back_by_external_id_waits_on_the_interactive_pool](crates/utopia-server/src/api/sources_statements_tests.rs#L972))
 
+**Before its first query a read takes a slot, and there are half as many slots as interactive
+connections, at least one.** ([validated by reading_back_by_external_id_waits_for_a_free_slot](crates/utopia-server/src/api/sources_statements_tests.rs#L1017), [validated by reads_by_external_id_get_half_of_the_interactive_pool](crates/utopia-server/src/state_tests.rs#L52))
+
+A read can hold its connection for a while: it locks the document row, waits if a writer holds
+it, and reads the original from storage before it commits. Without the slots, hundreds of reads
+from one trace could take every interactive connection, and graph, chat and MCP reads would fail
+after the 10 s connection wait although the main pool was free.
+
 ## Consequences
 
 - These reads no longer queue behind background work, and they run without JIT and under the
   interactive statement timeout (RC-034).
-- They share the interactive pool with the graph routes, chat and MCP tool calls. That pool is a
-  quarter of the main pool: 8 connections with the default of 32. Lore's reads for one file now queue
-  on those 8.
+- The interactive pool is a quarter of the main pool: 8 connections with the default of 32, so
+  4 reads by external id run at a time and the rest wait for a slot. Lore's reads for one file now
+  queue on those 4.
 - Authentication still runs on the main pool. Each request with a personal token updates that
   token's `last_used_at`, so many parallel requests with one token also wait on that row's lock.
   That is a separate change.
