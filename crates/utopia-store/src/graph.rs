@@ -2131,21 +2131,36 @@ pub async fn same_name_peers(
     entity_id: Uuid,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<Vec<GraphNode>> {
-    let visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3));
-    sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND {visible} AND e.id <> $2
+    sqlx::query_as(&same_name_peers_sql(as_of.is_some()))
+        .bind(kb_id)
+        .bind(entity_id)
+        .bind(as_of)
+        .fetch_all(pool)
+        .await
+        .map_err(Into::into)
+}
+
+/// The query of [`same_name_peers`]; `$3` is the replay moment when `replay`.
+///
+/// The name index `entities_kb_name_idx` holds only entities that have not been merged. Without replay that is the same as
+/// `visible`, so the condition is named and the lookup goes through the index; without it the planner read every entity of the
+/// store on each entity detail (RC-035). During replay an entity merged away later was still there, so that branch cannot name it
+fn same_name_peers_sql(replay: bool) -> String {
+    let at = replay.then_some(3);
+    let visible = crate::record_axis::entity_visible_at("e", at);
+    let unmerged = if replay {
+        ""
+    } else {
+        " AND e.merged_into IS NULL"
+    };
+    format!(
+        "{} WHERE e.kb_id = $1 AND {visible}{unmerged} AND e.id <> $2
            AND lower(e.canonical_name) = (SELECT lower(canonical_name) FROM entities WHERE id = $2)
          ORDER BY degree DESC LIMIT 10",
         // Degree also rewinds to who held the facts at the time: a merge moves facts onto the target, and filtering on the record axis alone, without rewinding subject and object,
         // would show 0 for the merged-away one even before the merge (inconsistent with the canvas and the panel)
-        node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(entity_id)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await
-    .map_err(Into::into)
+        node_sql(at, at),
+    )
 }
 
 /// Low-confidence live facts (the review page).
@@ -2859,3 +2874,7 @@ mod search_plan_tests;
 #[cfg(test)]
 #[path = "graph_overview_plan_tests.rs"]
 mod overview_plan_tests;
+
+#[cfg(test)]
+#[path = "graph_same_name_plan_tests.rs"]
+mod same_name_plan_tests;
