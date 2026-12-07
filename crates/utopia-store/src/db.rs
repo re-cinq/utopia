@@ -29,6 +29,10 @@ pub fn interactive_pool_size(main_max_connections: u32) -> u32 {
 
 /// A pool for interactive reads: Postgres cancels every statement on it after `statement_timeout`.
 /// The server enforces it, because a client-side timeout would leave the query running in Postgres.
+///
+/// JIT is off on this pool (RC-034). Its reads touch few rows, but on a large base the planner's
+/// cost estimate passes the JIT thresholds, and compiling the plan then takes seconds where running
+/// it takes milliseconds. The ordinary pool keeps the server's setting for long background scans.
 pub async fn connect_interactive(
     database_url: &str,
     max_connections: u32,
@@ -39,7 +43,10 @@ pub async fn connect_interactive(
         .after_connect(move |connection, _meta| {
             let set_timeout = set_timeout.clone();
             Box::pin(async move {
-                sqlx::query(&set_timeout).execute(connection).await?;
+                sqlx::query(&set_timeout).execute(&mut *connection).await?;
+                sqlx::query("SET jit = off")
+                    .execute(&mut *connection)
+                    .await?;
                 Ok(())
             })
         })

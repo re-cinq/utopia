@@ -86,6 +86,61 @@ async fn interactive_pool_keeps_serving_after_a_cancelled_statement() -> anyhow:
     Ok(())
 }
 
+async fn show_jit(pool: &PgPool) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("SHOW jit").fetch_one(pool).await?)
+}
+
+/// Whether Postgres compiled the statement's plan, read from `EXPLAIN (ANALYZE, FORMAT JSON)`,
+/// with the JIT threshold at 0 so that any plan qualifies.
+async fn compiles(pool: &PgPool, statement: &str) -> anyhow::Result<bool> {
+    let mut connection = pool.acquire().await?;
+    sqlx::query("SET jit_above_cost = 0")
+        .execute(&mut *connection)
+        .await?;
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {statement}"))
+            .fetch_one(&mut *connection)
+            .await?;
+    sqlx::query("RESET jit_above_cost")
+        .execute(&mut *connection)
+        .await?;
+    Ok(plan[0].get("JIT").is_some())
+}
+
+#[tokio::test]
+async fn interactive_pool_reports_jit_off() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = short_timeout_pool(&url, 2).await?;
+    assert_eq!(show_jit(&pool).await?, "off");
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_pool_compiles_no_plan_over_the_jit_threshold() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = short_timeout_pool(&url, 2).await?;
+    let compiled = compiles(&pool, "SELECT sum(n) FROM generate_series(1, 1000) n").await?;
+    assert!(!compiled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_pool_keeps_the_servers_jit_setting() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = connect(&url, Some(2)).await?;
+    let server: String = sqlx::query_scalar("SELECT boot_val FROM pg_settings WHERE name = 'jit'")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(show_jit(&pool).await?, server);
+    Ok(())
+}
+
 #[tokio::test]
 async fn ordinary_pool_has_no_statement_timeout() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
