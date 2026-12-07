@@ -24,12 +24,12 @@ the thresholds and a large one pays the compile on every read. Locally (re.76, a
 
 ## Decision
 
-**The interactive pool sets `jit = off` on each connection, next to its `statement_timeout`.**
+**The interactive pool sets `jit = off` on each connection, next to its `statement_timeout`.** ([validated by interactive_pool_reports_jit_off](crates/utopia-store/src/db_interactive_tests.rs#L134), [validated by interactive_pool_compiles_no_plan_over_the_jit_threshold](crates/utopia-store/src/db_interactive_tests.rs#L144))
 
 - Every read on that pool (graph routes, chat and MCP tool calls) is short and touches few rows,
   where compiling a plan costs more than it can save.
 - The ordinary pool keeps the server's setting: background work such as `reasoning::timed_edges`
-  scans millions of rows, which is what JIT is for.
+  scans millions of rows, which is what JIT is for. ([validated by ordinary_pool_keeps_the_servers_jit_setting](crates/utopia-store/src/db_interactive_tests.rs#L155))
 
 ## Consequences
 

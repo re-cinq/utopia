@@ -94,6 +94,10 @@ async fn show_jit(pool: &PgPool) -> anyhow::Result<String> {
 /// with the JIT threshold at 0 so that any plan qualifies.
 async fn compiles(pool: &PgPool, statement: &str) -> anyhow::Result<bool> {
     let mut connection = pool.acquire().await?;
+    compiles_on(&mut connection, statement).await
+}
+
+async fn compiles_on(connection: &mut sqlx::PgConnection, statement: &str) -> anyhow::Result<bool> {
     sqlx::query("SET jit_above_cost = 0")
         .execute(&mut *connection)
         .await?;
@@ -105,6 +109,25 @@ async fn compiles(pool: &PgPool, statement: &str) -> anyhow::Result<bool> {
         .execute(&mut *connection)
         .await?;
     Ok(plan[0].get("JIT").is_some())
+}
+
+/// The check above can see a compiled plan at all: with JIT on, the same statement is compiled. Skipped on a server built without JIT.
+#[tokio::test]
+async fn the_compile_check_sees_a_plan_compiled_where_jit_is_on() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let mut plain = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await?;
+    let available: bool = sqlx::query_scalar("SELECT pg_jit_available()")
+        .fetch_one(&mut plain)
+        .await?;
+    if !available {
+        return Ok(());
+    }
+    sqlx::query("SET jit = on").execute(&mut plain).await?;
+    let compiled = compiles_on(&mut plain, "SELECT sum(n) FROM generate_series(1, 1000) n").await?;
+    assert!(compiled);
+    Ok(())
 }
 
 #[tokio::test]
