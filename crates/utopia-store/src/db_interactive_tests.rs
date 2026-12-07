@@ -136,7 +136,16 @@ async fn interactive_pool_reports_jit_off() -> anyhow::Result<()> {
         return Ok(());
     };
     let pool = short_timeout_pool(&url, 2).await?;
-    assert_eq!(show_jit(&pool).await?, "off");
+    let mut first = pool.acquire().await?;
+    let mut second = pool.acquire().await?;
+    let mut settings = Vec::new();
+    for connection in [&mut first, &mut second] {
+        let jit: String = sqlx::query_scalar("SHOW jit")
+            .fetch_one(&mut **connection)
+            .await?;
+        settings.push(jit);
+    }
+    assert_eq!(settings, ["off", "off"]);
     Ok(())
 }
 

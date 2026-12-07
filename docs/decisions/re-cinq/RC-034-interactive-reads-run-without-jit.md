@@ -24,19 +24,19 @@ the thresholds and a large one pays the compile on every read. Locally (re.76, a
 
 ## Decision
 
-**The interactive pool sets `jit = off` on each connection, next to its `statement_timeout`.** ([validated by interactive_pool_reports_jit_off](crates/utopia-store/src/db_interactive_tests.rs#L134), [validated by interactive_pool_compiles_no_plan_over_the_jit_threshold](crates/utopia-store/src/db_interactive_tests.rs#L144))
+**The interactive pool sets `jit = off` on each connection, next to its `statement_timeout`.** ([validated by interactive_pool_reports_jit_off](crates/utopia-store/src/db_interactive_tests.rs#L134), [validated by interactive_pool_compiles_no_plan_over_the_jit_threshold](crates/utopia-store/src/db_interactive_tests.rs#L153))
 
 - Reads on that pool (graph routes, chat and MCP tool calls) are mostly short and touch few rows,
-  where compiling a plan costs more than it can save. The graph overview (`graph::overview`) is
-  the exception: it counts over all entities and facts of a base.
+  where compiling a plan costs more than it can save. Some reads on it do scan a whole base, such
+  as the graph overview (`graph::overview`), which counts over all entities and facts of a base.
 - The ordinary pool keeps the server's setting: background work such as `reasoning::timed_edges`
-  scans millions of rows, which is what JIT is for. ([validated by ordinary_pool_keeps_the_servers_jit_setting](crates/utopia-store/src/db_interactive_tests.rs#L155))
+  scans millions of rows, which is what JIT is for. ([validated by ordinary_pool_keeps_the_servers_jit_setting](crates/utopia-store/src/db_interactive_tests.rs#L164))
 
 ## Consequences
 
 - An entity detail on the large base costs about 0.25 s instead of 3 to 5 s, before any other fix.
 - A read on the interactive pool that scans millions of rows loses JIT's speed-up. The graph
-  overview is one; its time with and without JIT on the large base is not measured. It would show
+  overview is one of them; its time with and without JIT on the large base is not measured. It would show
   as a slower overview, not a wrong one, and Lore does not read it.
 - `same_name_peers` still reads every entity (the visibility check does not name
   `merged_into IS NULL`, so `entities_kb_name_idx` is unused). That is a separate change.
