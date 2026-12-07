@@ -134,9 +134,9 @@ async fn ordinary_pool_keeps_the_servers_jit_setting() -> anyhow::Result<()> {
         return Ok(());
     };
     let pool = connect(&url, Some(2)).await?;
-    let server: String = sqlx::query_scalar("SELECT boot_val FROM pg_settings WHERE name = 'jit'")
-        .fetch_one(&pool)
-        .await?;
+    // What a plain connection gets, so a database or role setting counts as the server's too
+    let mut plain = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await?;
+    let server: String = sqlx::query_scalar("SHOW jit").fetch_one(&mut plain).await?;
     assert_eq!(show_jit(&pool).await?, server);
     Ok(())
 }
