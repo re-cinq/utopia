@@ -18,13 +18,12 @@ session, 821 to 937 ms with JIT. Lore reads one entity detail per file and per d
 
 **Without replay, the lookup also names `e.merged_into IS NULL`.** ([validated by a_same_name_lookup_finds_the_name_through_an_index](crates/utopia-store/src/graph_same_name_plan_tests.rs#L14))
 
-- With no `as_of` the two conditions are the same: a merge in effect sets `merged_into`, and undoing
-  it clears it. `graph::search_matches_sql` names the same condition for the same reason. ([validated by same_name_peers_respects_as_of](crates/utopia-store/tests/store/same_name_peers_respects_as_of.rs#L25))
-- During replay an entity merged away later was still there at that moment, so the replay branch
-  keeps the scan. ([validated by same_name_peers_respects_as_of](crates/utopia-store/tests/store/same_name_peers_respects_as_of.rs#L25))
+- With no `as_of` the present lookup still leaves out an entity merged into another. ([validated by same_name_peers_respects_as_of](crates/utopia-store/tests/store/same_name_peers_respects_as_of.rs#L25))
+- During replay an entity merged away later still counts as a peer at a moment before its merge,
+  so the replay branch leaves the condition out. ([validated by same_name_peers_respects_as_of](crates/utopia-store/tests/store/same_name_peers_respects_as_of.rs#L25))
 
 ## Consequences
 
 - The present lookup finds the name through the name index: locally, on a store of 1 million
   entities, 0.2 ms instead of 100 ms. ([validated by a_same_name_lookup_finds_the_name_through_an_index](crates/utopia-store/src/graph_same_name_plan_tests.rs#L14))
-- A replayed same-name lookup keeps its former query and cost; replay is rare. ([validated by same_name_peers_respects_as_of](crates/utopia-store/tests/store/same_name_peers_respects_as_of.rs#L25))
+- Replay is rare; its speed is not measured.
