@@ -2454,7 +2454,26 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
     })
 }
 
+/// Runs one inference over the base and writes what changed (see [`materialize_here`]).
+///
+/// **On a thread of its own (RC-041).** A run reads every asserted fact of the base and works through them in memory without
+/// yielding: on the internal cluster on 8 Dec, one over 2.5 million facts held the runtime's worker threads for about 40 s, and
+/// Utopia answered no request in that time, its health check included. The run is driven on a blocking-pool thread, so the
+/// worker threads keep serving. It still uses the same pool and the same IO driver. Once started it runs to its end even
+/// when the caller stops waiting, as a run in a job does anyway; its writes are one transaction either way
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
+    let pool = pool.clone();
+    let runtime = tokio::runtime::Handle::current();
+    match tokio::task::spawn_blocking(move || runtime.block_on(materialize_here(&pool, kb_id)))
+        .await
+    {
+        Ok(report) => report,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(anyhow::anyhow!("the inference run was cancelled: {e}").into()),
+    }
+}
+
+async fn materialize_here(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
     let Resolved {
         edges,
         spans,
