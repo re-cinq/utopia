@@ -108,8 +108,8 @@ async fn a_run_whose_caller_stopped_waiting_writes_nothing() -> anyhow::Result<(
     Ok(())
 }
 
-/// A base of `FACTS` asserted facts over 2,000 entities on one relation type that implies nothing, so a run reads and checks them
-/// all, and `MIRRORED` facts on a symmetric one, so a run that writes derives their mirror images
+/// A base of `FACTS` asserted facts over 2,000 entities on one irreflexive relation type, which derives nothing but has an
+/// axiom, so a run reads and checks them all (RC-042: a run skips facts of a type with no axiom), and `MIRRORED` facts on a symmetric one, so a run that writes derives their mirror images
 async fn seed(pool: &PgPool) -> anyhow::Result<Uuid> {
     let (org, ws, kb, etype, rel, mirrored) = (
         Uuid::now_v7(),
@@ -143,7 +143,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Uuid> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'knows', 'knows')",
+        "INSERT INTO relation_types (id, kb_id, key, label, is_irreflexive)
+         VALUES ($1, $2, 'knows', 'knows', TRUE)",
     )
     .bind(rel)
     .bind(kb)

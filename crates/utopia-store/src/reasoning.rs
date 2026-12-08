@@ -1289,22 +1289,54 @@ fn read_span(
     (f, t, from_anchored, to_anchored)
 }
 
-async fn timed_edges(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<TimedEdges> {
-    // The input is **assertions only**. Derivations live in another table, so no filter is even needed here: that is
-    // what splitting into tables buys. Forgetting to exclude has the consequence of inferring nothing, not feeding one's own output back into itself
-    let rows: Vec<EdgeRow> = sqlx::query_as(
-        "SELECT id, predicate_id, subject_id, object_id,
-                valid_from, valid_to, valid_from_precision, valid_to_precision, confidence,
-                attested_from, attested_to
-           FROM facts
-          WHERE kb_id = $1
-            AND invalidated_at IS NULL
-            AND predicate_id IS NOT NULL
-            AND object_id IS NOT NULL",
+/// The predicates whose relation facts a run can use (RC-042). A fact of any other predicate can neither be extended nor
+/// block anything: `derive` and the checks skip a predicate without an axiom, and a rule reads only its join predicate and
+/// compares its relation conclusions only with assertions on its conclusion predicate. Reading them anyway held about 2.5
+/// million facts in memory on a large base, enough to OOM-kill the process.
+///
+/// So: every predicate with an axiom, every predicate an axiom lands on (an inverse or a super-property: an assertion there
+/// stops a derived copy of itself), and every predicate an enabled rule joins over or concludes.
+async fn usable_predicates(
+    conn: &mut PgConnection,
+    kb_id: Uuid,
+    axioms: &HashMap<Uuid, Axioms>,
+) -> AppResult<Vec<Uuid>> {
+    let mut usable: HashSet<Uuid> = HashSet::new();
+    for (pred, ax) in axioms {
+        usable.insert(*pred);
+        usable.extend(ax.inverse_of);
+        usable.extend(ax.sub_property_of);
+    }
+    // The same rules `attribute_rules` loads: enabled ones of this base
+    let ruled: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT join_predicate_id, conclude_predicate_id FROM attribute_rules
+          WHERE kb_id = $1 AND enabled",
     )
     .bind(kb_id)
     .fetch_all(&mut *conn)
     .await?;
+    for (join, conclude) in ruled {
+        usable.extend(join);
+        usable.extend(conclude);
+    }
+    let mut usable: Vec<Uuid> = usable.into_iter().collect();
+    usable.sort_unstable();
+    Ok(usable)
+}
+
+async fn timed_edges(
+    conn: &mut PgConnection,
+    kb_id: Uuid,
+    usable: &[Uuid],
+) -> AppResult<TimedEdges> {
+    use futures_util::TryStreamExt;
+
+    let mut edges = Vec::new();
+    let mut meta: HashMap<Uuid, PremiseMeta> = HashMap::new();
+    let mut spans: HashMap<Uuid, (Option<i64>, Option<i64>)> = HashMap::new();
+    if usable.is_empty() {
+        return Ok((edges, spans, meta));
+    }
     // Temporal semantics of the predicate (0031): events read by their bucket, constants open at both ends. Fetch all at once, look up by predicate
     let temporal_of: HashMap<Uuid, crate::graph::Temporal> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT id, temporal FROM relation_types WHERE kb_id = $1",
@@ -1316,10 +1348,25 @@ async fn timed_edges(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<TimedEdg
     .map(|(id, t)| (id, crate::graph::Temporal::parse(&t)))
     .collect();
 
-    let mut edges = Vec::with_capacity(rows.len());
-    let mut meta: HashMap<Uuid, PremiseMeta> = HashMap::new();
-    let mut spans: HashMap<Uuid, (Option<i64>, Option<i64>)> = HashMap::new();
-    for (id, pred, subj, obj, from, to, fp, tp, conf, attested_from, attested_to) in rows {
+    // The input is **assertions only**. Derivations live in another table, so no filter is even needed here: that is
+    // what splitting into tables buys. Forgetting to exclude has the consequence of inferring nothing, not feeding one's own output back into itself.
+    // Rows are streamed (RC-042): each is turned into its edge as it arrives, so the raw rows are never all held at once
+    let mut rows = sqlx::query_as::<_, EdgeRow>(
+        "SELECT id, predicate_id, subject_id, object_id,
+                valid_from, valid_to, valid_from_precision, valid_to_precision, confidence,
+                attested_from, attested_to
+           FROM facts
+          WHERE kb_id = $1
+            AND invalidated_at IS NULL
+            AND predicate_id = ANY($2)
+            AND object_id IS NOT NULL",
+    )
+    .bind(kb_id)
+    .bind(usable)
+    .fetch(&mut *conn);
+    while let Some((id, pred, subj, obj, from, to, fp, tp, conf, attested_from, attested_to)) =
+        rows.try_next().await?
+    {
         // Infer from the read-back intervals (0022): premises with no start start from the earliest evidence, and ones where "ended, date unknown"
         // run up to the document that says it. Read as open, a chain through "former CEO" would infer
         // an edge that still holds today
@@ -1969,21 +2016,33 @@ fn check(
     spans: &HashMap<Uuid, (Option<i64>, Option<i64>)>,
     accepted: &HashSet<(Uuid, Uuid, Uuid, Uuid)>,
 ) -> Checked {
-    let mut timed: Vec<TimedEdge> = edges.to_vec();
-    timed.extend(relation.iter().filter(|r| !r.refused).map(|r| {
-        let (from, to) = spans.get(&r.edge.id).copied().unwrap_or_default();
-        TimedEdge {
-            edge: Edge {
-                fact: r.edge.id,
-                predicate: r.edge.predicate,
-                subject: r.edge.subject,
-                object: r.edge.object,
-            },
-            from,
-            to,
-        }
-    }));
-    let mut candidates = utopia_reason::derive::derive(&timed, axioms);
+    // Rule-derived relation edges join the assertions for this check. Without any, the assertions are used as they are:
+    // copying them every round doubled the run's largest list (RC-042)
+    let derived: Vec<TimedEdge> = relation
+        .iter()
+        .filter(|r| !r.refused)
+        .map(|r| {
+            let (from, to) = spans.get(&r.edge.id).copied().unwrap_or_default();
+            TimedEdge {
+                edge: Edge {
+                    fact: r.edge.id,
+                    predicate: r.edge.predicate,
+                    subject: r.edge.subject,
+                    object: r.edge.object,
+                },
+                from,
+                to,
+            }
+        })
+        .collect();
+    let joined: Vec<TimedEdge>;
+    let timed: &[TimedEdge] = if derived.is_empty() {
+        edges
+    } else {
+        joined = [edges, &derived].concat();
+        &joined
+    };
+    let mut candidates = utopia_reason::derive::derive(timed, axioms);
     let axiom_count = candidates.facts.len();
     let mut candidate_rule: HashMap<usize, Uuid> = HashMap::new();
     for r in relation {
@@ -2117,7 +2176,8 @@ struct Resolved {
 async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
     let axioms = axioms(&mut *conn, kb_id).await?;
     let rules = compile_rules(&mut *conn, kb_id, &axioms).await?;
-    let (edges, mut spans, mut meta) = timed_edges(&mut *conn, kb_id).await?;
+    let usable = usable_predicates(&mut *conn, kb_id, &axioms).await?;
+    let (edges, mut spans, mut meta) = timed_edges(&mut *conn, kb_id, &usable).await?;
     let accepted = accepted_clashes(&mut *conn, kb_id).await?;
     let loaded = attribute_rules(&mut *conn, kb_id).await?;
     let mut asserted_ids: HashSet<Uuid> = edges.iter().map(|e| e.edge.fact).collect();
@@ -2458,8 +2518,8 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
 
 /// Runs one inference over the base and writes what changed (see [`materialize_here`]); waits for a run that is going.
 ///
-/// **On a thread of its own (RC-041).** A run reads every asserted fact of the base and works through them in memory without
-/// yielding: on the internal cluster on 8 Dec, one over 2.5 million facts held the runtime's worker threads for about 40 s, and
+/// **On a thread of its own (RC-041).** A run reads the asserted facts it can use (RC-042, [`usable_predicates`]) and works
+/// through them in memory without yielding: on the internal cluster on 8 Dec, one over 2.5 million facts held the runtime's worker threads for about 40 s, and
 /// Utopia answered no request in that time, its health check included. The run is driven on a blocking-pool thread, so the
 /// worker threads keep serving. It still uses the same pool and the same IO driver.
 ///
