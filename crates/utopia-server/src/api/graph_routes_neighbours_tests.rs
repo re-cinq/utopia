@@ -435,6 +435,24 @@ async fn a_predicate_with_a_nul_character_answers_no_rows() -> anyhow::Result<()
     result
 }
 
+/// A direction other than `in` or `out` is refused before anything is read
+#[tokio::test]
+async fn a_direction_other_than_in_or_out_is_refused_with_422() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let body =
+            json!({ "entity_ids": [f.live], "predicate": "covers", "direction": "sideways" });
+        let (status, _) = f.ask(f.kb, &f.session, body).await?;
+        anyhow::ensure!(status == StatusCode::UNPROCESSABLE_ENTITY, "{status}");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
 /// A read token for this base reads it; a token for another base gets 404 and no rows, as on the detail; without a
 /// credential it is 401
 #[tokio::test]
