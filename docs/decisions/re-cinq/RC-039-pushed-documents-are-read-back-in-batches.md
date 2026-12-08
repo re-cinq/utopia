@@ -43,6 +43,14 @@ RC-010), so a batch and a parallel deletion of the same source wait for each oth
 deadlocking. `KEY SHARE` waits for their `FOR UPDATE` on the source, but not for a push that only
 updates the source row.** ([validated by a_batch_waits_for_a_deletion_that_holds_its_source_but_not_for_a_push](crates/utopia-server/src/api/sources_statements_tests.rs#L1444))
 
+**A source deleted after the batch looked it up has no row left to lock, and the batch answers 404
+as the single read does, not 200 with every id missing.** ([validated by a_batch_on_a_source_deleted_while_it_waits_is_404](crates/utopia-server/src/api/sources_statements_tests.rs#L1502))
+
+**Queueing extraction (`queue_extraction`) locks its documents in id order before its bulk
+`UPDATE`, which would otherwise lock them in the order it scans them. Both paths that lock many
+documents of a source then take them in the same order, so a batch read and a queueing wait for
+each other instead of deadlocking.** ([validated by queueing_extraction_locks_its_documents_in_id_order](crates/utopia-server/src/api/sources_statements_tests.rs#L1533))
+
 The rows stay locked while the originals are read, as in the single read, so a replacement or
 purge cannot move a blob between the ledger and the read. The rows are locked in id order, so two
 batches that share documents wait for each other instead of deadlocking.

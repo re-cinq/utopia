@@ -749,10 +749,12 @@ pub async fn lock_live_by_external_keys(
 ) -> AppResult<Vec<Document>> {
     // Source before document, the order a deletion or purge takes (`lock_document_source_tx`, RC-010).
     // KEY SHARE waits for those, which hold the source FOR UPDATE, but not for a push's run bookkeeping.
+    // A source deleted since the caller looked it up has no row left to lock: 404, as the single read answers.
     sqlx::query("SELECT id FROM sources WHERE id = $1 FOR KEY SHARE")
         .bind(source_id)
-        .execute(&mut **tx)
-        .await?;
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(AppError::NotFound)?;
     Ok(sqlx::query_as(LIVE_BY_EXTERNAL_KEYS_SQL)
         .bind(source_id)
         .bind(keys)
@@ -3019,6 +3021,12 @@ pub async fn queue_extraction(
         return Ok(ids);
     }
 
+    // Lock the documents in id order before the bulk UPDATE below, which would otherwise take them in
+    // the order it scans them. A batch read by external id locks the same rows in id order (RC-039).
+    sqlx::query("SELECT id FROM documents WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "DELETE FROM jobs WHERE kind = ANY($2) AND status = 'queued'
            AND payload->>'document_id' = ANY($1)",
