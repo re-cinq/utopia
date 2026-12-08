@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -236,12 +238,7 @@ pub async fn by_external_id(
     let slots = &state.reads_by_external_id;
     let Ok(slot) = tokio::time::timeout(slots.wait, slots.slots.clone().acquire_owned()).await
     else {
-        return Ok((
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "1")],
-            Json(json!({ "error": "Too many reads by external id at once; retry shortly" })),
-        )
-            .into_response());
+        return Ok(no_read_slot());
     };
     let _slot = slot.map_err(anyhow::Error::from)?;
     let state = state.for_interactive_reads();
@@ -283,6 +280,140 @@ pub async fn by_external_id(
         "content": String::from_utf8_lossy(&bytes),
         "versions": versions,
     });
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// The most external ids one batch read may ask for (RC-039).
+pub const EXTERNAL_IDS_LIMIT: usize = 500;
+
+#[derive(Deserialize)]
+pub struct ExternalIdsBody {
+    pub external_ids: Vec<String>,
+}
+
+/// Answer 503 with Retry-After: no slot for a read by external id came free in time (RC-036).
+fn no_read_slot() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        Json(json!({ "error": "Too many reads by external id at once; retry shortly" })),
+    )
+        .into_response()
+}
+
+/// Read many pushed documents back by external id in one request (RC-039).
+///
+/// The same reader, base and source rules as `by_external_id`, and the same notion of live and of
+/// the retained current version. The whole batch takes one slot and runs on the interactive pool;
+/// it locks its live documents in one query, finds their current versions in a second, and reads
+/// each original while the locks hold. Ids not live under their key, purged or never pushed are
+/// listed under `missing`; the answer keeps the order asked and names a repeated id once.
+pub async fn by_external_ids(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ExternalIdsBody>,
+) -> ApiResult<Response> {
+    if body.external_ids.len() > EXTERNAL_IDS_LIMIT {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("At most {EXTERNAL_IDS_LIMIT} external ids per request"),
+                "code": "too_many_external_ids",
+            })),
+        )
+            .into_response());
+    }
+    let slots = &state.reads_by_external_id;
+    let Ok(slot) = tokio::time::timeout(slots.wait, slots.slots.clone().acquire_owned()).await
+    else {
+        return Ok(no_read_slot());
+    };
+    let _slot = slot.map_err(anyhow::Error::from)?;
+    let state = state.for_interactive_reads();
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let source = super::sources_routes::source_in_kb(&state, kb_id, source_id).await?;
+    if !crate::pushed_keys::is_push_kind(&source.kind) {
+        return Err(AppError::NotFound.into());
+    }
+
+    let mut seen = HashSet::new();
+    let asked: Vec<(&str, String)> = body
+        .external_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|external_id| seen.insert(*external_id))
+        .map(|external_id| {
+            let key = crate::pushed_keys::pushed_key(&source, external_id.trim());
+            (external_id, key)
+        })
+        .collect();
+    let keys: Vec<String> = asked.iter().map(|(_, key)| key.clone()).collect();
+
+    let mut tx = state.pool.begin().await?;
+    let live =
+        utopia_store::documents::lock_live_by_external_keys(&mut tx, source.id, &keys).await?;
+    let current: Vec<(Uuid, String)> = live.iter().map(|d| (d.id, d.sha256.clone())).collect();
+    let mut versions: HashMap<Uuid, utopia_store::documents::DocumentVersion> =
+        utopia_store::documents::current_versions(&mut tx, &current)
+            .await?
+            .into_iter()
+            .collect();
+    let mut by_key: HashMap<String, Retained> = HashMap::new();
+    for document in live {
+        let version = versions.remove(&document.id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "document {} has no ledger version for its current digest",
+                document.id
+            )
+        })?;
+        let bytes = state
+            .blob
+            .get(&version.sha256)
+            .await
+            .map_err(|_| missing_blob_invariant(document.id, &version.sha256))?;
+        if version.size_bytes != bytes.len() as i64 {
+            return Err(anyhow::anyhow!(
+                "document {} version {} has an inaccurate ledger size",
+                document.id,
+                version.version
+            )
+            .into());
+        }
+        let Some(key) = document.external_key.clone() else {
+            continue;
+        };
+        by_key.insert(
+            key,
+            Retained {
+                document,
+                version,
+                bytes,
+            },
+        );
+    }
+    tx.commit().await?;
+
+    let mut documents = Vec::new();
+    let mut missing = Vec::new();
+    for (external_id, key) in &asked {
+        match by_key.get(key) {
+            Some(Retained {
+                document,
+                version,
+                bytes,
+            }) => documents.push(json!({
+                "external_id": external_id,
+                "id": document.id,
+                "sha256": document.sha256,
+                "version": version.version,
+                "updated_at": document.updated_at,
+                "content": String::from_utf8_lossy(bytes),
+            })),
+            None => missing.push(*external_id),
+        }
+    }
+    let body = json!({ "documents": documents, "missing": missing });
     Ok((StatusCode::OK, Json(body)).into_response())
 }
 

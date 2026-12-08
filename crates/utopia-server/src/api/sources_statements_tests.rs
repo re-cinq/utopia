@@ -1065,3 +1065,269 @@ async fn reading_back_by_external_id_answers_503_while_every_slot_is_taken() -> 
     assert_eq!(status, StatusCode::OK, "{body}");
     f.cleanup().await
 }
+
+/// Reads a batch back by external ids (RC-039); does not borrow `Fixture`, like `read_back`
+async fn read_batch(
+    app: axum::Router,
+    kb: Uuid,
+    source: Uuid,
+    token: &str,
+    external_ids: &[&str],
+) -> anyhow::Result<(StatusCode, Value)> {
+    let path = format!("/api/v1/kbs/{kb}/sources/{source}/documents/by-external-ids");
+    let response = app
+        .oneshot(
+            Request::post(path)
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({ "external_ids": external_ids }).to_string(),
+                ))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await?;
+    Ok((
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    ))
+}
+
+/// Pushes one observation under `external_id` at `place`
+async fn push_at(f: &Fixture, external_id: &str, place: &str) -> anyhow::Result<()> {
+    let mut body = observation("08:14:03", place);
+    body["external_id"] = json!(external_id);
+    let (status, body) = f.push(f.source, &f.token, &body).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// The `external_id`s of a batch answer's documents, in the order answered
+fn answered(body: &Value) -> Vec<&str> {
+    body["documents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| d["external_id"].as_str().unwrap_or_default())
+        .collect()
+}
+
+/// A batch read answers each live item once, in the order asked, with the content of its current version
+/// and without a version list; an empty batch answers empty lists
+#[tokio::test]
+async fn a_batch_reads_live_items_back_once_in_the_order_asked() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "kitchen table").await?;
+    push_at(&f, "obs-2", "kitchen table").await?;
+    push_at(&f, "obs-2", "counter").await?;
+    push_at(&f, "obs-3", "shelf").await?;
+    let token = f.read_token(Some(&[f.kb])).await?;
+
+    let (status, body) = read_batch(
+        f.app.clone(),
+        f.kb,
+        f.source,
+        &token,
+        &["obs-3", "obs-1", "obs-2", "obs-1"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(answered(&body), ["obs-3", "obs-1", "obs-2"], "{body}");
+    assert_eq!(body["missing"], json!([]));
+    let second = &body["documents"][2];
+    let content: Value = serde_json::from_str(second["content"].as_str().unwrap_or_default())?;
+    assert_eq!(content["e"][1][0], "counter", "the current content");
+    let doc = documents::find_by_external_key(&f.pool, f.source, "statements:obs-2")
+        .await?
+        .expect("obs-2 is stored");
+    assert_eq!(
+        (
+            &second["id"],
+            &second["sha256"],
+            &second["version"],
+            second.get("versions")
+        ),
+        (&json!(doc.id), &json!(doc.sha256), &json!(2), None),
+        "{second}"
+    );
+    assert!(second["updated_at"].is_string(), "{second}");
+
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &[]).await?;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, json!({ "documents": [], "missing": [] }))
+    );
+    f.cleanup().await
+}
+
+/// A trashed, a purged, a tombstoned and a never pushed id are listed under `missing`, in the order asked,
+/// while the live item in the same batch is answered
+#[tokio::test]
+async fn a_batch_lists_trashed_purged_tombstoned_and_unknown_ids_as_missing() -> anyhow::Result<()>
+{
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for external_id in ["live", "trashed", "purged", "tombstoned"] {
+        push_at(&f, external_id, "counter").await?;
+    }
+    let (status, body) = f
+        .push(
+            f.source,
+            &f.token,
+            &json!({ "external_id": "tombstoned", "deleted": true }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for external_id in ["trashed", "purged"] {
+        let doc = documents::find_by_external_key(
+            &f.pool,
+            f.source,
+            &format!("statements:{external_id}"),
+        )
+        .await?
+        .expect("stored");
+        documents::delete(&f.pool, f.kb, doc.id, None).await?;
+        if external_id == "purged" {
+            documents::purge(&f.pool, f.kb, doc.id).await?;
+        }
+    }
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(
+        f.app.clone(),
+        f.kb,
+        f.source,
+        &token,
+        &["never-pushed", "trashed", "live", "purged", "tombstoned"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(answered(&body), ["live"], "{body}");
+    assert_eq!(
+        body["missing"],
+        json!(["never-pushed", "trashed", "purged", "tombstoned"])
+    );
+    f.cleanup().await
+}
+
+/// 500 ids are read; 501 are refused with 400 naming the limit, before any slot is taken
+#[tokio::test]
+async fn a_batch_of_more_than_500_ids_is_refused_with_400() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let token = f.read_token(None).await?;
+    let ids: Vec<String> = (0..501).map(|n| format!("obs-{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &ids[..500]).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["missing"].as_array().map(Vec::len), Some(500));
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &ids).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("500"),
+        "the refusal names the limit: {body}"
+    );
+    f.cleanup().await
+}
+
+/// A source that takes no push has no batch read: 404 for the whole request, as for the single read
+#[tokio::test]
+async fn a_batch_on_a_source_that_takes_no_push_is_404() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let folder = Uuid::now_v7();
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES ($1,$2,'folder','docs')")
+        .bind(folder)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(f.app.clone(), f.kb, folder, &token, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::OK, "the push source next to it: {body}");
+    f.cleanup().await
+}
+
+/// A reader whose token is for another base gets 404 and no content; without a credential it is 401
+#[tokio::test]
+async fn a_batch_is_refused_to_a_reader_without_access() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let elsewhere = f.read_token(Some(&[Uuid::now_v7()])).await?;
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &elsewhere, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _) =
+        read_batch(f.app.clone(), f.kb, f.source, "utp_not-a-token", &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &f.session, &["obs-1"]).await?;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, vec!["obs-1"]),
+        "the member's own session reads it: {body}"
+    );
+    f.cleanup().await
+}
+
+/// A whole batch takes one slot: with one slot free a batch of three is served, and with none it answers
+/// 503 with Retry-After once its wait is over
+#[tokio::test]
+async fn a_batch_takes_one_slot_and_answers_503_when_none_is_free() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for external_id in ["obs-1", "obs-2", "obs-3"] {
+        push_at(&f, external_id, "counter").await?;
+    }
+    let token = f.read_token(None).await?;
+    let mut state = f.state.clone();
+    state.reads_by_external_id.wait = std::time::Duration::from_millis(200);
+    let slots = state.reads_by_external_id.slots.clone();
+    let cfg = utopia_core::config::AppConfig {
+        data_dir: f._dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let app = super::super::router(state, &cfg);
+
+    let all_but_one = slots
+        .clone()
+        .acquire_many_owned(slots.available_permits() as u32 - 1)
+        .await?;
+    let ids = ["obs-1", "obs-2", "obs-3"];
+    let (status, body) = read_batch(app.clone(), f.kb, f.source, &token, &ids).await?;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, ids.to_vec()),
+        "{body}"
+    );
+    let last = slots.clone().acquire_owned().await?;
+    let busy = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/kbs/{}/sources/{}/documents/by-external-ids",
+                f.kb, f.source
+            ))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::from(json!({ "external_ids": ids }).to_string()))?,
+        )
+        .await?;
+    assert_eq!(
+        (
+            busy.status(),
+            busy.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
+    );
+    drop((all_but_one, last));
+    f.cleanup().await
+}
