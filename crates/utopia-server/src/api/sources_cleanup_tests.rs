@@ -460,9 +460,11 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         .await
     };
     let run = async {
+        let mut things = Vec::new();
         for name in ["cup-x", "cup-y", "cup-z"] {
-            f.reading(name).await?;
+            things.push(f.reading(name).await?.1);
         }
+        utopia_store::reasoning::materialize(&f.pool, f.kb).await?;
         let keys: Vec<String> = ["cup-x", "cup-y", "cup-z"]
             .iter()
             .map(|n| format!("api:{n}"))
@@ -475,6 +477,11 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         let after_first = queued(f.pool.clone(), f.source).await?;
         // RC-037: the task's batch queues the base's inference run, as the request's does
         let inference_queued = f.queued_inference().await?;
+        // and does not run the derivation itself: every conclusion still stands, the deleted document's included
+        let mut still_concluded = true;
+        for thing in &things {
+            still_concluded &= f.concluded(*thing).await?;
+        }
         // a document found again after the cleanup listed it is not deleted
         let (found_again, _, _) = f.reading("cup-live").await?;
         let spared = !utopia_store::documents::delete_marked_missing(
@@ -507,6 +514,7 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
             after_last,
             left,
             inference_queued,
+            still_concluded,
         ))
     }
     .await;
@@ -516,11 +524,16 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         .execute(&f.pool)
         .await?;
     f.cleanup().await?;
-    let (before, first, after_first, second, after_last, left, inference_queued) = run?;
+    let (before, first, after_first, second, after_last, left, inference_queued, still_concluded) =
+        run?;
     assert_eq!(before, 0);
     assert_eq!(
         inference_queued, 1,
         "the task's batch queues one inference run of the base"
+    );
+    assert!(
+        still_concluded,
+        "the task's batch leaves the derivation to the queued run"
     );
     assert_eq!(
         (first, after_first),
@@ -649,6 +662,56 @@ async fn a_cleanup_queues_one_run_only_after_a_delete_with_the_switch_on() -> an
         anyhow::Ok(())
     }
     .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-037: a run the cleanup cannot queue is logged; the committed deletes are still answered, with their count.
+#[tokio::test]
+async fn a_cleanup_answers_its_deletes_when_the_run_cannot_be_queued() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    // Refuses inference runs for this fixture's base only, so tests sharing the database are not touched
+    let refuse = format!(
+        "CREATE FUNCTION refuse_inference_{k}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.kind = 'materialize_inferences' AND NEW.payload->>'kb_id' = '{kb}' THEN
+             RAISE EXCEPTION 'refused for the test';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER refuse_inference_{k} BEFORE INSERT ON jobs
+           FOR EACH ROW EXECUTE FUNCTION refuse_inference_{k}();",
+        k = f.kb.simple(),
+        kb = f.kb
+    );
+    let allow = format!(
+        "DROP TRIGGER IF EXISTS refuse_inference_{k} ON jobs; DROP FUNCTION IF EXISTS refuse_inference_{k}();",
+        k = f.kb.simple()
+    );
+    let run = async {
+        f.reading("cup-refused").await?;
+        f.drop_queued_inference().await?;
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-refused".into()])
+            .await?;
+        sqlx::raw_sql(&refuse).execute(&f.pool).await?;
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["deleted"].clone(), body["more"].clone()),
+            (json!(1), json!(false))
+        );
+        assert_eq!(f.queued_inference().await?, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    sqlx::raw_sql(&allow).execute(&f.pool).await?;
     f.cleanup().await?;
     run
 }
