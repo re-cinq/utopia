@@ -33,10 +33,13 @@ podDisruptionBudget:
 # 2Gi was OOMKilled 16 times on 2026-11-27. The requests guarantee what the pod uses steadily;
 # the limits, which Autopilot does not bill, let it burst into spare node capacity.
 # On 2026-12-07 the pod used 2.5 to 3.3 GiB while it worked off a queue, and the node evicted it
-# ten times in one hour because it was the pod furthest above its 2Gi request. 4Gi covers that.
+# ten times in one hour because it was the pod furthest above its 2Gi request. 4Gi covered that.
+# On 2026-12-08 an inference run took it to 4.4 GiB and the node evicted it again ("using 4481312Ki,
+# request is 4Gi"). The request now equals the limit: the scheduler places it on a node with 8 GiB free,
+# and the node never evicts it for memory below its limit.
 # Autopilot needs at least 1 vCPU per 6.5 GiB, so the CPU request rises with it.
 resources:
-  requests: { cpu: 750m, memory: 4Gi }
+  requests: { cpu: 1250m, memory: 8Gi }
   limits: { cpu: "2", memory: 8Gi }
 
 # A superseded chunk keeps its vector for a week (RC-007). Unset, nothing is cleared.
