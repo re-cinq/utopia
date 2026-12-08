@@ -1,6 +1,7 @@
 //! After tombstone cleanup, derivations must catch up (#875). `DELETE /documents/{id}` re-pushes derivations per the library's switch after deleting one document
 //! (`settle_derivations`, shared by deletion, revocation and sync revival); `POST .../missing/cleanup` deletes a batch of
 //! tombstone documents at once. Previously, deleting them did not re-push: conclusions resting on those documents stayed in place until the next scheduled derivation run.
+//! The batch queues that run instead of running it inline (RC-037), so a worker settles it under the one-run-per-base guard.
 //! The same fixture walks both paths; single-document deletion is the control.
 //!
 //! A test that connects to the database; skipped without `UTOPIA_DATABASE_URL` (same as documents_routes_tests).
@@ -228,7 +229,28 @@ impl Fixture {
         .await?)
     }
 
+    /// Inference runs of this base waiting in the queue.
+    async fn queued_inference(&self) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn drop_queued_inference(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn cleanup(self) -> anyhow::Result<()> {
+        self.drop_queued_inference().await?;
         // Library first: the deletion records (document_deletions) cascade with the library, and they remember who deleted, so that person must be kept until last
         sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
             .bind(self.kb)
@@ -273,6 +295,7 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
         // Tombstone + cleanup: the same thing, done as a batch
         utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-2".into()])
             .await?;
+        f.drop_queued_inference().await?;
         let (status, body) = f
             .call(
                 "POST",
@@ -287,6 +310,25 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
                 .fetch_one(&f.pool)
                 .await?;
         assert!(gone, "the reading's only evidence was deleted");
+        // RC-037: the batch queues the base's inference run and does not run it itself, so the one-run-per-base guard applies to it
+        assert_eq!(
+            f.queued_inference().await?,
+            1,
+            "the cleanup queues one inference run of the base"
+        );
+        assert!(
+            f.concluded(by_cleanup).await?,
+            "the cleanup did not run the inference itself"
+        );
+        // the worker claims the queued run and dispatches it, as it would any task
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1
+             RETURNING id, kind, payload, attempts, max_attempts, now() AS locked_at",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        crate::dispatch(&f.state, &job).await?;
         assert!(
             !f.concluded(by_cleanup).await?,
             "the conclusion that reading supported must be retired as after a single delete"

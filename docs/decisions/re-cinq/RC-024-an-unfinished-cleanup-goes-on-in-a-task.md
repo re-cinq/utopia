@@ -47,3 +47,7 @@ On the internal cluster on 2026-12-02 (re.67):
 - Each run ends with the batch's derivation run (bounded at 60 seconds, RC-022) and leaves one
   `reattest_facts` task per deleted document with facts.
 - A task whose source or base is gone fails its three attempts and stays as failed.
+
+## Amendments
+
+- 2026-12-08: [RC-037](RC-037-a-cleanup-queues-its-derivation-run.md). A run ends by queuing one `materialize_inferences` run of the base instead of running the derivation itself.

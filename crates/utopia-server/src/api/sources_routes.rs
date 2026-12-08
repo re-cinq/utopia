@@ -421,8 +421,21 @@ async fn continue_cleanup_within(
     Ok((deleted, more))
 }
 
-/// How long the derivation run at the end of a batch may take before the request answers without it: the run queued behind each delete's recompute covers it.
-const CLEANUP_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// Queues one inference run of the base when its switch is on (RC-037); one that is already queued is not queued again.
+async fn queue_derivations(pool: &sqlx::PgPool, kb_id: Uuid) -> utopia_core::AppResult<()> {
+    if utopia_store::kbs::get(pool, kb_id)
+        .await?
+        .materialize_inferences
+    {
+        utopia_store::jobs::enqueue_unless_queued(
+            pool,
+            "materialize_inferences",
+            json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
+    Ok(())
+}
 
 /// Deletes marked-missing documents one at a time until the budget is spent (at least one is tried), their attestation recompute left to the worker.
 /// A delete that waits on a lock past the budget is dropped, which rolls its transaction back, and the batch ends there with `more` set.
@@ -479,20 +492,11 @@ pub(crate) async fn cleanup_batch(
             .map_err(|e| utopia_core::AppError::Other(e.into()))?
             .map_err(utopia_core::AppError::Other)?;
     }
-    // Same wrap-up as single deletion: the premise is gone, so the derived state follows, rather than being left to the next scheduled derivation (#875).
-    // A batch is pushed only once; a run that outlasts its budget is dropped, and the one queued behind each recompute makes up for it
+    // The premise is gone, so the derived state follows (#875), but through the queue (RC-037): a run here would read every live fact of the
+    // base outside the one-run-per-base guard of `materialize_inferences` (RC-025), and on 2026-12-07 two such reads at once took the pod past
+    // its memory limit. One queued run covers the whole batch, and a run already queued covers it too
     if deleted > 0 {
-        match tokio::time::timeout(
-            CLEANUP_SETTLE_BUDGET,
-            super::documents_routes::settle_derivations(state, kb_id),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_elapsed) => {
-                tracing::warn!(%kb_id, "cleanup: derivation run left to the queued one after {CLEANUP_SETTLE_BUDGET:?}");
-            }
-        }
+        queue_derivations(&state.pool, kb_id).await?;
     }
     state.emit_source(kb_id);
     // Documents marked while the batch ran are not on its list: look once more before saying that none is left

@@ -1,0 +1,40 @@
+# RC-037 · A cleanup queues its derivation run
+
+> re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+
+## Context
+
+A cleanup of marked-missing documents (`POST …/missing/cleanup` and the `cleanup_missing` task,
+RC-022, RC-024) deletes a batch and then brings the derived facts up to date (#875). It did so by
+running the inference of the whole base inline, with a 60 s budget.
+
+An inference run reads every live typed fact of the base into memory. The `materialize_inferences`
+task lets only one run per base work at a time (RC-025), because several at once had already
+killed the pod. The cleanup's inline run did not go through that task, so it ran next to it.
+
+On the internal cluster on 2026-12-07 (re.77), on a base with 2.49 million live typed facts, five
+cleanup tasks ran between 18:55 and 19:06 UTC. Twenty inline runs passed their 60 s budget. The
+cancelled reads had already held up to 2.2 million rows each. At 19:07:01 and 19:07:04 two full
+reads finished at the same time, and at 19:07:22 the pod passed its 8 GiB limit and was
+OOMKilled. Twelve hours after the restart the pod used 2.6 GiB again, its idle level: the memory
+was a peak, not a leak.
+
+## Decision
+
+**A cleanup batch that deleted a document queues one `materialize_inferences` run of the base,
+when the base's switch is on, and does not run the inference itself; a run already queued is not
+queued again.** ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L267))
+
+The queued run is a normal task, so the one-run-per-base guard of RC-025 applies to it.
+
+## Consequences
+
+- A cleanup no longer reads the whole base. Its request answers after the deletes, without the
+  wait of up to 60 s for the inference.
+- The derived facts follow a cleanup when a worker runs the queued task, not when the request
+  answers. Until then, conclusions that rested on the deleted documents still show.
+- A single `DELETE /documents/{id}`, an undo and a revival by sync still run the inference
+  inline (`settle_derivations`). They delete or restore one document at a time and were not seen
+  in the incident. Moving them to the queue is a separate decision.
+- The inference itself still reads the whole base at once. Reading it in portions is a separate
+  change.

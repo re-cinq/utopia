@@ -53,3 +53,7 @@ On the internal cluster on 2026-12-02 (re.66, after RC-020 and RC-021):
 - Listing the marked documents is a sequential read of the source's documents (6 to 8 seconds in
   the slow-statement log of 2026-12-02); it is done once per call and counts against the budget.
   An index for it is left out.
+
+## Amendments
+
+- 2026-12-08: [RC-037](RC-037-a-cleanup-queues-its-derivation-run.md). The derivation run at the end of a batch is no longer run in the request. The batch queues one `materialize_inferences` run of the base, so the request no longer waits up to 60 seconds for it.
