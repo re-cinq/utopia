@@ -129,6 +129,7 @@ async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_coun
     let pool = PgPool::connect(&url).await?;
     let f = seed(&pool).await?;
     let run = async {
+        assert_eq!(names::NAME_EVIDENCE_READ, 32, "RC-038 decides 32 rows");
         let entity = mention(&pool, &f, "src/auth.ts").await?.entity_id;
         let fact = names::for_entity(&pool, f.kb, entity, None).await?[0].fact_id;
         let sources = names::NAME_EVIDENCE_READ * 3;
