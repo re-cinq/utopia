@@ -665,18 +665,27 @@ async fn claim_one(
     from: ClaimFrom,
     reattest_full: bool,
 ) -> AppResult<Option<Claimed>> {
+    let job = sqlx::query_as(&claim_sql(from, reattest_full))
+        .fetch_optional(pool)
+        .await?;
+    Ok(job)
+}
+
+/// The claim statement of [`claim_one`]
+fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     // Written as a literal rather than a bound parameter: this makes it an index condition, so the scan stops at the end of that priority; a bound parameter can only
     // filter row by row, and when model tasks pile up to tens of thousands, after the regular slots fill up it would scan them all every 200ms
     let only = match from {
         ClaimFrom::Any => String::new(),
         ClaimFrom::Lane(lane) => format!("AND job_priority(kind) = {lane}"),
     };
+    // A literal too: it matches the predicate of `jobs_priority_claim_other_than_reattest_idx` (9024), so the claim reads only the other kinds
     let skip = if reattest_full {
         "AND kind <> 'reattest_facts'"
     } else {
         ""
     };
-    let job = sqlx::query_as(&format!(
+    format!(
         "UPDATE jobs SET status = 'running', locked_at = now(),
                 attempts = attempts + 1, updated_at = now()
          WHERE id = (
@@ -687,10 +696,7 @@ async fn claim_one(
              LIMIT 1
          )
          RETURNING id, kind, payload, attempts, max_attempts, locked_at, job_priority(kind) AS lane"
-    ))
-    .fetch_optional(pool)
-    .await?;
-    Ok(job)
+    )
 }
 
 /// The next task for a regular slot: first for the lane a slot is kept for, if it has a due task, else in priority order

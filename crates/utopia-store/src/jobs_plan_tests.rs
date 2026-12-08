@@ -2,7 +2,7 @@
 //! has 2.6 million rows and 924 MB, nearly all done or failed, and every enqueue scans the whole table in order.
 //!
 //! The plan targets a temp copy of jobs (statistics come only from seeding), so concurrent writes in the shared database cannot flip the plan.
-use super::{base_of_sql, ENQUEUE_UNLESS_PENDING_SQL};
+use super::{base_of_sql, claim_sql, ClaimFrom, ENQUEUE_UNLESS_PENDING_SQL};
 use sqlx::postgres::PgPoolOptions;
 
 const FINISHED: u32 = 500_000;
@@ -46,6 +46,50 @@ async fn a_pending_job_is_found_without_reading_the_finished_ones() -> anyhow::R
     .await?;
     tx.rollback().await?;
 
+    let read = job_rows_read(&plan[0]["Plan"]);
+    assert!(read < 1_000, "{read} job rows read: {plan:#}");
+    Ok(())
+}
+
+/// RC-040: while a worker runs its share of `reattest_facts`, a claim passes over them. A backlog of 20,000 queued ahead of the
+/// next other task must not be read at each such claim (9024).
+#[tokio::test]
+async fn a_claim_past_a_reattest_backlog_reads_only_other_work() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(&format!(
+        "CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;
+         INSERT INTO jobs (kind, payload, status)
+              SELECT 'kind ' || (n % 12), '{{}}', 'done' FROM generate_series(1, {FINISHED}) n;
+         INSERT INTO jobs (kind, payload, run_at)
+              SELECT 'reattest_facts', '{{}}', now() - interval '2 hours' FROM generate_series(1, {QUEUED}) n;
+         INSERT INTO jobs (kind, payload, run_at)
+              SELECT 'extract_document', '{{}}', now() - interval '1 hour' FROM generate_series(1, 50) n;
+         ANALYZE pg_temp.jobs"
+    ))
+    .execute(&mut *tx)
+    .await?;
+
+    let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+        claim_sql(ClaimFrom::Any, true)
+    ))
+    .persistent(false)
+    .fetch_one(&mut *tx)
+    .await?;
+    let claimed: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM jobs WHERE status = 'running'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+
+    assert_eq!(claimed.as_deref(), Some("extract_document"));
     let read = job_rows_read(&plan[0]["Plan"]);
     assert!(read < 1_000, "{read} job rows read: {plan:#}");
     Ok(())
