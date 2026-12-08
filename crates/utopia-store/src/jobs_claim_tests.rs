@@ -130,6 +130,29 @@ async fn a_full_reattest_share_passes_over_reattest_to_later_work() -> anyhow::R
     Ok(())
 }
 
+/// RC-040: a regular claim for the slot kept for lane 2 (RC-030) passes over `reattest_facts` too while the share is full, whether
+/// lane 2 is the kept lane or takes over from an empty lane 1
+#[tokio::test]
+async fn a_kept_lane_claim_passes_over_reattest_while_the_share_is_full() -> anyhow::Result<()> {
+    for running in [[8, 1, 0], [8, 0, 0]] {
+        let rows = [
+            ("reattest", "reattest_facts", "-2 hours"),
+            ("other", "align_phrases", "-1 hour"),
+        ];
+        let Some(pool) = isolated_queue(&rows).await? else {
+            return Ok(());
+        };
+        let claimed = claim_regular(&pool, 8, &running, true).await?.map(|c| {
+            c.job.payload["label"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        assert_eq!(claimed.as_deref(), Some("other"), "running {running:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_later_retention_prune_is_claimed_before_an_earlier_extraction() -> anyhow::Result<()> {
     let Some(pool) = isolated_queue(&[

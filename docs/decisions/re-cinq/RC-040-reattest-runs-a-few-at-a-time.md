@@ -19,7 +19,7 @@ Lore's 10 s limit for coverage reads.
 
 **A worker runs at most `REATTEST_AT_ONCE` (4) `reattest_facts` tasks at the same time. While four
 run, a claim passes over that kind and takes the next due task of any other kind, even a later
-one; when one of the four ends, the next claim may take another.** ([validated by reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots](crates/utopia-store/tests/reattest_runs_a_few_at_a_time.rs#L13), [a_full_reattest_share_passes_over_reattest_to_later_work](crates/utopia-store/src/jobs_claim_tests.rs#L103))
+one; when one of the four ends, the next claim may take another.** ([validated by reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots](crates/utopia-store/tests/reattest_runs_a_few_at_a_time.rs#L13), [a_full_reattest_share_passes_over_reattest_to_later_work](crates/utopia-store/src/jobs_claim_tests.rs#L103), [a_kept_lane_claim_passes_over_reattest_while_the_share_is_full](crates/utopia-store/src/jobs_claim_tests.rs#L136))
 
 **A claim that passes over `reattest_facts` reads only the queued tasks of other kinds, through
 `jobs_priority_claim_other_than_reattest_idx` (migration 9024), not the reattest backlog queued

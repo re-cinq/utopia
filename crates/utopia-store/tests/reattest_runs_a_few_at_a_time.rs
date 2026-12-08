@@ -14,6 +14,8 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
+    // the limit decided in RC-040
+    assert_eq!(jobs::REATTEST_AT_ONCE, 4);
     let pool = sqlx::PgPool::connect(&url).await?;
     let mark = uuid::Uuid::now_v7().to_string();
     let queue = |kind: &'static str, count: i32, years: i32| {
