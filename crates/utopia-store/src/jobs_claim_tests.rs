@@ -23,7 +23,9 @@ async fn a_later_intake_job_is_claimed_before_an_earlier_extraction() -> anyhow:
         .fetch_all(&pool)
         .await?;
 
-        let claimed = claim_one(&pool, ClaimFrom::Any).await?.map(|c| c.job.kind);
+        let claimed = claim_one(&pool, ClaimFrom::Any, false)
+            .await?
+            .map(|c| c.job.kind);
         sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
             .bind(&ids)
             .execute(&pool)
@@ -68,7 +70,7 @@ async fn claimed_labels(pool: &PgPool, fast_lane: bool) -> anyhow::Result<Vec<St
     } else {
         ClaimFrom::Any
     };
-    while let Some(super::Claimed { job, .. }) = claim_one(pool, from).await? {
+    while let Some(super::Claimed { job, .. }) = claim_one(pool, from, false).await? {
         labels.push(
             sqlx::query_scalar("SELECT payload->>'label' FROM jobs WHERE id = $1")
                 .bind(job.id)
@@ -92,6 +94,38 @@ async fn a_later_time_resolution_is_claimed_before_an_earlier_extraction() -> an
     assert_eq!(
         claimed_labels(&pool, false).await?,
         ["resolution", "extraction"]
+    );
+    Ok(())
+}
+
+/// RC-040: once the worker runs its share of `reattest_facts`, a claim passes over them and takes the next other task, even a later one
+#[tokio::test]
+async fn a_full_reattest_share_passes_over_reattest_to_later_work() -> anyhow::Result<()> {
+    let rows = [
+        ("reattest", "reattest_facts", "-2 hours"),
+        ("other", "align_phrases", "-1 hour"),
+    ];
+    let Some(pool) = isolated_queue(&rows).await? else {
+        return Ok(());
+    };
+    let label = |c: Option<super::Claimed>| {
+        c.map(|c| {
+            c.job.payload["label"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    };
+    // full: the later task first, and nothing once only reattest is left
+    assert_eq!(
+        label(claim_one(&pool, ClaimFrom::Any, true).await?).as_deref(),
+        Some("other")
+    );
+    assert!(claim_one(&pool, ClaimFrom::Any, true).await?.is_none());
+    // a free share claims it again
+    assert_eq!(
+        label(claim_one(&pool, ClaimFrom::Any, false).await?).as_deref(),
+        Some("reattest")
     );
     Ok(())
 }
@@ -831,7 +865,9 @@ async fn a_regular_claim_takes_the_kept_lane_first() -> anyhow::Result<()> {
     let mut labels = Vec::new();
     // eight slots, lane 0 running six: lane 1, then lane 2 (lane 1 runs its one), then lane 2 again with lane 1 empty, then lane 0
     for running in [[6, 0, 0], [6, 1, 0], [6, 0, 0], [6, 0, 1]] {
-        let claimed = claim_regular(&pool, 8, &running).await?.map(|c| c.job.id);
+        let claimed = claim_regular(&pool, 8, &running, false)
+            .await?
+            .map(|c| c.job.id);
         labels.push(match claimed {
             Some(id) => {
                 sqlx::query_scalar("SELECT payload->>'label' FROM jobs WHERE id = $1")
