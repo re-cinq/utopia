@@ -339,6 +339,33 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
         .bind(f.kb.to_string())
         .fetch_one(&f.pool)
         .await?;
+        // while an earlier run of the same base is running, the queued run waits its turn (RC-025) and reads nothing
+        let (twin,): (i64,) = sqlx::query_as(
+            "INSERT INTO jobs (kind, payload, status, locked_at)
+             VALUES ('materialize_inferences', jsonb_build_object('kb_id', $1::text), 'running', now() - interval '1 minute')
+             RETURNING id",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        assert!(
+            crate::dispatch(&f.state, &job).await.is_err(),
+            "the run is deferred behind the running one"
+        );
+        let (ran,): (bool,) = sqlx::query_as(
+            "SELECT last_inference_at IS NOT NULL FROM knowledge_bases WHERE id = $1",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        assert!(
+            f.concluded(by_cleanup).await? && !ran,
+            "a deferred run derives nothing and records no run"
+        );
+        sqlx::query("DELETE FROM jobs WHERE id = $1")
+            .bind(twin)
+            .execute(&f.pool)
+            .await?;
         crate::dispatch(&f.state, &job).await?;
         assert!(
             !f.concluded(by_cleanup).await?,
