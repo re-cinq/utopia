@@ -740,13 +740,19 @@ pub(crate) const LIVE_BY_EXTERNAL_KEYS_SQL: &str = "SELECT * FROM documents
       ORDER BY id
         FOR NO KEY UPDATE";
 
-/// Lock and return the live documents of `source_id` filed under any of `keys` (RC-039); keys
-/// with no live document are left out.
+/// Lock the source row, then lock and return the live documents of `source_id` filed under any of
+/// `keys` (RC-039); keys with no live document are left out.
 pub async fn lock_live_by_external_keys(
     tx: &mut Transaction<'_, Postgres>,
     source_id: Uuid,
     keys: &[String],
 ) -> AppResult<Vec<Document>> {
+    // Source before document, the order a deletion or purge takes (`lock_document_source_tx`, RC-010).
+    // KEY SHARE waits for those, which hold the source FOR UPDATE, but not for a push's run bookkeeping.
+    sqlx::query("SELECT id FROM sources WHERE id = $1 FOR KEY SHARE")
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
     Ok(sqlx::query_as(LIVE_BY_EXTERNAL_KEYS_SQL)
         .bind(source_id)
         .bind(keys)
@@ -763,12 +769,15 @@ pub async fn current_versions(
 ) -> AppResult<Vec<(Uuid, DocumentVersion)>> {
     let (ids, digests): (Vec<Uuid>, Vec<String>) = documents.iter().cloned().unzip();
     let rows: Vec<(Uuid, i32, String, i64, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT DISTINCT ON (v.document_id)
-                v.document_id, v.version, v.sha256, v.size_bytes, v.ingested_at
+        "SELECT current.id, v.version, v.sha256, v.size_bytes, v.ingested_at
            FROM unnest($1::uuid[], $2::text[]) AS current(id, sha256)
-           JOIN document_versions v
-             ON v.document_id = current.id AND v.sha256 = current.sha256
-          ORDER BY v.document_id, v.version DESC",
+           CROSS JOIN LATERAL (
+                SELECT version, sha256, size_bytes, ingested_at
+                  FROM document_versions
+                 WHERE document_id = current.id AND sha256 = current.sha256
+                 ORDER BY version DESC
+                 LIMIT 1
+           ) v",
     )
     .bind(&ids)
     .bind(&digests)

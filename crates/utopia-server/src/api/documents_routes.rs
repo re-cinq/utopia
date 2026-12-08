@@ -307,7 +307,9 @@ fn no_read_slot() -> Response {
 /// the retained current version. The whole batch takes one slot and runs on the interactive pool;
 /// it locks its live documents in one query, finds their current versions in a second, and reads
 /// each original while the locks hold. Ids not live under their key, purged or never pushed are
-/// listed under `missing`; the answer keeps the order asked and names a repeated id once.
+/// listed under `missing`; the answer keeps the order asked and names a repeated id once, trimmed.
+/// A batch whose documents hold more than `batch_bytes` answers 413 before it reads them, unless it
+/// holds a single document.
 pub async fn by_external_ids(
     State(state): State<AppState>,
     reader: SessionOrToken,
@@ -337,18 +339,21 @@ pub async fn by_external_ids(
         return Err(AppError::NotFound.into());
     }
 
+    // Trimmed as the single read trims, then each id once in the order first asked. An id with a
+    // NUL cannot be a key (Postgres text has no NUL), so it stays out of the query and is missing.
     let mut seen = HashSet::new();
-    let asked: Vec<(&str, String)> = body
+    let asked: Vec<(&str, Option<String>)> = body
         .external_ids
         .iter()
-        .map(String::as_str)
+        .map(|external_id| external_id.trim())
         .filter(|external_id| seen.insert(*external_id))
         .map(|external_id| {
-            let key = crate::pushed_keys::pushed_key(&source, external_id.trim());
+            let key = (!external_id.contains('\0'))
+                .then(|| crate::pushed_keys::pushed_key(&source, external_id));
             (external_id, key)
         })
         .collect();
-    let keys: Vec<String> = asked.iter().map(|(_, key)| key.clone()).collect();
+    let keys: Vec<String> = asked.iter().filter_map(|(_, key)| key.clone()).collect();
 
     let mut tx = state.pool.begin().await?;
     let live =
@@ -359,6 +364,22 @@ pub async fn by_external_ids(
             .await?
             .into_iter()
             .collect();
+    // Judged on the ledger before any original is read, so an oversized batch holds no bytes. One
+    // document is always answered, so a client that splits down to single ids is never stuck.
+    let total: i64 = versions.values().map(|version| version.size_bytes).sum();
+    if live.len() > 1 && total > state.reads_by_external_id.batch_bytes {
+        return Ok((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": format!(
+                    "The documents asked for hold {total} bytes, more than the {} a batch may answer; ask for fewer ids at once",
+                    state.reads_by_external_id.batch_bytes
+                ),
+                "code": "batch_too_large",
+            })),
+        )
+            .into_response());
+    }
     let mut by_key: HashMap<String, Retained> = HashMap::new();
     for document in live {
         let version = versions.remove(&document.id).ok_or_else(|| {
@@ -397,7 +418,7 @@ pub async fn by_external_ids(
     let mut documents = Vec::new();
     let mut missing = Vec::new();
     for (external_id, key) in &asked {
-        match by_key.get(key) {
+        match key.as_ref().and_then(|key| by_key.get(key)) {
             Some(Retained {
                 document,
                 version,

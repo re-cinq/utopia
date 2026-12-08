@@ -231,7 +231,7 @@ Content-Type: application/json
 }
 ```
 
-It takes the same credentials as the single read. Each identity that is live under this source comes back once in `documents`, in the order asked, with its current version's text; every other one (never pushed, marked "Not in source", in the trash or purged) is listed under `missing`. There is no `versions` list. More than 500 identities is `400`, and a source that is not an API or Statements source is `404` for the whole request. When too many reads by external id run at once, the request answers `503` with `Retry-After: 1`.
+It takes the same credentials as the single read. Identities are trimmed of surrounding spaces, as in the single read. Each identity that is live under this source comes back once in `documents`, in the order first asked, with its current version's text; every other one (never pushed, marked "Not in source", in the trash or purged) is listed under `missing`. There is no `versions` list. More than 500 identities is `400`. When the documents asked for hold more than 32 MiB together, the request answers `413` with `"code": "batch_too_large"`; ask for fewer at once. A request that finds a single document is always answered, whatever its size. A source that is not an API or Statements source is `404` for the whole request. When too many reads by external id run at once, the request answers `503` with `Retry-After: 1`.
 
 ## Searching what you pushed
 
