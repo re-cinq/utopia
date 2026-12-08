@@ -23,13 +23,13 @@ was a peak, not a leak.
 
 **A cleanup batch that deleted a document queues one `materialize_inferences` run of the base,
 when the base's switch is on, and does not run the inference itself; a run already queued is not
-queued again.** ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
+queued again.** ([validated by a_cleanup_queues_one_run_only_after_a_delete_with_the_switch_on](crates/utopia-server/src/api/sources_cleanup_tests.rs#L599))
 
 The queued run is a normal task, so the one-run-per-base guard of RC-025 applies to it: while an
-earlier run of the base is running, it is deferred and reads nothing.
+earlier run of the base is running, it is deferred and reads nothing. ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
 
 **A `materialize_inferences` run reads the base's switch again when it starts; switched off since it
-was queued, or whose base was deleted since, it derives nothing, records no run and does not fail.** ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L525))
+was queued, or whose base was deleted since, it derives nothing, records no run and does not fail.** ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L540))
 
 The inline run read the switch at the moment it ran. A queued run waits, and the switch can change
 in between; the check covers the runs the periodic scan and `reattest_facts` queue as well.
@@ -37,12 +37,12 @@ in between; the check covers the runs the periodic scan and `reattest_facts` que
 ## Consequences
 
 - A cleanup no longer reads the whole base. Its request answers after the deletes, without the
-  wait of up to 60 s for the inference.
+  wait of up to 60 s for the inference. ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
 - The derived facts follow a cleanup when a worker runs the queued task, not when the request
-  answers. Until then, conclusions that rested on the deleted documents still show.
-- A single `DELETE /documents/{id}`, an undo and a revival by sync still run the inference
-  inline (`settle_derivations`). They delete or restore one document at a time and were not seen
-  in the incident. Moving them to the queue is a separate decision.
+  answers. Until then, conclusions that rested on the deleted documents still show. ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
+- A single `DELETE /documents/{id}` still runs the inference inline (`settle_derivations`). ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
+  This record does not touch an undo or a revival by sync either; they handle one document at a
+  time and were not seen in the incident. Moving them to the queue is a separate decision.
 - The inference itself still reads the whole base at once. Reading it in portions is a separate
   change.
 - The switch is read before the run records its start, not in the same statement. A switch turned

@@ -470,8 +470,11 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         utopia_store::documents::mark_missing_keys(&f.pool, f.source, &keys).await?;
         let before = queued(f.pool.clone(), f.source).await?;
         let budget = std::time::Duration::from_secs(45);
+        f.drop_queued_inference().await?;
         let first = super::continue_cleanup_within(&f.state, f.kb, f.source, budget, 1).await?;
         let after_first = queued(f.pool.clone(), f.source).await?;
+        // RC-037: the task's batch queues the base's inference run, as the request's does
+        let inference_queued = f.queued_inference().await?;
         // a document found again after the cleanup listed it is not deleted
         let (found_again, _, _) = f.reading("cup-live").await?;
         let spared = !utopia_store::documents::delete_marked_missing(
@@ -496,7 +499,15 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         let left = utopia_store::documents::list_missing_batch(&f.pool, f.source, 10)
             .await?
             .len();
-        anyhow::Ok((before, first, after_first, second, after_last, left))
+        anyhow::Ok((
+            before,
+            first,
+            after_first,
+            second,
+            after_last,
+            left,
+            inference_queued,
+        ))
     }
     .await;
     sqlx::query("DELETE FROM jobs WHERE kind IN ('cleanup_missing', 'reattest_facts') AND (payload->>'source_id' = $1 OR payload->>'kb_id' = $2)")
@@ -505,8 +516,12 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         .execute(&f.pool)
         .await?;
     f.cleanup().await?;
-    let (before, first, after_first, second, after_last, left) = run?;
+    let (before, first, after_first, second, after_last, left, inference_queued) = run?;
     assert_eq!(before, 0);
+    assert_eq!(
+        inference_queued, 1,
+        "the task's batch queues one inference run of the base"
+    );
     assert_eq!(
         (first, after_first),
         ((1, true), 1),
@@ -572,6 +587,65 @@ async fn a_queued_run_does_nothing_once_the_switch_is_off() -> anyhow::Result<()
             locked_at: chrono::Utc::now(),
         };
         crate::dispatch(&f.state, &gone).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-037: a cleanup queues an inference run only when it deleted a document and the base's switch is on, and a run already queued covers the next batch.
+#[tokio::test]
+async fn a_cleanup_queues_one_run_only_after_a_delete_with_the_switch_on() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let cleanup = || async {
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        anyhow::ensure!(status == StatusCode::OK, "{body}");
+        anyhow::Ok(body["deleted"].clone())
+    };
+    let switch = |on: bool| {
+        sqlx::query("UPDATE knowledge_bases SET materialize_inferences = $2 WHERE id = $1")
+            .bind(f.kb)
+            .bind(on)
+            .execute(&f.pool)
+    };
+    let run = async {
+        for name in ["cup-off", "cup-first", "cup-second"] {
+            f.reading(name).await?;
+        }
+        f.drop_queued_inference().await?;
+        assert_eq!(cleanup().await?, json!(0));
+        assert_eq!(
+            f.queued_inference().await?,
+            0,
+            "a batch that deleted nothing queues no run"
+        );
+        switch(false).await?;
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-off".into()])
+            .await?;
+        assert_eq!(cleanup().await?, json!(1));
+        assert_eq!(
+            f.queued_inference().await?,
+            0,
+            "with the switch off a batch queues no run"
+        );
+        switch(true).await?;
+        for key in ["api:cup-first", "api:cup-second"] {
+            utopia_store::documents::mark_missing_keys(&f.pool, f.source, &[key.into()]).await?;
+            assert_eq!(cleanup().await?, json!(1));
+        }
+        assert_eq!(
+            f.queued_inference().await?,
+            1,
+            "a run already queued covers the next batch"
+        );
         anyhow::Ok(())
     }
     .await;

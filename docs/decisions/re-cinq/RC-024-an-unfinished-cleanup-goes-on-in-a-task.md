@@ -50,4 +50,4 @@ On the internal cluster on 2026-12-02 (re.67):
 
 ## Amendments
 
-- 2026-12-08: [RC-037](RC-037-a-cleanup-queues-its-derivation-run.md). A run ends by queuing one `materialize_inferences` run of the base instead of running the derivation itself.
+- 2026-12-08: [RC-037](RC-037-a-cleanup-queues-its-derivation-run.md). A run ends by queuing one `materialize_inferences` run of the base instead of running the derivation itself. ([validated by a_cleanup_left_unfinished_goes_on_in_a_task](crates/utopia-server/src/api/sources_cleanup_tests.rs#L450))

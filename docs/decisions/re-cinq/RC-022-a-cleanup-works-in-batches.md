@@ -56,4 +56,4 @@ On the internal cluster on 2026-12-02 (re.66, after RC-020 and RC-021):
 
 ## Amendments
 
-- 2026-12-08: [RC-037](RC-037-a-cleanup-queues-its-derivation-run.md). The derivation run at the end of a batch is no longer run in the request. The batch queues one `materialize_inferences` run of the base, so the request no longer waits up to 60 seconds for it.
+- 2026-12-08: [RC-037](RC-037-a-cleanup-queues-its-derivation-run.md). The derivation run at the end of a batch is no longer run in the request. The batch queues one `materialize_inferences` run of the base, so the request no longer waits up to 60 seconds for it. ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))

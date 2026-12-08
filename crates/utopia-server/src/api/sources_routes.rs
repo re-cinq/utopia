@@ -495,8 +495,12 @@ pub(crate) async fn cleanup_batch(
     // The premise is gone, so the derived state follows (#875), but through the queue (RC-037): a run here would read every live fact of the
     // base outside the one-run-per-base guard of `materialize_inferences` (RC-025), and on 2026-12-07 two such reads at once took the pod past
     // its memory limit. One queued run covers the whole batch, and a run already queued covers it too
+    // A run that cannot be queued is logged, not raised: the deletes are committed, and the caller still needs the count and the next batch.
+    // The scheduled run and the recomputes the deletes queued bring the derivations up to date
     if deleted > 0 {
-        queue_derivations(&state.pool, kb_id).await?;
+        if let Err(e) = queue_derivations(&state.pool, kb_id).await {
+            tracing::warn!(%kb_id, error = %e, "cleanup: inference run not queued");
+        }
     }
     state.emit_source(kb_id);
     // Documents marked while the batch ran are not on its list: look once more before saying that none is left
