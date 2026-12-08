@@ -863,7 +863,8 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
         "names": names.iter().map(|n| json!({
             "fact_id": n.fact_id, "name": n.name, "canonical": n.canonical,
             "recorded_at": n.recorded_at, "valid_from": n.valid_from, "valid_to": n.valid_to,
-            "document_ids": n.document_ids,
+            "document_ids": n.document_ids, "evidence_count": n.evidence_count,
+            "document_ids_partial": n.document_ids_partial,
         })).collect::<Vec<_>>(),
         "at": m.at, "as_of": m.as_of, "before": m.before,
         "total_facts": facts.len(), "matched_facts": kept.len(),

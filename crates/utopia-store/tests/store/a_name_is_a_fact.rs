@@ -121,6 +121,101 @@ async fn a_new_entity_carries_its_name_and_an_alias_brings_a_later_mention_home(
 }
 
 #[tokio::test]
+async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let run = async {
+        assert_eq!(names::NAME_EVIDENCE_READ, 32, "RC-038 decides 32 rows");
+        let entity = mention(&pool, &f, "src/auth.ts").await?.entity_id;
+        let fact = names::for_entity(&pool, f.kb, entity, None).await?[0].fact_id;
+        let sources = names::NAME_EVIDENCE_READ * 3;
+        // One document and one chunk per source, each citing the name: a source file that many documents mention
+        sqlx::query(
+            "WITH docs AS (
+                 INSERT INTO documents (id, kb_id, filename, sha256)
+                 SELECT gen_random_uuid(), $1, 'doc-' || n, 'sha-' || n FROM generate_series(1, $3) n
+                 RETURNING id),
+             chunks AS (
+                 INSERT INTO chunks (id, kb_id, document_id, seq, text)
+                 SELECT gen_random_uuid(), $1, id, 0, 'src/auth.ts' FROM docs
+                 RETURNING id, document_id)
+             INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
+             SELECT $2, id, document_id, 'src/auth.ts' FROM chunks",
+        )
+        .bind(f.kb)
+        .bind(fact)
+        .bind(sources as i32)
+        .execute(&pool)
+        .await?;
+        // First in key order (ids below any random one), six rows of one more document: four of them without a
+        // document, which count toward the rows read and name none, and two with it, which name it once
+        let (undocumented, twice) = (4, 2);
+        sqlx::query(
+            "WITH doc AS (
+                 INSERT INTO documents (id, kb_id, filename, sha256)
+                 VALUES (gen_random_uuid(), $1, 'twice', 'sha-twice') RETURNING id),
+             chunks AS (
+                 INSERT INTO chunks (id, kb_id, document_id, seq, text)
+                 SELECT ('00000000-0000-' || substr(md5(random()::text), 1, 4) || '-'
+                         || substr(md5(random()::text), 1, 4) || '-'
+                         || substr(md5(random()::text), 1, 12))::uuid, $1, doc.id, n, 'src/auth.ts'
+                   FROM doc, generate_series(1, $3 + $4) n
+                 RETURNING id, document_id, seq)
+             INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
+             SELECT $2, id, CASE WHEN seq > $3 THEN document_id END, 'src/auth.ts' FROM chunks",
+        )
+        .bind(f.kb)
+        .bind(fact)
+        .bind(undocumented as i32)
+        .bind(twice as i32)
+        .execute(&pool)
+        .await?;
+
+        let name = names::for_entity(&pool, f.kb, entity, None).await?.remove(0);
+        assert_eq!(
+            name.document_ids.len() as i64,
+            names::NAME_EVIDENCE_READ - undocumented - (twice - 1),
+            "the name reads its first rows, those without a document included, and lists each of their documents once"
+        );
+        let first: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT document_id FROM (
+                 SELECT document_id FROM fact_evidence WHERE fact_id = $1
+                  ORDER BY chunk_id LIMIT $2) first
+              WHERE document_id IS NOT NULL
+              ORDER BY document_id",
+        )
+        .bind(fact)
+        .bind(names::NAME_EVIDENCE_READ)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            name.document_ids, first,
+            "the documents of the first rows in key order, listed in document order"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE fact_id = $1")
+            .bind(fact)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            name.evidence_count, rows,
+            "every row is counted, those without a document included"
+        );
+        assert!(
+            name.document_ids_partial,
+            "the name says its list may leave documents out"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    teardown(&pool, &f).await?;
+    run
+}
+
+#[tokio::test]
 async fn a_name_is_neither_a_listed_fact_nor_a_degree() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());

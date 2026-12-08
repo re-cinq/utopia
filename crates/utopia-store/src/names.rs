@@ -172,7 +172,17 @@ pub fn not_a_name(fact: &str) -> String {
     )
 }
 
+/// How many evidence rows of one name an entity's name column reads for its `document_ids` (RC-038).
+///
+/// A name fact gathers one evidence row per chunk that mentions it: a source file's name in a mirrored repository has tens of
+/// thousands, and `document_id` is not in the evidence key, so listing every document read each row from the table. The name column
+/// lists the documents of its first rows in key order (`chunk_id`), so the same evidence always gives the same list; a row without a
+/// document is one of them and adds none. `evidence_count` still counts every row, from the key alone, once per name, and
+/// `document_ids_partial` says when it is above this number.
+pub const NAME_EVIDENCE_READ: i64 = 32;
+
 /// An entity's name column: the primary name first, the rest in the order first recorded. `as_of` replays to the names the store had recorded at that time.
+/// Each name lists the documents of at most [`NAME_EVIDENCE_READ`] of its evidence rows and counts all of them.
 pub async fn for_entity(
     pool: &PgPool,
     kb_id: Uuid,
@@ -183,13 +193,20 @@ pub async fn for_entity(
         "SELECT f.id AS fact_id, f.object_value->>'value' AS name,
                 lower(f.object_value->>'value') = lower(e.canonical_name) AS canonical,
                 f.recorded_at, f.valid_from, f.valid_from_precision, f.valid_to, f.valid_to_precision,
-                ARRAY(SELECT DISTINCT fe.document_id FROM fact_evidence fe
-                       WHERE fe.fact_id = f.id AND fe.document_id IS NOT NULL
-                       ORDER BY fe.document_id) AS document_ids,
-                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count
+                ARRAY(SELECT DISTINCT read.document_id
+                        FROM (SELECT fe.document_id FROM fact_evidence fe
+                               WHERE fe.fact_id = f.id
+                               ORDER BY fe.chunk_id
+                               LIMIT {NAME_EVIDENCE_READ}) read
+                       WHERE read.document_id IS NOT NULL
+                       ORDER BY read.document_id) AS document_ids,
+                evidence.n AS evidence_count,
+                evidence.n > {NAME_EVIDENCE_READ} AS document_ids_partial
            FROM facts f
            JOIN relation_types r ON r.id = f.predicate_id
            JOIN entities e ON e.id = $2
+           CROSS JOIN LATERAL (SELECT count(*) AS n FROM fact_evidence fe
+                                WHERE fe.fact_id = f.id) evidence
           WHERE f.kb_id = $1 AND r.builtin AND r.key = '{KNOWN_AS}'
             AND {owner} = $2 AND {held}
           ORDER BY canonical DESC, f.recorded_at",
