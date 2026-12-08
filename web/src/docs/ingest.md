@@ -211,6 +211,28 @@ The credential is a personal access token (or a signed-in session) of someone wh
 
 `content` is the current version's text; older versions are at `GET /api/v1/documents/{id}/content?version=N`. An identity marked "Not in source", a document in the trash or purged, and an identity this source never pushed are all `404`.
 
+To read many identities at once, send up to 500 of them in one request:
+
+```
+POST {your-utopia-base}/api/v1/kbs/{kb_id}/sources/{source_id}/documents/by-external-ids
+Authorization: Bearer utp_pat_…
+Content-Type: application/json
+
+{ "external_ids": ["note-42", "note-43", "note-44"] }
+```
+
+```json
+{
+  "documents": [
+    { "external_id": "note-42", "id": "0199…", "sha256": "9f2c…", "version": 2,
+      "updated_at": "2026-08-20T09:00:04Z", "content": "# Runbook v2 …" }
+  ],
+  "missing": ["note-43", "note-44"]
+}
+```
+
+It takes the same credentials as the single read. Identities are trimmed of surrounding spaces, as in the single read. Each identity that is live under this source comes back once in `documents`, in the order first asked, with its current version's text; every other one (never pushed, marked "Not in source", in the trash or purged) is listed under `missing`. There is no `versions` list. More than 500 identities is `400`. When the documents asked for hold more than 32 MiB together, the request answers `413` with `"code": "batch_too_large"`; ask for fewer at once. A request that finds a single document is always answered, whatever its size. A source that is not an API or Statements source is `404` for the whole request. When too many reads by external id run at once, the request answers `503` with `Retry-After: 1`.
+
 ## Searching what you pushed
 
 A service can search the base's chunks with the same personal access token. The push token is not accepted here either.

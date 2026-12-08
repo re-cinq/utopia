@@ -1065,3 +1065,584 @@ async fn reading_back_by_external_id_answers_503_while_every_slot_is_taken() -> 
     assert_eq!(status, StatusCode::OK, "{body}");
     f.cleanup().await
 }
+
+/// Reads a batch back by external ids (RC-039); does not borrow `Fixture`, like `read_back`
+async fn read_batch(
+    app: axum::Router,
+    kb: Uuid,
+    source: Uuid,
+    token: &str,
+    external_ids: &[&str],
+) -> anyhow::Result<(StatusCode, Value)> {
+    let path = format!("/api/v1/kbs/{kb}/sources/{source}/documents/by-external-ids");
+    let response = app
+        .oneshot(
+            Request::post(path)
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({ "external_ids": external_ids }).to_string(),
+                ))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await?;
+    Ok((
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    ))
+}
+
+/// Pushes one observation under `external_id` at `place`
+async fn push_at(f: &Fixture, external_id: &str, place: &str) -> anyhow::Result<()> {
+    let mut body = observation("08:14:03", place);
+    body["external_id"] = json!(external_id);
+    let (status, body) = f.push(f.source, &f.token, &body).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// The `external_id`s of a batch answer's documents, in the order answered
+fn answered(body: &Value) -> Vec<&str> {
+    body["documents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| d["external_id"].as_str().unwrap_or_default())
+        .collect()
+}
+
+/// A batch read answers each live item once, in the order asked, with the content of its current version
+/// and without a version list; an empty batch answers empty lists
+#[tokio::test]
+async fn a_batch_reads_live_items_back_once_in_the_order_asked() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "kitchen table").await?;
+    push_at(&f, "obs-2", "kitchen table").await?;
+    push_at(&f, "obs-2", "counter").await?;
+    push_at(&f, "obs-3", "shelf").await?;
+    let token = f.read_token(Some(&[f.kb])).await?;
+
+    let (status, body) = read_batch(
+        f.app.clone(),
+        f.kb,
+        f.source,
+        &token,
+        &["obs-3", "obs-1", "obs-2", "obs-1"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(answered(&body), ["obs-3", "obs-1", "obs-2"], "{body}");
+    assert_eq!(body["missing"], json!([]));
+    let second = &body["documents"][2];
+    let content: Value = serde_json::from_str(second["content"].as_str().unwrap_or_default())?;
+    assert_eq!(content["e"][1][0], "counter", "the current content");
+    let doc = documents::find_by_external_key(&f.pool, f.source, "statements:obs-2")
+        .await?
+        .expect("obs-2 is stored");
+    assert_eq!(
+        (
+            &second["id"],
+            &second["sha256"],
+            &second["version"],
+            second.get("versions")
+        ),
+        (&json!(doc.id), &json!(doc.sha256), &json!(2), None),
+        "{second}"
+    );
+    assert!(second["updated_at"].is_string(), "{second}");
+
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &[]).await?;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, json!({ "documents": [], "missing": [] }))
+    );
+    f.cleanup().await
+}
+
+/// A trashed, a purged, a tombstoned and a never pushed id are listed under `missing`, in the order asked,
+/// while the live item in the same batch is answered
+#[tokio::test]
+async fn a_batch_lists_trashed_purged_tombstoned_and_unknown_ids_as_missing() -> anyhow::Result<()>
+{
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for external_id in ["live", "trashed", "purged", "tombstoned"] {
+        push_at(&f, external_id, "counter").await?;
+    }
+    let (status, body) = f
+        .push(
+            f.source,
+            &f.token,
+            &json!({ "external_id": "tombstoned", "deleted": true }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for external_id in ["trashed", "purged"] {
+        let doc = documents::find_by_external_key(
+            &f.pool,
+            f.source,
+            &format!("statements:{external_id}"),
+        )
+        .await?
+        .expect("stored");
+        documents::delete(&f.pool, f.kb, doc.id, None).await?;
+        if external_id == "purged" {
+            documents::purge(&f.pool, f.kb, doc.id).await?;
+        }
+    }
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(
+        f.app.clone(),
+        f.kb,
+        f.source,
+        &token,
+        &["never-pushed", "trashed", "live", "purged", "tombstoned"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(answered(&body), ["live"], "{body}");
+    assert_eq!(
+        body["missing"],
+        json!(["never-pushed", "trashed", "purged", "tombstoned"])
+    );
+    f.cleanup().await
+}
+
+/// 500 ids are read; 501 are refused with 400 naming the limit, before any slot is taken
+#[tokio::test]
+async fn a_batch_of_more_than_500_ids_is_refused_with_400() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let token = f.read_token(None).await?;
+    let ids: Vec<String> = (0..501).map(|n| format!("obs-{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &ids[..500]).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["missing"].as_array().map(Vec::len), Some(500));
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &ids).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("500"),
+        "the refusal names the limit: {body}"
+    );
+    f.cleanup().await
+}
+
+/// A source that takes no push has no batch read: 404 for the whole request, as for the single read
+#[tokio::test]
+async fn a_batch_on_a_source_that_takes_no_push_is_404() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let folder = Uuid::now_v7();
+    sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES ($1,$2,'folder','docs')")
+        .bind(folder)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(f.app.clone(), f.kb, folder, &token, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::OK, "the push source next to it: {body}");
+    f.cleanup().await
+}
+
+/// A reader whose token is for another base gets 404 and no content; without a credential it is 401
+#[tokio::test]
+async fn a_batch_is_refused_to_a_reader_without_access() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let elsewhere = f.read_token(Some(&[Uuid::now_v7()])).await?;
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &elsewhere, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _) =
+        read_batch(f.app.clone(), f.kb, f.source, "utp_not-a-token", &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &f.session, &["obs-1"]).await?;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, vec!["obs-1"]),
+        "the member's own session reads it: {body}"
+    );
+    f.cleanup().await
+}
+
+/// A whole batch takes one slot: with one slot free a batch of three is served, and with none it answers
+/// 503 with Retry-After once its wait is over
+#[tokio::test]
+async fn a_batch_takes_one_slot_and_answers_503_when_none_is_free() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for external_id in ["obs-1", "obs-2", "obs-3"] {
+        push_at(&f, external_id, "counter").await?;
+    }
+    let token = f.read_token(None).await?;
+    let mut state = f.state.clone();
+    state.reads_by_external_id.wait = std::time::Duration::from_millis(200);
+    let slots = state.reads_by_external_id.slots.clone();
+    let cfg = utopia_core::config::AppConfig {
+        data_dir: f._dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let app = super::super::router(state, &cfg);
+
+    let all_but_one = slots
+        .clone()
+        .acquire_many_owned(slots.available_permits() as u32 - 1)
+        .await?;
+    let ids = ["obs-1", "obs-2", "obs-3"];
+    let (status, body) = read_batch(app.clone(), f.kb, f.source, &token, &ids).await?;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, ids.to_vec()),
+        "{body}"
+    );
+    let last = slots.clone().acquire_owned().await?;
+    let busy = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/kbs/{}/sources/{}/documents/by-external-ids",
+                f.kb, f.source
+            ))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::from(json!({ "external_ids": ids }).to_string()))?,
+        )
+        .await?;
+    assert_eq!(
+        (
+            busy.status(),
+            busy.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
+    );
+    drop((all_but_one, last));
+    f.cleanup().await
+}
+
+/// An item pushed back to an earlier content answers the newest version with that content, not the first one
+#[tokio::test]
+async fn a_batch_answers_the_newest_version_with_the_current_digest() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for place in ["kitchen table", "counter", "kitchen table"] {
+        push_at(&f, "obs-1", place).await?;
+    }
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1"]).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["documents"][0]["version"], json!(3), "{body}");
+    f.cleanup().await
+}
+
+/// Ids are trimmed before repeats are dropped, as the single read trims: the first occurrence keeps its place,
+/// and the answer names the trimmed id
+#[tokio::test]
+async fn a_batch_trims_ids_before_it_drops_repeats() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(
+        f.app.clone(),
+        f.kb,
+        f.source,
+        &token,
+        &[" never ", " obs-1", "obs-1 ", "never", "obs-1"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (answered(&body), &body["missing"]),
+        (vec!["obs-1"], &json!(["never"])),
+        "{body}"
+    );
+    f.cleanup().await
+}
+
+/// An id with a NUL character cannot be a key: it is listed as missing instead of failing the batch
+#[tokio::test]
+async fn an_id_with_a_nul_character_is_missing() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let token = f.read_token(None).await?;
+    let (status, body) = read_batch(
+        f.app.clone(),
+        f.kb,
+        f.source,
+        &token,
+        &["obs-1", "obs\u{0}-2"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (answered(&body), &body["missing"]),
+        (vec!["obs-1"], &json!(["obs\u{0}-2"])),
+        "{body}"
+    );
+    f.cleanup().await
+}
+
+/// Several documents above the byte budget answer 413 so the client splits the batch; one document alone is
+/// always answered, whatever its size, and so is a batch with one live document among missing ids
+#[tokio::test]
+async fn a_batch_over_its_byte_budget_is_413_and_a_single_document_is_answered(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    push_at(&f, "obs-2", "shelf").await?;
+    let token = f.read_token(None).await?;
+    let mut state = f.state.clone();
+    state.reads_by_external_id.batch_bytes = 1;
+    let cfg = utopia_core::config::AppConfig {
+        data_dir: f._dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let app = super::super::router(state, &cfg);
+
+    let (status, body) =
+        read_batch(app.clone(), f.kb, f.source, &token, &["obs-1", "obs-2"]).await?;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::PAYLOAD_TOO_LARGE, &json!("batch_too_large")),
+        "{body}"
+    );
+    let (status, body) =
+        read_batch(app.clone(), f.kb, f.source, &token, &["obs-1", "never"]).await?;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, vec!["obs-1"]),
+        "{body}"
+    );
+    let (status, body) =
+        read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1", "obs-2"]).await?;
+    assert_eq!(status, StatusCode::OK, "within the default budget: {body}");
+    f.cleanup().await
+}
+
+/// A batch locks the source before its documents, as a deletion does (RC-010): it waits for a deletion that
+/// holds the source row, and does not wait for a push that only updates it
+#[tokio::test]
+async fn a_batch_waits_for_a_deletion_that_holds_its_source_but_not_for_a_push(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let token = f.read_token(None).await?;
+
+    let mut push = f.pool.begin().await?;
+    sqlx::query("UPDATE sources SET name = name WHERE id = $1")
+        .bind(f.source)
+        .execute(&mut *push)
+        .await?;
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1"]),
+    )
+    .await??;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    push.rollback().await?;
+
+    let mut deletion = f.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *deletion)
+        .await?;
+    sqlx::query("SELECT id FROM sources WHERE id = $1 FOR UPDATE")
+        .bind(f.source)
+        .execute(&mut *deletion)
+        .await?;
+    let (app, kb, source) = (f.app.clone(), f.kb, f.source);
+    let read = tokio::spawn(async move { read_batch(app, kb, source, &token, &["obs-1"]).await });
+    let mut waiting = false;
+    for _ in 0..500 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&f.pool)
+        .await?;
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waiting, "the batch waits on the deletion's source lock");
+    deletion.commit().await?;
+    let (status, body) = read.await??;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, vec!["obs-1"]),
+        "{body}"
+    );
+    f.cleanup().await
+}
+
+/// A source deleted after the batch looked it up leaves no row to lock: the batch answers 404, as the single
+/// read does, instead of listing every id as missing
+#[tokio::test]
+async fn a_batch_on_a_source_deleted_while_it_waits_is_404() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let token = f.read_token(None).await?;
+
+    let mut deletion = f.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *deletion)
+        .await?;
+    sqlx::query("DELETE FROM sources WHERE id = $1")
+        .bind(f.source)
+        .execute(&mut *deletion)
+        .await?;
+    let (app, kb, source) = (f.app.clone(), f.kb, f.source);
+    let read = tokio::spawn(async move { read_batch(app, kb, source, &token, &["obs-1"]).await });
+    assert!(
+        blocked_by(&f.pool, holder).await?,
+        "the batch waits on the deleted source row"
+    );
+    deletion.commit().await?;
+    let (status, body) = read.await??;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    f.cleanup().await
+}
+
+/// The batch holds its documents `FOR KEY SHARE`, which extraction's locks and updates do not wait for: while
+/// another transaction holds a document `FOR NO KEY UPDATE` and updates it and its chunks, as queueing an
+/// extraction does, the batch is still answered, so the two cannot deadlock over the order they lock in
+#[tokio::test]
+async fn a_batch_does_not_wait_for_an_extraction_that_holds_its_document() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let doc = documents::find_by_external_key(&f.pool, f.source, "statements:obs-1")
+        .await?
+        .expect("obs-1 is stored");
+    let token = f.read_token(None).await?;
+
+    let mut extraction = f.pool.begin().await?;
+    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(doc.id)
+        .execute(&mut *extraction)
+        .await?;
+    sqlx::query("UPDATE chunks SET extracted_at = NULL WHERE document_id = $1")
+        .bind(doc.id)
+        .execute(&mut *extraction)
+        .await?;
+    sqlx::query(
+        "UPDATE documents SET graph_status = 'queued', extract_epoch = extract_epoch + 1 WHERE id = $1",
+    )
+    .bind(doc.id)
+    .execute(&mut *extraction)
+    .await?;
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1"]),
+    )
+    .await??;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, vec!["obs-1"]),
+        "{body}"
+    );
+    extraction.rollback().await?;
+    f.cleanup().await
+}
+
+/// While a batch holds its documents, nothing can remove an original under it: a purge, a replacement of the
+/// content and a deletion all wait. Purge and replacement lock the document `FOR UPDATE`; a deletion (which a purge
+/// needs first) locks the source `FOR UPDATE`
+#[tokio::test]
+async fn a_deletion_and_a_purge_wait_for_a_batch_that_holds_the_document() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let doc = documents::find_by_external_key(&f.pool, f.source, "statements:obs-1")
+        .await?
+        .expect("obs-1 is stored");
+
+    let mut batch = f.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *batch)
+        .await?;
+    let held =
+        documents::lock_live_by_external_keys(&mut batch, f.source, &["statements:obs-1".into()])
+            .await?;
+    assert_eq!(held.len(), 1);
+
+    // The lock purge and replacement take on the document
+    let pool = f.pool.clone();
+    let purge_lock = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(doc.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        anyhow::Ok(())
+    });
+    assert!(
+        blocked_by(&f.pool, holder).await?,
+        "a purge's lock on the document waits for the batch"
+    );
+    let (pool, kb) = (f.pool.clone(), f.kb);
+    let deletion = tokio::spawn(async move { documents::delete(&pool, kb, doc.id, None).await });
+    let mut both = false;
+    for _ in 0..500 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(holder)
+        .fetch_one(&f.pool)
+        .await?;
+        if blocked >= 2 {
+            both = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(both, "the deletion waits for the batch too");
+    batch.commit().await?;
+    purge_lock.await??;
+    deletion.await??;
+    documents::purge(&f.pool, f.kb, doc.id).await?;
+    f.cleanup().await
+}
+
+/// Waits until some backend is blocked by `holder`
+async fn blocked_by(pool: &sqlx::PgPool, holder: i32) -> anyhow::Result<bool> {
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if waiting {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(false)
+}

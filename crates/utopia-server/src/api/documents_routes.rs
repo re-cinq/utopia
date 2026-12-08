@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use utopia_core::models::{Document, Role};
@@ -236,12 +238,7 @@ pub async fn by_external_id(
     let slots = &state.reads_by_external_id;
     let Ok(slot) = tokio::time::timeout(slots.wait, slots.slots.clone().acquire_owned()).await
     else {
-        return Ok((
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "1")],
-            Json(json!({ "error": "Too many reads by external id at once; retry shortly" })),
-        )
-            .into_response());
+        return Ok(no_read_slot());
     };
     let _slot = slot.map_err(anyhow::Error::from)?;
     let state = state.for_interactive_reads();
@@ -284,6 +281,180 @@ pub async fn by_external_id(
         "versions": versions,
     });
     Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// The most external ids one batch read may ask for (RC-039).
+pub const EXTERNAL_IDS_LIMIT: usize = 500;
+
+#[derive(Deserialize)]
+pub struct ExternalIdsBody {
+    pub external_ids: Vec<String>,
+}
+
+/// Answer 503 with Retry-After: no slot for a read by external id came free in time (RC-036).
+fn no_read_slot() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        Json(json!({ "error": "Too many reads by external id at once; retry shortly" })),
+    )
+        .into_response()
+}
+
+/// Read many pushed documents back by external id in one request (RC-039).
+///
+/// The same reader, base and source rules as `by_external_id`, and the same notion of live and of
+/// the retained current version. The whole batch takes one slot and runs on the interactive pool;
+/// it locks its live documents in one query, finds their current versions in a second, and reads
+/// each original while the locks hold. Ids not live under their key, purged or never pushed are
+/// listed under `missing`; the answer keeps the order asked and names a repeated id once, trimmed.
+/// A batch whose documents hold more than `batch_bytes` answers 413 before it reads them, unless it
+/// holds a single document.
+pub async fn by_external_ids(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, source_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ExternalIdsBody>,
+) -> ApiResult<Response> {
+    if body.external_ids.len() > EXTERNAL_IDS_LIMIT {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("At most {EXTERNAL_IDS_LIMIT} external ids per request"),
+                "code": "too_many_external_ids",
+            })),
+        )
+            .into_response());
+    }
+    let slots = &state.reads_by_external_id;
+    let Ok(slot) = tokio::time::timeout(slots.wait, slots.slots.clone().acquire_owned()).await
+    else {
+        return Ok(no_read_slot());
+    };
+    let _slot = slot.map_err(anyhow::Error::from)?;
+    let state = state.for_interactive_reads();
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let source = super::sources_routes::source_in_kb(&state, kb_id, source_id).await?;
+    if !crate::pushed_keys::is_push_kind(&source.kind) {
+        return Err(AppError::NotFound.into());
+    }
+
+    // Trimmed as the single read trims, then each id once in the order first asked. An id with a
+    // NUL cannot be a key (Postgres text has no NUL), so it stays out of the query and is missing.
+    let mut seen = HashSet::new();
+    let asked: Vec<(&str, Option<String>)> = body
+        .external_ids
+        .iter()
+        .map(|external_id| external_id.trim())
+        .filter(|external_id| seen.insert(*external_id))
+        .map(|external_id| {
+            let key = (!external_id.contains('\0'))
+                .then(|| crate::pushed_keys::pushed_key(&source, external_id));
+            (external_id, key)
+        })
+        .collect();
+    let keys: Vec<String> = asked.iter().filter_map(|(_, key)| key.clone()).collect();
+
+    let mut tx = state.pool.begin().await?;
+    let live =
+        utopia_store::documents::lock_live_by_external_keys(&mut tx, source.id, &keys).await?;
+    let current: Vec<(Uuid, String)> = live.iter().map(|d| (d.id, d.sha256.clone())).collect();
+    let mut versions: HashMap<Uuid, utopia_store::documents::DocumentVersion> =
+        utopia_store::documents::current_versions(&mut tx, &current)
+            .await?
+            .into_iter()
+            .collect();
+    // Judged on the ledger before any original is read, so an oversized batch holds no bytes. One
+    // document is always answered, so a client that splits down to single ids is never stuck.
+    let total: i64 = versions.values().map(|version| version.size_bytes).sum();
+    if live.len() > 1 && total > state.reads_by_external_id.batch_bytes {
+        return Ok((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": format!(
+                    "The documents asked for hold {total} bytes, more than the {} a batch may answer; ask for fewer ids at once",
+                    state.reads_by_external_id.batch_bytes
+                ),
+                "code": "batch_too_large",
+            })),
+        )
+            .into_response());
+    }
+    // Each original becomes the answer's text as soon as it is read, without a copy when it is valid
+    // UTF-8, and is moved, not copied, into the answer below: a batch holds its content about once,
+    // plus the serialized body.
+    let mut by_key: HashMap<String, BatchDocument> = HashMap::new();
+    for document in live {
+        let version = versions.remove(&document.id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "document {} has no ledger version for its current digest",
+                document.id
+            )
+        })?;
+        let bytes = state
+            .blob
+            .get(&version.sha256)
+            .await
+            .map_err(|_| missing_blob_invariant(document.id, &version.sha256))?;
+        if version.size_bytes != bytes.len() as i64 {
+            return Err(anyhow::anyhow!(
+                "document {} version {} has an inaccurate ledger size",
+                document.id,
+                version.version
+            )
+            .into());
+        }
+        let Some(key) = document.external_key else {
+            continue;
+        };
+        let content = String::from_utf8(bytes)
+            .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned());
+        by_key.insert(
+            key,
+            BatchDocument {
+                external_id: String::new(),
+                id: document.id,
+                sha256: document.sha256,
+                version: version.version,
+                updated_at: document.updated_at,
+                content,
+            },
+        );
+    }
+    tx.commit().await?;
+
+    let mut answer = BatchAnswer {
+        documents: Vec::with_capacity(by_key.len()),
+        missing: Vec::new(),
+    };
+    for (external_id, key) in asked {
+        match key.and_then(|key| by_key.remove(&key)) {
+            Some(found) => answer.documents.push(BatchDocument {
+                external_id: external_id.to_string(),
+                ..found
+            }),
+            None => answer.missing.push(external_id.to_string()),
+        }
+    }
+    Ok((StatusCode::OK, Json(answer)).into_response())
+}
+
+/// One document of a batch read's answer (RC-039).
+#[derive(Serialize)]
+struct BatchDocument {
+    external_id: String,
+    id: Uuid,
+    sha256: String,
+    version: i32,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    content: String,
+}
+
+/// A batch read's answer: the live documents in the order asked, and the ids that are not live.
+#[derive(Serialize)]
+struct BatchAnswer {
+    documents: Vec<BatchDocument>,
+    missing: Vec<String>,
 }
 
 /// Batch upload (multipart, several files allowed). Duplicate content (same sha256 in the same KB) is skipped.

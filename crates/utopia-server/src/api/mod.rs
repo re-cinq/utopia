@@ -485,6 +485,11 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/kbs/{id}/sources/{source_id}/documents/by-external-id",
             get(documents_routes::by_external_id),
         )
+        // The same read for up to 500 external ids at once (RC-039): the ids go in the body
+        .route(
+            "/kbs/{id}/sources/{source_id}/documents/by-external-ids",
+            post(documents_routes::by_external_ids),
+        )
         .route(
             "/kbs/{id}/sources/{source_id}/re-extract",
             post(sources_routes::re_extract),

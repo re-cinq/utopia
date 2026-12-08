@@ -61,10 +61,13 @@ pub struct ReadSlots {
     pub slots: Arc<tokio::sync::Semaphore>,
     /// Past this a read answers 503 with Retry-After, as long as the pool's own wait for a connection
     pub wait: std::time::Duration,
+    /// The most bytes of originals one batch read answers; a batch of several documents above it is 413 (RC-039)
+    pub batch_bytes: i64,
 }
 
 impl ReadSlots {
     pub const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    pub const BATCH_BYTES: i64 = 32 * 1024 * 1024;
 }
 
 /// Half of the pool's connections, at least one.
@@ -107,6 +110,7 @@ impl AppState {
             reads_by_external_id: ReadSlots {
                 slots: half_of(&pool),
                 wait: ReadSlots::WAIT,
+                batch_bytes: ReadSlots::BATCH_BYTES,
             },
             interactive_pool: pool.clone(),
             pool,
