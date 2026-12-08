@@ -859,8 +859,11 @@ pub struct NameView {
     pub valid_from_precision: Option<String>,
     pub valid_to: Option<DateTime<Utc>>,
     pub valid_to_precision: Option<String>,
+    /// The documents of the name's first evidence rows only (RC-038): see `document_ids_partial`
     pub document_ids: Vec<Uuid>,
     pub evidence_count: i64,
+    /// True when the name has more evidence rows than `document_ids` was read from, so the list may leave documents out
+    pub document_ids_partial: bool,
 }
 
 /// Fact rows for the entity detail page (timeline).

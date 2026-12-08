@@ -198,7 +198,9 @@ pub async fn for_entity(
                                ORDER BY fe.chunk_id
                                LIMIT {NAME_EVIDENCE_READ}) read
                        ORDER BY read.document_id) AS document_ids,
-                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count
+                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
+                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) > {NAME_EVIDENCE_READ}
+                    AS document_ids_partial
            FROM facts f
            JOIN relation_types r ON r.id = f.predicate_id
            JOIN entities e ON e.id = $2

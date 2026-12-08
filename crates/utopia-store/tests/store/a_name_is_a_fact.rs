@@ -176,6 +176,20 @@ async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_coun
             "the count still covers every source: {} of at least {sources}",
             name.evidence_count
         );
+        assert!(
+            name.document_ids_partial,
+            "the name says its list may leave documents out"
+        );
+        names::record(&pool, f.kb, entity, "auth.ts", None, None).await?;
+        let short = names::for_entity(&pool, f.kb, entity, None)
+            .await?
+            .into_iter()
+            .find(|n| n.name == "auth.ts")
+            .unwrap();
+        assert!(
+            !short.document_ids_partial,
+            "a name with few sources lists them all"
+        );
         anyhow::Ok(())
     }
     .await;

@@ -24,8 +24,11 @@ in key order, listed in document order, and still counts every row.** ([validate
 The count reads only the evidence key, so it stays exact without touching the rows. Taking the first
 rows in key order keeps the list the same for the same evidence, whatever plan the database picks.
 
-**The MCP entity tool gives each name its `evidence_count` and `document_ids_partial`, true when the
-name has more evidence rows than the list reads.** ([validated by entity_facts_says_when_a_names_document_list_is_partial](crates/utopia-server/src/api/mcp_tests.rs#L1156))
+**Each name says `document_ids_partial`, true when it has more evidence rows than the list reads, so
+a caller knows the list may leave documents out.** ([validated by a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all](crates/utopia-store/tests/store/a_name_is_a_fact.rs#L124))
+
+- The entity detail route serializes the name as it is, so it carries the flag.
+- The MCP entity tool passes the flag and `evidence_count` on. ([validated by entity_facts_says_when_a_names_document_list_is_partial](crates/utopia-server/src/api/mcp_tests.rs#L1156))
 
 ## Consequences
 

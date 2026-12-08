@@ -1125,8 +1125,11 @@ export interface NameView {
   valid_from_precision: string | null;
   valid_to: string | null;
   valid_to_precision: string | null;
+  /** The documents of the name's first evidence rows only (RC-038) */
   document_ids: string[];
   evidence_count: number;
+  /** True when `document_ids` may leave documents out */
+  document_ids_partial: boolean;
 }
 
 /** Qualifiers recorded by the document's role words on an open statement (0044): a value or an entity */
