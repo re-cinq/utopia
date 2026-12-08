@@ -21,8 +21,10 @@ read took 87 ms; it is the cold reads of scattered rows that cost the time.
 **A name lists the documents of at most 32 of its evidence rows (`NAME_EVIDENCE_READ`), the first
 in key order, listed in document order, and still counts every row.** ([validated by a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all](crates/utopia-store/tests/store/a_name_is_a_fact.rs#L124))
 
-The count reads only the evidence key, so it stays exact without touching the rows. Taking the first
-rows in key order keeps the list the same for the same evidence, whatever plan the database picks.
+The count reads only the evidence key, once per name, so it stays exact without touching the rows.
+Taking the first rows in key order keeps the list the same for the same evidence, whatever plan the
+database picks. A row without a document is one of those rows and adds no document, so the read
+never goes past 32 rows.
 
 **Each name says `document_ids_partial`, true when it has more evidence rows than the list reads, so
 a caller knows the list may leave documents out.** ([validated by a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all](crates/utopia-store/tests/store/a_name_is_a_fact.rs#L124))

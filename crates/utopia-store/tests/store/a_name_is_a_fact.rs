@@ -150,17 +150,37 @@ async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_coun
         .bind(sources as i32)
         .execute(&pool)
         .await?;
+        // Four rows without a document, first in key order (ids below any random one): they count toward the rows read and name no document
+        let undocumented = 4;
+        sqlx::query(
+            "WITH chunks AS (
+                 INSERT INTO chunks (id, kb_id, document_id, seq, text)
+                 SELECT ('00000000-0000-' || substr(md5(random()::text), 1, 4) || '-'
+                         || substr(md5(random()::text), 1, 4) || '-'
+                         || substr(md5(random()::text), 1, 12))::uuid, $1,
+                        (SELECT id FROM documents WHERE kb_id = $1 LIMIT 1), n, 'src/auth.ts'
+                   FROM generate_series(1, $3) n
+                 RETURNING id)
+             INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
+             SELECT $2, id, NULL, 'src/auth.ts' FROM chunks",
+        )
+        .bind(f.kb)
+        .bind(fact)
+        .bind(undocumented as i32)
+        .execute(&pool)
+        .await?;
 
         let name = names::for_entity(&pool, f.kb, entity, None).await?.remove(0);
         assert_eq!(
             name.document_ids.len() as i64,
-            names::NAME_EVIDENCE_READ,
-            "the name lists the documents of the first rows it reads, not of every row"
+            names::NAME_EVIDENCE_READ - undocumented,
+            "the name reads its first rows, those without a document included, and lists their documents"
         );
         let first: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT document_id FROM (
                  SELECT document_id FROM fact_evidence WHERE fact_id = $1
                   ORDER BY chunk_id LIMIT $2) first
+              WHERE document_id IS NOT NULL
               ORDER BY document_id",
         )
         .bind(fact)
