@@ -5,6 +5,8 @@ mod auth;
 mod blob;
 mod client_ctx;
 mod decay_sweep;
+#[cfg(test)]
+mod dispatch_in_turn;
 mod docs_corpus;
 mod errata;
 mod error;
@@ -502,6 +504,9 @@ async fn reindex_if_empty(pool: &sqlx::PgPool, search: &SearchIndex, index_dir: 
 ///
 /// Pulled out into a function rather than inlined in the closure, so that failure has **one uniform exit**:
 /// the layer above needs to look at the error chain on every failure, and inlined, every branch would have to remember to do it.
+/// Why a scheduled inference run was deferred while another base's run held the process's one run (RC-041)
+pub(crate) const ANOTHER_RUN: &str = "another inference run is going";
+
 async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow::Result<()> {
     match job.kind.as_str() {
         "noop" => {
@@ -558,8 +563,17 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     std::time::Duration::from_secs(30),
                 )));
             }
+            // One run in the process at a time (RC-041): with another base's run going this one is deferred rather than waiting in
+            // a worker slot, and the switch read above stays the one the run goes by
+            let Some(permit) = utopia_store::reasoning::try_start() else {
+                return Err(
+                    anyhow::anyhow!(ANOTHER_RUN).context(utopia_core::Deferred::new(
+                        std::time::Duration::from_secs(30),
+                    )),
+                );
+            };
             utopia_store::reasoning::mark_inference_ran(&st.pool, kb_id).await?;
-            let report = utopia_store::reasoning::materialize(&st.pool, kb_id).await?;
+            let report = utopia_store::reasoning::materialize_with(&st.pool, kb_id, permit).await?;
             // **Compare at the due time**: `materialize` already compares what this round computed against what the library holds,
             // so "comparison" is not a new mechanism. Here we only keep that comparison's result for people to see:
             // not written when nothing changed, so the ledger is not flooded by one "nothing changed" entry an hour

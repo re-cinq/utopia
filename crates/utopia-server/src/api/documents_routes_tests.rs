@@ -972,7 +972,7 @@ impl Fixture {
             max_attempts: 3,
             locked_at: Utc::now(),
         };
-        crate::dispatch(&self.state, &job).await?;
+        crate::dispatch_in_turn::dispatch_in_turn(&self.state, &job).await?;
         Ok(())
     }
 }

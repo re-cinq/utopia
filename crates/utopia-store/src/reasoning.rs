@@ -15,6 +15,8 @@
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use utopia_core::models::{AxiomViolation, DerivedFactView, OntologyDefect};
 /// Literal rule kinds. &'static str rather than an enum: it goes straight into SQL and is also used directly as a key
 type RuleKind = &'static str;
@@ -2454,7 +2456,88 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
     })
 }
 
+/// Runs one inference over the base and writes what changed (see [`materialize_here`]); waits for a run that is going.
+///
+/// **On a thread of its own (RC-041).** A run reads every asserted fact of the base and works through them in memory without
+/// yielding: on the internal cluster on 8 Dec, one over 2.5 million facts held the runtime's worker threads for about 40 s, and
+/// Utopia answered no request in that time, its health check included. The run is driven on a blocking-pool thread, so the
+/// worker threads keep serving. It still uses the same pool and the same IO driver.
+///
+/// **One run at a time in the process.** Each run holds the whole base in memory, and two overlapping runs on the large base
+/// were killed for memory (RC-037). The blocking pool has many threads, so the limit is kept here for every caller, from before
+/// the read until the run has really ended.
+///
+/// **A caller that stops waiting writes nothing.** As before the move, a dropped request leaves no derived rows without its
+/// audit entry and graph event: the run checks before its first write and before it commits, and gives up
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
+    let permit = ONE_RUN
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("the inference run limit was closed: {e}"))?;
+    materialize_with(pool, kb_id, RunPermit { _held: permit }).await
+}
+
+/// The right to start the one inference run of the process; held until the run has ended
+pub struct RunPermit {
+    _held: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// The permit for a run, when no other run is going. A scheduled run takes it before it records its run, and is deferred
+/// without it, so it never waits in a worker slot behind another base's run
+pub fn try_start() -> Option<RunPermit> {
+    ONE_RUN
+        .try_acquire()
+        .ok()
+        .map(|held| RunPermit { _held: held })
+}
+
+/// [`materialize`] with a permit already taken (see [`try_start`])
+pub async fn materialize_with(
+    pool: &PgPool,
+    kb_id: Uuid,
+    permit: RunPermit,
+) -> AppResult<DeriveReport> {
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut caller = CallerGone(Some(gone.clone()));
+    let pool = pool.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let run = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        runtime.block_on(materialize_here(&pool, kb_id, &gone))
+    })
+    .await;
+    caller.0 = None;
+    match run {
+        Ok(report) => report,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(anyhow::anyhow!("the inference run was cancelled: {e}").into()),
+    }
+}
+
+/// The one inference run the process may have going (see [`materialize`])
+static ONE_RUN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Waits until no inference run is going in this process, including one whose caller stopped waiting
+pub async fn wait_for_runs() {
+    let _ = ONE_RUN.acquire().await;
+}
+
+/// Marks that the caller of [`materialize`] stopped waiting, when it is dropped before the run returns
+struct CallerGone(Option<Arc<AtomicBool>>);
+
+impl Drop for CallerGone {
+    fn drop(&mut self) {
+        if let Some(gone) = &self.0 {
+            gone.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn materialize_here(
+    pool: &PgPool,
+    kb_id: Uuid,
+    caller_gone: &AtomicBool,
+) -> AppResult<DeriveReport> {
     let Resolved {
         edges,
         spans,
@@ -2532,6 +2615,10 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
                 attribute_rule_id: None,
                 attribute_rule_version_id: None,
             });
+    }
+    // The first write follows: a caller that stopped waiting would not record the run, so it is not written (RC-041)
+    if caller_gone.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("the caller of the inference run stopped waiting").into());
     }
     for lr in &loaded.rules {
         // Combination counts that cannot be fully expanded are written back to the rule: this number lives in the table permanently, not only flashing
@@ -2736,6 +2823,10 @@ pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> 
             .execute(&mut *tx)
             .await?;
         }
+    }
+    // A caller that stopped waiting while the run wrote gets nothing committed: the transaction rolls back when dropped (RC-041)
+    if caller_gone.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("the caller of the inference run stopped waiting").into());
     }
     tx.commit().await?;
     Ok(report)

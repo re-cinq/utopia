@@ -369,7 +369,7 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
             .bind(twin)
             .execute(&f.pool)
             .await?;
-        crate::dispatch(&f.state, &job).await?;
+        crate::dispatch_in_turn::dispatch_in_turn(&f.state, &job).await?;
         assert!(
             !f.concluded(by_cleanup).await?,
             "the conclusion that reading supported must be retired as after a single delete"
@@ -503,7 +503,7 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         .bind(f.source.to_string())
         .fetch_one(&f.pool)
         .await?;
-        crate::dispatch(&f.state, &job).await?;
+        crate::dispatch_in_turn::dispatch_in_turn(&f.state, &job).await?;
         let second = spared;
         let after_last = queued(f.pool.clone(), f.source).await?;
         let left = utopia_store::documents::list_missing_batch(&f.pool, f.source, 10)
@@ -583,7 +583,7 @@ async fn a_queued_run_does_nothing_once_the_switch_is_off() -> anyhow::Result<()
         .bind(f.kb.to_string())
         .fetch_one(&f.pool)
         .await?;
-        crate::dispatch(&f.state, &job).await?;
+        crate::dispatch_in_turn::dispatch_in_turn(&f.state, &job).await?;
         let (ran,): (bool,) =
             sqlx::query_as("SELECT last_inference_at IS NOT NULL FROM knowledge_bases WHERE id = $1")
                 .bind(f.kb)
@@ -602,7 +602,7 @@ async fn a_queued_run_does_nothing_once_the_switch_is_off() -> anyhow::Result<()
             max_attempts: 3,
             locked_at: chrono::Utc::now(),
         };
-        crate::dispatch(&f.state, &gone).await?;
+        crate::dispatch_in_turn::dispatch_in_turn(&f.state, &gone).await?;
         anyhow::Ok(())
     }
     .await;
