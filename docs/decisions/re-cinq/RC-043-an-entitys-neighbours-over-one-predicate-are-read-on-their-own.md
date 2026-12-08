@@ -16,35 +16,36 @@ data files, and was ended by the interactive pool's 30 s statement timeout; on a
 
 **`POST /kbs/{id}/entities/neighbours` with `{"entity_ids": [...], "predicate": "...", "direction": "in" | "out"}` answers
 `{"neighbours": [{"entity_id", "id", "name"}]}`: for each asked entity, the id and canonical name of the other entity of exactly
-the facts the entity detail lists now with that `predicate_key` and that `direction`, each pair once.** ([validated by neighbours_are_the_other_entities_the_detail_lists](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L241))
+the facts the entity detail lists now with that `predicate_key` and that `direction`, each pair once.** ([validated by neighbours_are_the_other_entities_the_detail_lists](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L246))
 
 What the detail means by those words is kept:
 
 - `predicate` is the detail's `predicate_key`: the relation's key, and for a fact without a relation the wording its evidence
   proposed most often (`fact_surface_predicate`).
 - `out` is a fact whose subject is the asked entity, `in` one whose object is. A fact from an entity to itself is `out` only.
-- A fact is listed when it is held now (`invalidated_at IS NULL`) and is not an open statement that a live typed row stands
-  for. The detail does not filter the world axis, so a fact whose validity has ended is listed. The detail also hides name
-  facts; a name is a value, so it never has a row here.
+- A fact is listed when it is held now (`invalidated_at IS NULL`), is not a built-in name fact and is not an open statement
+  that a live typed row stands for. The detail does not filter the world axis, so a fact whose validity has ended is listed.
+  The name filter is the detail's own, so a name fact that kept an object entity is hidden here as it is there.
 - A fact whose object is a value has no other entity and no row.
 
 **An entity the base does not hold, or one with no such fact, has no rows; it is not a 404. An id asked twice is answered once,
-and an empty list answers an empty list.** ([validated by an_unknown_id_has_no_rows_and_a_repeated_id_is_answered_once](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L301))
+and an empty list answers an empty list.** ([validated by an_unknown_id_has_no_rows_and_a_repeated_id_is_answered_once](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L316))
 
-**More than 200 ids is 400 with `code: too_many_entity_ids`.** ([validated by more_than_200_entity_ids_are_refused_with_400](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L332))
+**More than 200 ids is 400 with `code: too_many_entity_ids`.** ([validated by more_than_200_entity_ids_are_refused_with_400](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L347))
 
 **It takes the reader rule of the detail (`require_reader_kb`): a viewer's session or a personal access token that reaches the
-base; a token for another base gets 404.** ([validated by neighbours_are_refused_to_a_reader_without_access](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L365))
+base; a token for another base gets 404.** ([validated by neighbours_are_refused_to_a_reader_without_access](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L380))
 
-**The whole batch is one statement on the interactive pool.** ([validated by neighbours_answer_500_when_every_interactive_connection_is_held](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L399))
+**The whole batch is one statement on the interactive pool.** ([validated by neighbours_answer_500_when_every_interactive_connection_is_held](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L414))
 
 **It finds the facts through an index on the asked side (`facts (kb_id, subject_id)` for `out`, `facts (kb_id, object_id)` for
 `in`; both exist since 0003 for live rows and since 0094 for all rows), reads no fact of another entity, and makes no pass over
-all facts, all typed rows or the evidence.** ([validated by neighbours_read_only_the_facts_of_the_asked_entities_and_no_evidence](crates/utopia-store/src/graph_neighbours_plan_tests.rs#L16))
+all facts, all typed rows or the evidence.** ([validated by neighbours_read_only_the_facts_of_the_asked_entities_and_no_evidence](crates/utopia-store/src/graph_neighbours_plan_tests.rs#L17))
 
-**The checks run in an order fixed by what each one reads.** ([validated by neighbours_read_only_the_facts_of_the_asked_entities_and_no_evidence](crates/utopia-store/src/graph_neighbours_plan_tests.rs#L16)) A fact with a relation is judged by the relation's key first.
+**The checks run in an order fixed by what each one reads.** ([validated by neighbours_read_only_the_facts_of_the_asked_entities_and_no_evidence](crates/utopia-store/src/graph_neighbours_plan_tests.rs#L17)) A fact with a relation is judged by the relation's key first.
 For what is left, one index lookup says whether a live typed row stands for it (the detail's `REPRESENTED_BY_TYPED`, written as a
-lateral lookup of one row so that it cannot become a pass over all typed rows). Only a fact without a relation that no typed row
+lateral lookup of one row so that it cannot become a pass over all typed rows). That lookup names the relation's key itself, so
+no plan can run it before the relation is known, and it looks nothing up for a fact of another predicate. Only a fact without a relation that no typed row
 stands for has its wording looked up in its evidence, because the detail names such a fact by that wording. In a base whose
 statements are bound to relations, that is no fact at all. Then the other entity's row is read for its name.
 

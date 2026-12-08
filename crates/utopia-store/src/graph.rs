@@ -2015,14 +2015,16 @@ pub async fn entity_detail(
 /// The neighbours of entities over one predicate (RC-043): `$1` the base, `$2` the asked entity ids, `$3` the predicate.
 ///
 /// It lists the other entity of exactly the facts `entity_detail` lists now (no `as_of`, no `at`) with this `predicate_key` and
-/// this `direction`, and reads nothing else of them. The same rows are visible: held now and not a statement a live typed row
-/// stands for. The detail also hides name facts; a name is a value, so it has no other entity to list here. A fact from an
-/// entity to itself is `out` in the detail, so `in` leaves it out.
+/// this `direction`, and reads nothing else of them. The same rows are visible: held now, not a name fact (the detail's own
+/// filter, also when such a fact has an object entity) and not a statement a live typed row stands for. A fact from an entity
+/// to itself is `out` in the detail, so `in` leaves it out.
 ///
 /// The order of the checks is fixed by what each one reads. A fact with a predicate is judged by its relation's key before
 /// anything else is looked up. `stands_for` is [`REPRESENTED_BY_TYPED`] as a lateral lookup of one row, so it is an index
-/// lookup per remaining fact and never a pass over all typed rows. The `CASE` reads it, so only a fact without a predicate
-/// that no typed row stands for has its wording looked up in its evidence (`fact_surface_predicate`), as the detail names it.
+/// lookup per fact and never a pass over all typed rows; it names the relation's key itself, so it can only run after the
+/// relation is known and looks nothing up for a fact of another predicate. The `CASE` reads it, so only a fact without a
+/// predicate that no typed row stands for has its wording looked up in its evidence (`fact_surface_predicate`), as the detail
+/// names it.
 pub(crate) fn entity_neighbours_sql(direction: FactDirection) -> String {
     let (asked, other, not_itself) = match direction {
         FactDirection::Out => ("subject_id", "object_id", ""),
@@ -2035,16 +2037,19 @@ pub(crate) fn entity_neighbours_sql(direction: FactDirection) -> String {
            LEFT JOIN LATERAL (
                 SELECT true AS found FROM typed_fact_sources src JOIN facts ty ON ty.id = src.fact_id
                  WHERE src.statement_id = f.id AND ty.invalidated_at IS NULL
+                   AND (r.id IS NULL OR r.key = $3)
                  LIMIT 1) stands_for ON true
            JOIN entities o ON o.id = f.{other}
           WHERE f.kb_id = $1 AND f.{asked} = ANY($2) AND {held} {not_itself}
             AND (r.id IS NULL OR r.key = $3)
+            AND {not_name}
             AND stands_for.found IS NULL
             AND CASE WHEN r.id IS NOT NULL THEN true
                      WHEN stands_for.found THEN false
                      ELSE fact_surface_predicate(f.id) = $3 END
           ORDER BY 1, 3, 2",
         held = crate::record_axis::facts_held_at("f", None),
+        not_name = crate::names::not_a_name("f"),
     )
 }
 

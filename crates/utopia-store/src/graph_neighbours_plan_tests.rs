@@ -1,5 +1,6 @@
 //! The neighbours read (RC-043) must reach the facts of the asked entities through an index on their side of the fact, read no
-//! other fact, and read no evidence for a fact that has a predicate or for a statement a typed row stands for.
+//! other fact, look no fact of another predicate up among the typed rows, and read no evidence for a fact that has a predicate
+//! or for a statement a typed row stands for.
 //!
 //! As in the other plan tests, the migrated tables are copied into temporary tables, so the statistics come only from this
 //! case and concurrent writes in the shared database cannot flip the plan. `fact_surface_predicate` names `fact_evidence`
@@ -122,6 +123,24 @@ async fn neighbours_read_only_the_facts_of_the_asked_entities_and_no_evidence() 
             read <= live as u64,
             "{direction:?}: {read} fact rows read, the asked entities have {live}: {plan}"
         );
+        // The typed-row lookup runs for a fact with this predicate or with none, not for a fact of another predicate, and
+        // the plan cannot run it earlier: the lookup itself waits for the relation's key
+        let of_this_predicate: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM facts WHERE {side} = ANY($1) AND invalidated_at IS NULL
+                AND (predicate_id IS NULL OR predicate_id = '00000000-0000-0002-0000-000000000000')"
+        ))
+        .bind(&asked)
+        .fetch_one(&mut *tx)
+        .await?;
+        let (lookups, waits_for_the_key) = typed_row_lookups(top);
+        assert!(
+            lookups <= of_this_predicate as u64 && of_this_predicate < live,
+            "{direction:?}: {lookups} typed-row lookups for {of_this_predicate} facts of this predicate: {plan}"
+        );
+        assert!(
+            waits_for_the_key,
+            "{direction:?}: the typed-row lookup does not depend on the relation's key: {plan}"
+        );
         // Two `defines` facts per subject, each to another object: the asked entities have 400 as subjects, and as many
         // rows as there are such facts as objects
         let listed: i64 = sqlx::query_scalar(&format!(
@@ -178,4 +197,24 @@ fn passes_over_a_fact_table(node: &serde_json::Value) -> bool {
         || node["Plans"]
             .as_array()
             .is_some_and(|children| children.iter().any(passes_over_a_fact_table))
+}
+
+/// How often the plan looked a fact up in `typed_fact_sources`, and whether that lookup sits under a filter on the relation's key.
+fn typed_row_lookups(node: &serde_json::Value) -> (u64, bool) {
+    fn walk(node: &serde_json::Value, under_key: bool, found: &mut (u64, bool)) {
+        let under_key = under_key
+            || node["One-Time Filter"]
+                .as_str()
+                .is_some_and(|filter| filter.contains("r.key"));
+        if node["Relation Name"].as_str() == Some("typed_fact_sources") {
+            found.0 += node["Actual Loops"].as_u64().unwrap_or(0);
+            found.1 = under_key;
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            walk(child, under_key, found);
+        }
+    }
+    let mut found = (0, false);
+    walk(node, false, &mut found);
+    found
 }

@@ -35,6 +35,8 @@ struct Fixture {
     said: Uuid,
     /// Its `defines` statement is represented by a typed `imports` row
     bound: Uuid,
+    /// The object of a built-in name fact that kept its object entity
+    named: Uuid,
     tests: [Uuid; 2],
     /// An entity without facts
     alone: Uuid,
@@ -50,7 +52,7 @@ impl Fixture {
         utopia_store::db::migrate(&pool).await?;
         let [org, ws, viewer, kb, source, doc, chunk] = std::array::from_fn(|_| Uuid::now_v7());
         let [defines, covers, imports, known_as] = std::array::from_fn(|_| Uuid::now_v7());
-        let [file, live, twice, gone, ended, said, bound, t1, t2, alone] =
+        let [file, live, twice, gone, ended, said, bound, named, t1, t2, alone] =
             std::array::from_fn(|_| Uuid::now_v7());
         let [statement_said, statement_bound, typed_bound] =
             std::array::from_fn(|_| Uuid::now_v7());
@@ -71,7 +73,7 @@ impl Fixture {
              INSERT INTO entities(id,kb_id,canonical_name) VALUES
                  ('{file}','{kb}','src/cart.ts'), ('{live}','{kb}','addItem'), ('{twice}','{kb}','total'),
                  ('{gone}','{kb}','removed'), ('{ended}','{kb}','legacyTotal'), ('{said}','{kb}','helper'),
-                 ('{bound}','{kb}','lodash'), ('{t1}','{kb}','adds an item'),
+                 ('{bound}','{kb}','lodash'), ('{named}','{kb}','cart'), ('{t1}','{kb}','adds an item'),
                  ('{t2}','{kb}','adds two items'), ('{alone}','{kb}','README.md');
              INSERT INTO sources(id,kb_id,name) VALUES ('{source}','{kb}','repo');
              INSERT INTO documents(id,kb_id,source_id,filename,sha256,status)
@@ -94,6 +96,8 @@ impl Fixture {
              INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value) VALUES
                  (gen_random_uuid(),'{kb}','{file}','{defines}','{{\"value\":\"12 lines\"}}'),
                  (gen_random_uuid(),'{kb}','{file}','{known_as}','{{\"value\":\"cart\"}}');
+             INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,object_value) VALUES
+                 (gen_random_uuid(),'{kb}','{file}','{known_as}','{named}','{{\"value\":\"the cart\"}}');
              INSERT INTO facts(id,kb_id,subject_id,layer,phrase,object_id) VALUES
                  ('{statement_said}','{kb}','{file}','open','defines','{said}'),
                  ('{statement_bound}','{kb}','{file}','open','defines','{bound}');
@@ -136,6 +140,7 @@ impl Fixture {
             ended,
             said,
             bound,
+            named,
             tests: [t1, t2],
             alone,
             _dir: dir,
@@ -235,8 +240,8 @@ fn pairs(listed: &[(Uuid, &str)]) -> BTreeSet<(String, String)> {
 }
 
 /// For every asked entity, predicate and direction the batch answers the pairs the detail lists, each once. That leaves out an
-/// invalidated fact, a value, a name and a statement a typed row stands for; it keeps an ended fact and a
-/// fact named by its evidence's wording, and counts a fact from an entity to itself as `out` only.
+/// invalidated fact, a value, a name fact (also one with an object entity) and a statement a typed row stands for; it
+/// keeps an ended fact and a fact named by its evidence's wording, and counts a fact from an entity to itself as `out` only.
 #[tokio::test]
 async fn neighbours_are_the_other_entities_the_detail_lists() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
@@ -250,6 +255,7 @@ async fn neighbours_are_the_other_entities_the_detail_lists() -> anyhow::Result<
             f.gone,
             f.said,
             f.bound,
+            f.named,
             f.tests[0],
             f.alone,
         ];
@@ -283,6 +289,15 @@ async fn neighbours_are_the_other_entities_the_detail_lists() -> anyhow::Result<
             (f.twice, pairs(&[(f.tests[0], "adds an item")])),
         ];
         anyhow::ensure!(covering == expected, "{covering:?}");
+        // A name fact that kept an object entity is hidden by the detail in both directions, and so here
+        for (entity, direction) in [(f.file, "out"), (f.named, "in")] {
+            let answered = f.neighbours(&[entity], "known_as", direction).await?;
+            let listed = f.detail_lists(entity, "known_as", direction).await?;
+            anyhow::ensure!(
+                answered == [(entity, BTreeSet::new())] && listed.is_empty(),
+                "known_as {direction}: {answered:?}, the detail lists {listed:?}"
+            );
+        }
         let defining = f.neighbours(&[f.file, f.gone], "defines", "in").await?;
         anyhow::ensure!(
             defining.iter().all(|(_, listed)| listed.is_empty()),
