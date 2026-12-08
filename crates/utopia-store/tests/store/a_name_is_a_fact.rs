@@ -157,9 +157,20 @@ async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_coun
             names::NAME_EVIDENCE_READ,
             "the name lists the documents of the first rows it reads, not of every row"
         );
-        let mut sorted = name.document_ids.clone();
-        sorted.sort();
-        assert_eq!(name.document_ids, sorted, "the listed documents stay in order");
+        let first: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT document_id FROM (
+                 SELECT document_id FROM fact_evidence WHERE fact_id = $1
+                  ORDER BY chunk_id LIMIT $2) first
+              ORDER BY document_id",
+        )
+        .bind(fact)
+        .bind(names::NAME_EVIDENCE_READ)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            name.document_ids, first,
+            "the documents of the first rows in key order, listed in document order"
+        );
         assert!(
             name.evidence_count >= sources,
             "the count still covers every source: {} of at least {sources}",

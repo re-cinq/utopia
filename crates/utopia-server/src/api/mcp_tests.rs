@@ -1153,6 +1153,51 @@ async fn entity_facts_reads_back_a_statements_role_words() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn entity_facts_says_when_a_names_document_list_is_partial() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let pool = &f.state.pool;
+    let cited = utopia_store::names::record(pool, f.kb, f.subject, "Alice B.", None, None)
+        .await?
+        .unwrap();
+    utopia_store::names::record(pool, f.kb, f.subject, "A. B.", None, None).await?;
+    let sources = utopia_store::names::NAME_EVIDENCE_READ + 8;
+    // One document and one chunk per source, each citing the name
+    sqlx::query(
+        "WITH docs AS (
+             INSERT INTO documents (id, kb_id, filename, sha256)
+             SELECT gen_random_uuid(), $1, 'doc-' || n, 'sha-' || n FROM generate_series(1, $3) n
+             RETURNING id),
+         chunks AS (
+             INSERT INTO chunks (id, kb_id, document_id, seq, text)
+             SELECT gen_random_uuid(), $1, id, 0, 'Alice B.' FROM docs
+             RETURNING id, document_id)
+         INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
+         SELECT $2, id, document_id, 'Alice B.' FROM chunks",
+    )
+    .bind(f.kb)
+    .bind(cited)
+    .bind(sources as i32)
+    .execute(pool)
+    .await?;
+    let result = f
+        .call("entity_facts", json!({"entity_id":f.subject}))
+        .await?;
+    let names = result["structuredContent"]["names"].as_array().unwrap();
+    let name = |value: &str| names.iter().find(|n| n["name"] == value).unwrap();
+    assert_eq!(name("Alice B.")["evidence_count"], json!(sources));
+    assert_eq!(
+        name("Alice B.")["document_ids"].as_array().unwrap().len() as i64,
+        utopia_store::names::NAME_EVIDENCE_READ
+    );
+    assert_eq!(name("Alice B.")["document_ids_partial"], json!(true));
+    assert_eq!(name("A. B.")["evidence_count"], json!(0));
+    assert_eq!(name("A. B.")["document_ids_partial"], json!(false));
+    f.clean().await
+}
+
+#[tokio::test]
 async fn entity_facts_keeps_identity_values_filters_and_both_clocks() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());

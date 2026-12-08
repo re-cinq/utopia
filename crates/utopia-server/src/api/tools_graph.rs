@@ -863,7 +863,9 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
         "names": names.iter().map(|n| json!({
             "fact_id": n.fact_id, "name": n.name, "canonical": n.canonical,
             "recorded_at": n.recorded_at, "valid_from": n.valid_from, "valid_to": n.valid_to,
-            "document_ids": n.document_ids,
+            "document_ids": n.document_ids, "evidence_count": n.evidence_count,
+            // RC-038: a name with more evidence rows than the name column reads lists only some of its documents
+            "document_ids_partial": n.evidence_count > utopia_store::names::NAME_EVIDENCE_READ,
         })).collect::<Vec<_>>(),
         "at": m.at, "as_of": m.as_of, "before": m.before,
         "total_facts": facts.len(), "matched_facts": kept.len(),

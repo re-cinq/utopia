@@ -18,10 +18,14 @@ read took 87 ms; it is the cold reads of scattered rows that cost the time.
 
 ## Decision
 
-**A name lists the documents of at most 32 of its evidence rows (`NAME_EVIDENCE_READ`), in document
-order, and still counts every row.** ([validated by a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all](crates/utopia-store/tests/store/a_name_is_a_fact.rs#L124))
+**A name lists the documents of at most 32 of its evidence rows (`NAME_EVIDENCE_READ`), the first
+in key order, listed in document order, and still counts every row.** ([validated by a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all](crates/utopia-store/tests/store/a_name_is_a_fact.rs#L124))
 
-The count reads only the evidence key, so it stays exact without touching the rows.
+The count reads only the evidence key, so it stays exact without touching the rows. Taking the first
+rows in key order keeps the list the same for the same evidence, whatever plan the database picks.
+
+**The MCP entity tool gives each name its `evidence_count` and `document_ids_partial`, true when the
+name has more evidence rows than the list reads.** ([validated by entity_facts_says_when_a_names_document_list_is_partial](crates/utopia-server/src/api/mcp_tests.rs#L1156))
 
 ## Consequences
 
@@ -29,7 +33,7 @@ The count reads only the evidence key, so it stays exact without touching the ro
   with one name of 19,489 evidence rows scattered among 409,000, shared buffers cold: 11,250 pages
   read before, 190 after (92 ms to 3 ms with the files in the OS cache).
 - A name with more sources lists only some of their documents; `evidence_count` says how many
-  there are. The web UI shows only the count for a name; the MCP entity tool passes the shorter
-  list on.
+  there are. The web UI shows only the count for a name; the MCP entity tool says when its list is
+  partial.
 - The fact rows of an entity detail (`graph::entity_detail`) still list every document of a fact's
   evidence. That is a separate change if it shows up as slow.
