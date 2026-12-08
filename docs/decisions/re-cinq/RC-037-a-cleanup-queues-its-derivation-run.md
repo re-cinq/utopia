@@ -23,9 +23,15 @@ was a peak, not a leak.
 
 **A cleanup batch that deleted a document queues one `materialize_inferences` run of the base,
 when the base's switch is on, and does not run the inference itself; a run already queued is not
-queued again.** ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L267))
+queued again.** ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L269))
 
 The queued run is a normal task, so the one-run-per-base guard of RC-025 applies to it.
+
+**A `materialize_inferences` run reads the base's switch again when it starts; switched off since it
+was queued, it derives nothing and records no run.** ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L487))
+
+The inline run read the switch at the moment it ran. A queued run waits, and the switch can change
+in between; the check covers the runs the periodic scan and `reattest_facts` queue as well.
 
 ## Consequences
 

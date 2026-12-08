@@ -481,3 +481,52 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// RC-037: a run the cleanup queued checks the base's switch when it starts; switched off in between, it derives nothing.
+#[tokio::test]
+async fn a_queued_run_does_nothing_once_the_switch_is_off() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let (_, concluded_by, _) = f.reading("cup-off").await?;
+        utopia_store::reasoning::materialize(&f.pool, f.kb).await?;
+        assert!(f.concluded(concluded_by).await?);
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-off".into()])
+            .await?;
+        f.drop_queued_inference().await?;
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(f.queued_inference().await?, 1);
+        sqlx::query("UPDATE knowledge_bases SET materialize_inferences = false WHERE id = $1")
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1
+             RETURNING id, kind, payload, attempts, max_attempts, now() AS locked_at",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        crate::dispatch(&f.state, &job).await?;
+        let (ran,): (bool,) =
+            sqlx::query_as("SELECT last_inference_at IS NOT NULL FROM knowledge_bases WHERE id = $1")
+                .bind(f.kb)
+                .fetch_one(&f.pool)
+                .await?;
+        assert!(
+            f.concluded(concluded_by).await? && !ran,
+            "a run whose base switched inference off derives nothing and records no run"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

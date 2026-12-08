@@ -534,6 +534,13 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload is missing kb_id"))?;
+            // The switch is read again when the run starts (RC-037): a run queued while it was on and switched off since does nothing
+            if !utopia_store::kbs::get(&st.pool, kb_id)
+                .await?
+                .materialize_inferences
+            {
+                return Ok(());
+            }
             // One run per base at a time (RC-025): each run holds the whole base in memory, and seven at once killed the pod.
             // A later twin waits for the earlier one; deferring does not use up its attempts
             if utopia_store::jobs::running_twin_before(
