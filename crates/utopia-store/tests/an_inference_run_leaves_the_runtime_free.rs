@@ -24,7 +24,8 @@ const LONGEST_GAP: Duration = Duration::from_millis(500);
 /// Symmetric facts in the test base: each derives its mirror image when a run writes
 const MIRRORED: i32 = 10;
 
-/// The two tests here each start one long run; one at a time, so neither waits for the other's run instead of starting its own
+/// The two tests here each start one long run; one at a time, so neither waits for the other's run instead of starting its own.
+/// No other test shares the process: this file is a binary of its own
 static ONE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

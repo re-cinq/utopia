@@ -32,6 +32,8 @@
 //!   any queued job in the DB, erroring on ones that are not its own.
 //! - `a_name_embedding_runs_while_model_work_holds_every_slot`: as above, with `embed_names` instead.
 //! - `reattest_runs_a_few_at_a_time`: as above, holding `reattest_facts` tasks to count how many run at once.
+//! - `an_inference_run_leaves_the_runtime_free`: its runs take the process's one inference permit (RC-041), which a run of any other
+//!   test here would hold, so a run it starts could wait instead of being the one it measures or drops.
 //! - `a_worker_pauses_claiming_while_memory_is_short`, `an_idle_worker_claims_one_job_while_memory_is_short`, `the_reserved_lane_pauses_while_memory_is_short`: as above, with the headroom gate's memory reader driven by the test.
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.
@@ -158,7 +160,6 @@ mod an_extraction_is_queued_once_per_document;
 mod an_identity_name_attaches_by_its_exact_name;
 mod an_identity_name_skips_what_it_must_not_hold;
 mod an_implied_row_reads_the_role_words_of_the_statement_that_implied_it;
-mod an_inference_run_leaves_the_runtime_free;
 mod an_instance_list_names_what_a_type_lacks;
 mod an_old_version_keeps_no_vector;
 mod an_open_statement_keeps_the_documents_words;

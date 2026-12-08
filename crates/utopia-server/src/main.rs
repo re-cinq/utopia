@@ -5,6 +5,8 @@ mod auth;
 mod blob;
 mod client_ctx;
 mod decay_sweep;
+#[cfg(test)]
+mod dispatch_in_turn;
 mod docs_corpus;
 mod errata;
 mod error;
@@ -503,25 +505,7 @@ async fn reindex_if_empty(pool: &sqlx::PgPool, search: &SearchIndex, index_dir: 
 /// Pulled out into a function rather than inlined in the closure, so that failure has **one uniform exit**:
 /// the layer above needs to look at the error chain on every failure, and inlined, every branch would have to remember to do it.
 /// Why a scheduled inference run was deferred while another base's run held the process's one run (RC-041)
-const ANOTHER_RUN: &str = "another inference run is going";
-
-/// Dispatches a task as the worker would retry it: while another test's inference run holds the process's one run (RC-041),
-/// the task is deferred, so it is tried again once that run has ended
-#[cfg(test)]
-pub(crate) async fn dispatch_in_turn(
-    st: &state::AppState,
-    job: &utopia_store::jobs::Job,
-) -> anyhow::Result<()> {
-    for _ in 0..100 {
-        match dispatch(st, job).await {
-            Err(e) if format!("{e:#}").contains(ANOTHER_RUN) => {
-                utopia_store::reasoning::wait_for_runs().await
-            }
-            other => return other,
-        }
-    }
-    dispatch(st, job).await
-}
+pub(crate) const ANOTHER_RUN: &str = "another inference run is going";
 
 async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow::Result<()> {
     match job.kind.as_str() {
