@@ -15,6 +15,8 @@
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use utopia_core::models::{AxiomViolation, DerivedFactView, OntologyDefect};
 /// Literal rule kinds. &'static str rather than an enum: it goes straight into SQL and is also used directly as a key
 type RuleKind = &'static str;
@@ -2460,20 +2462,60 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
 /// yielding: on the internal cluster on 8 Dec, one over 2.5 million facts held the runtime's worker threads for about 40 s, and
 /// Utopia answered no request in that time, its health check included. The run is driven on a blocking-pool thread, so the
 /// worker threads keep serving. It still uses the same pool and the same IO driver. Once started it runs to its end even
-/// when the caller stops waiting, as a run in a job does anyway; its writes are one transaction either way
+/// worker threads keep serving. It still uses the same pool and the same IO driver.
+///
+/// **One run at a time in the process.** Each run holds the whole base in memory, and two overlapping runs on the large base
+/// were killed for memory (RC-037). The blocking pool has many threads, so the limit is kept here for every caller, from before
+/// the read until the run has really ended.
+///
+/// **A caller that stops waiting writes nothing.** As before the move, a dropped request leaves no derived rows without its
+/// audit entry and graph event: the run checks before its first write and gives up
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
+    let permit = ONE_RUN
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("the inference run limit was closed: {e}"))?;
+    let gone = Arc::new(AtomicBool::new(false));
+    let mut caller = CallerGone(Some(gone.clone()));
     let pool = pool.clone();
     let runtime = tokio::runtime::Handle::current();
-    match tokio::task::spawn_blocking(move || runtime.block_on(materialize_here(&pool, kb_id)))
-        .await
-    {
+    let run = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        runtime.block_on(materialize_here(&pool, kb_id, &gone))
+    })
+    .await;
+    caller.0 = None;
+    match run {
         Ok(report) => report,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(e) => Err(anyhow::anyhow!("the inference run was cancelled: {e}").into()),
     }
 }
 
-async fn materialize_here(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
+/// The one inference run the process may have going (see [`materialize`])
+static ONE_RUN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Waits until no inference run is going in this process, including one whose caller stopped waiting
+pub async fn wait_for_runs() {
+    let _ = ONE_RUN.acquire().await;
+}
+
+/// Marks that the caller of [`materialize`] stopped waiting, when it is dropped before the run returns
+struct CallerGone(Option<Arc<AtomicBool>>);
+
+impl Drop for CallerGone {
+    fn drop(&mut self) {
+        if let Some(gone) = &self.0 {
+            gone.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn materialize_here(
+    pool: &PgPool,
+    kb_id: Uuid,
+    caller_gone: &AtomicBool,
+) -> AppResult<DeriveReport> {
     let Resolved {
         edges,
         spans,
@@ -2551,6 +2593,10 @@ async fn materialize_here(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport>
                 attribute_rule_id: None,
                 attribute_rule_version_id: None,
             });
+    }
+    // The first write follows: a caller that stopped waiting would not record the run, so it is not written (RC-041)
+    if caller_gone.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("the caller of the inference run stopped waiting").into());
     }
     for lr in &loaded.rules {
         // Combination counts that cannot be fully expanded are written back to the rule: this number lives in the table permanently, not only flashing
