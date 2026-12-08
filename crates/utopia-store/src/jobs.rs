@@ -646,33 +646,59 @@ fn kept_lane(cap: usize, running: &[usize; LANES]) -> Option<u8> {
         .min_by_key(|&lane| running[lane as usize])
 }
 
+/// `reattest_facts` tasks one worker runs at the same time (RC-040). Each recomputes the witnesses of a few hundred facts with large `UPDATE`s
+/// over `fact_evidence` that read mostly from disk. On 8 Dec 18 of them ran at once (and 14 more left over from the replaced process), every one
+/// waiting on `DataFileRead`/`BufferIO`, and the interactive reads behind them took 10 to 30 seconds. Above this count a claim skips them, so other
+/// work and the reads keep most of the disk; the backlog drains more slowly in return.
+pub const REATTEST_AT_ONCE: usize = 4;
+
+const REATTEST_KIND: &str = "reattest_facts";
+
 /// Claim one due task; return None if there is none.
 ///
 /// Tasks that do not call the chat model are queued first (`job_priority`, migration 0116, #1300): synchronous and document-ingest work, a few seconds
 /// of work, should not wait behind hundreds of earlier extractions. [`ClaimFrom::Lane`] claims from one lane only: lane 0 for the reserved
-/// no-chat lane, lanes 1 and 2 for the slots kept for them (RC-030)
-async fn claim_one(pool: &PgPool, from: ClaimFrom) -> AppResult<Option<Claimed>> {
+/// no-chat lane, lanes 1 and 2 for the slots kept for them (RC-030). `reattest_full`: [`REATTEST_AT_ONCE`] `reattest_facts` tasks already run,
+/// so the claim passes over that kind (RC-040)
+async fn claim_one(
+    pool: &PgPool,
+    from: ClaimFrom,
+    reattest_full: bool,
+) -> AppResult<Option<Claimed>> {
+    let job = sqlx::query_as(&claim_sql(from, reattest_full))
+        .fetch_optional(pool)
+        .await?;
+    Ok(job)
+}
+
+/// The claim statement of [`claim_one`]
+fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     // Written as a literal rather than a bound parameter: this makes it an index condition, so the scan stops at the end of that priority; a bound parameter can only
     // filter row by row, and when model tasks pile up to tens of thousands, after the regular slots fill up it would scan them all every 200ms
     let only = match from {
         ClaimFrom::Any => String::new(),
         ClaimFrom::Lane(lane) => format!("AND job_priority(kind) = {lane}"),
     };
-    let job = sqlx::query_as(&format!(
+    // A literal too: it matches the predicate of `jobs_priority_claim_other_than_reattest_idx` (9024), so the claim reads only the other kinds.
+    // The `id` at the end of the order is in that index and not in `jobs_priority_claim_idx`: the planner cannot tell how many reattest tasks
+    // queue ahead, and with the same order both indexes look equally cheap, so without it the choice flips with the statistics
+    let (skip, then_id) = if reattest_full {
+        ("AND kind <> 'reattest_facts'", ", id")
+    } else {
+        ("", "")
+    };
+    format!(
         "UPDATE jobs SET status = 'running', locked_at = now(),
                 attempts = attempts + 1, updated_at = now()
          WHERE id = (
              SELECT id FROM jobs
-             WHERE status = 'queued' AND run_at <= now() {only}
-             ORDER BY job_priority(kind), run_at
+             WHERE status = 'queued' AND run_at <= now() {only} {skip}
+             ORDER BY job_priority(kind), run_at{then_id}
              FOR UPDATE SKIP LOCKED
              LIMIT 1
          )
          RETURNING id, kind, payload, attempts, max_attempts, locked_at, job_priority(kind) AS lane"
-    ))
-    .fetch_optional(pool)
-    .await?;
-    Ok(job)
+    )
 }
 
 /// The next task for a regular slot: first for the lane a slot is kept for, if it has a due task, else in priority order
@@ -680,20 +706,21 @@ async fn claim_regular(
     pool: &PgPool,
     cap: usize,
     running: &[usize; LANES],
+    reattest_full: bool,
 ) -> AppResult<Option<Claimed>> {
     if let Some(lane) = kept_lane(cap, running) {
-        if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(lane)).await? {
+        if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(lane), reattest_full).await? {
             return Ok(Some(claimed));
         }
         // the kept lane has nothing due; the other later lane may still be short
         let other = 3 - lane;
         if running[other as usize] < kept_for_later_lanes(cap) {
-            if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(other)).await? {
+            if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(other), reattest_full).await? {
                 return Ok(Some(claimed));
             }
         }
     }
-    claim_one(pool, ClaimFrom::Any).await
+    claim_one(pool, ClaimFrom::Any, reattest_full).await
 }
 
 /// How long to wait before the next retry; `None` = stop here.
@@ -1139,6 +1166,8 @@ pub async fn run_worker<M, F, Fut>(
     // running tasks per `job_priority`, over the regular slots and the reserved lane together
     let per_lane: Arc<[AtomicUsize; LANES]> =
         Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    // running `reattest_facts` tasks, held at [`REATTEST_AT_ONCE`] (RC-040)
+    let reattest = Arc::new(AtomicUsize::new(0));
     // Orphan reclaim: when the process is killed, running tasks have no one to clean up, so documents stay stuck in extracting forever.
     // In a single-process deployment, any task still marked running at startup must be an orphan (RC-025: within its attempts).
     match reclaim_orphans(&pool).await {
@@ -1213,11 +1242,12 @@ pub async fn run_worker<M, F, Fut>(
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
+        let reattest_full = reattest.load(Ordering::Acquire) >= REATTEST_AT_ONCE;
         let claim = if lane {
-            claim_one(&pool, ClaimFrom::Lane(0)).await
+            claim_one(&pool, ClaimFrom::Lane(0), reattest_full).await
         } else {
             let now: [usize; LANES] = std::array::from_fn(|l| per_lane[l].load(Ordering::Acquire));
-            claim_regular(&pool, cap, &now).await
+            claim_regular(&pool, cap, &now, reattest_full).await
         };
         match claim {
             Ok(Some(Claimed {
@@ -1231,6 +1261,11 @@ pub async fn run_worker<M, F, Fut>(
                     .unwrap_or(LANES - 1)
                     .min(LANES - 1);
                 per_lane[claimed_lane].fetch_add(1, Ordering::Relaxed);
+                let is_reattest = job.kind == REATTEST_KIND;
+                if is_reattest {
+                    reattest.fetch_add(1, Ordering::Relaxed);
+                }
+                let reattest = reattest.clone();
                 let per_lane = per_lane.clone();
                 let pool = pool.clone();
                 let handler = handler.clone();
@@ -1258,6 +1293,9 @@ pub async fn run_worker<M, F, Fut>(
                     let outcome = JobOutcome::of(&job, &result);
                     persist_with_retry(&pool, &job, &outcome, completed_at).await;
                     // the lane first: once the claim loop sees the free slot, the lane count already says who left it
+                    if is_reattest {
+                        reattest.fetch_sub(1, Ordering::Release);
+                    }
                     per_lane[claimed_lane].fetch_sub(1, Ordering::Release);
                     running.fetch_sub(1, Ordering::Release);
                 });
