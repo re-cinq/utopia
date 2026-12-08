@@ -1296,32 +1296,22 @@ fn read_span(
 ///
 /// So: every predicate with an axiom, every predicate an axiom lands on (an inverse or a super-property: an assertion there
 /// stops a derived copy of itself), and every predicate an enabled rule joins over or concludes.
-async fn usable_predicates(
-    conn: &mut PgConnection,
-    kb_id: Uuid,
-    axioms: &HashMap<Uuid, Axioms>,
-) -> AppResult<Vec<Uuid>> {
+fn usable_predicates(axioms: &HashMap<Uuid, Axioms>, loaded: &LoadedRules) -> Vec<Uuid> {
     let mut usable: HashSet<Uuid> = HashSet::new();
     for (pred, ax) in axioms {
         usable.insert(*pred);
         usable.extend(ax.inverse_of);
         usable.extend(ax.sub_property_of);
     }
-    // The same rules `attribute_rules` loads: enabled ones of this base
-    let ruled: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT join_predicate_id, conclude_predicate_id FROM attribute_rules
-          WHERE kb_id = $1 AND enabled",
-    )
-    .bind(kb_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    for (join, conclude) in ruled {
-        usable.extend(join);
-        usable.extend(conclude);
+    // From the rules this run evaluates, not a separate read: a rule changed in between would otherwise be evaluated
+    // without the facts of its new join predicate
+    for lr in &loaded.rules {
+        usable.extend(lr.rule.join_predicate);
+        usable.insert(lr.conclude_predicate);
     }
     let mut usable: Vec<Uuid> = usable.into_iter().collect();
     usable.sort_unstable();
-    Ok(usable)
+    usable
 }
 
 async fn timed_edges(
@@ -2176,10 +2166,11 @@ struct Resolved {
 async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
     let axioms = axioms(&mut *conn, kb_id).await?;
     let rules = compile_rules(&mut *conn, kb_id, &axioms).await?;
-    let usable = usable_predicates(&mut *conn, kb_id, &axioms).await?;
+    // The rules are loaded before the facts: the facts read are the ones these rules and axioms can use (RC-042)
+    let loaded = attribute_rules(&mut *conn, kb_id).await?;
+    let usable = usable_predicates(&axioms, &loaded);
     let (edges, mut spans, mut meta) = timed_edges(&mut *conn, kb_id, &usable).await?;
     let accepted = accepted_clashes(&mut *conn, kb_id).await?;
-    let loaded = attribute_rules(&mut *conn, kb_id).await?;
     let mut asserted_ids: HashSet<Uuid> = edges.iter().map(|e| e.edge.fact).collect();
 
     let mut wanted: HashMap<DerivedKey, Wanted> = HashMap::new();
