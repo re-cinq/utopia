@@ -1526,92 +1526,107 @@ async fn a_batch_on_a_source_deleted_while_it_waits_is_404() -> anyhow::Result<(
     f.cleanup().await
 }
 
-/// Queueing extraction locks its documents in id order, the order a batch read locks them in, so the two
-/// cannot deadlock. The documents are laid out so that a scan meets the larger id first, and scans by index
-/// are switched off: while the larger id is held elsewhere, the smaller one is already locked
+/// The batch holds its documents `FOR KEY SHARE`, which extraction's locks and updates do not wait for: while
+/// another transaction holds a document `FOR NO KEY UPDATE` and updates it and its chunks, as queueing an
+/// extraction does, the batch is still answered, so the two cannot deadlock over the order they lock in
 #[tokio::test]
-async fn queueing_extraction_locks_its_documents_in_id_order() -> anyhow::Result<()> {
+async fn a_batch_does_not_wait_for_an_extraction_that_holds_its_document() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
-    let folder = Uuid::now_v7();
-    sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES ($1,$2,'folder','docs')")
-        .bind(folder)
-        .bind(f.kb)
-        .execute(&f.pool)
-        .await?;
-    // Insert the larger id first, and retry until it also sits first in the table
-    let (smaller, larger) = loop {
-        let (smaller, larger) = (Uuid::now_v7(), Uuid::now_v7());
-        for id in [larger, smaller] {
-            sqlx::query(
-                "INSERT INTO documents (id, kb_id, source_id, filename, sha256, status)
-                 VALUES ($1, $2, $3, $1::text || '.md', $1::text, 'ready')",
-            )
-            .bind(id)
-            .bind(f.kb)
-            .bind(folder)
-            .execute(&f.pool)
-            .await?;
-        }
-        let larger_first: bool = sqlx::query_scalar(
-            "SELECT (SELECT ctid FROM documents WHERE id = $1) < (SELECT ctid FROM documents WHERE id = $2)",
-        )
-        .bind(larger)
-        .bind(smaller)
-        .fetch_one(&f.pool)
-        .await?;
-        if larger_first {
-            break (smaller, larger);
-        }
-        sqlx::query("DELETE FROM documents WHERE id = ANY($1)")
-            .bind([smaller, larger])
-            .execute(&f.pool)
-            .await?;
-    };
-    let url = utopia_store::test_db::url().expect("the fixture ran, so the URL is set");
-    let options =
-        <sqlx::postgres::PgConnectOptions as std::str::FromStr>::from_str(&url)?.options([
-            ("enable_indexscan", "off"),
-            ("enable_bitmapscan", "off"),
-            ("enable_indexonlyscan", "off"),
-        ]);
-    let scanning = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await?;
+    push_at(&f, "obs-1", "counter").await?;
+    let doc = documents::find_by_external_key(&f.pool, f.source, "statements:obs-1")
+        .await?
+        .expect("obs-1 is stored");
+    let token = f.read_token(None).await?;
 
-    let mut holder_tx = f.pool.begin().await?;
-    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *holder_tx)
-        .await?;
+    let mut extraction = f.pool.begin().await?;
     sqlx::query("SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(larger)
-        .execute(&mut *holder_tx)
+        .bind(doc.id)
+        .execute(&mut *extraction)
         .await?;
-    let (pool, kb) = (scanning.clone(), f.kb);
-    let queue =
-        tokio::spawn(async move { documents::queue_extraction(&pool, kb, Some(folder)).await });
+    sqlx::query("UPDATE chunks SET extracted_at = NULL WHERE document_id = $1")
+        .bind(doc.id)
+        .execute(&mut *extraction)
+        .await?;
+    sqlx::query(
+        "UPDATE documents SET graph_status = 'queued', extract_epoch = extract_epoch + 1 WHERE id = $1",
+    )
+    .bind(doc.id)
+    .execute(&mut *extraction)
+    .await?;
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_batch(f.app.clone(), f.kb, f.source, &token, &["obs-1"]),
+    )
+    .await??;
+    assert_eq!(
+        (status, answered(&body)),
+        (StatusCode::OK, vec!["obs-1"]),
+        "{body}"
+    );
+    extraction.rollback().await?;
+    f.cleanup().await
+}
+
+/// While a batch holds its documents, nothing can remove an original under it: a purge, a replacement of the
+/// content and a deletion all wait. Purge and replacement lock the document `FOR UPDATE`; a deletion (which a purge
+/// needs first) locks the source `FOR UPDATE`
+#[tokio::test]
+async fn a_deletion_and_a_purge_wait_for_a_batch_that_holds_the_document() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_at(&f, "obs-1", "counter").await?;
+    let doc = documents::find_by_external_key(&f.pool, f.source, "statements:obs-1")
+        .await?
+        .expect("obs-1 is stored");
+
+    let mut batch = f.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *batch)
+        .await?;
+    let held =
+        documents::lock_live_by_external_keys(&mut batch, f.source, &["statements:obs-1".into()])
+            .await?;
+    assert_eq!(held.len(), 1);
+
+    // The lock purge and replacement take on the document
+    let pool = f.pool.clone();
+    let purge_lock = tokio::spawn(async move {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(doc.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        anyhow::Ok(())
+    });
     assert!(
         blocked_by(&f.pool, holder).await?,
-        "queueing waits on the larger id"
+        "a purge's lock on the document waits for the batch"
     );
-    let mut probe = f.pool.begin().await?;
-    let smaller_free =
-        sqlx::query("SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
-            .bind(smaller)
-            .execute(&mut *probe)
-            .await
-            .is_ok();
-    probe.rollback().await?;
-    holder_tx.rollback().await?;
-    let queued = queue.await??;
-    assert!(
-        !smaller_free,
-        "the smaller id was locked before the larger one was waited for"
-    );
-    assert_eq!(queued.len(), 2);
-    scanning.close().await;
+    let (pool, kb) = (f.pool.clone(), f.kb);
+    let deletion = tokio::spawn(async move { documents::delete(&pool, kb, doc.id, None).await });
+    let mut both = false;
+    for _ in 0..500 {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(holder)
+        .fetch_one(&f.pool)
+        .await?;
+        if blocked >= 2 {
+            both = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(both, "the deletion waits for the batch too");
+    batch.commit().await?;
+    purge_lock.await??;
+    deletion.await??;
+    documents::purge(&f.pool, f.kb, doc.id).await?;
     f.cleanup().await
 }
 

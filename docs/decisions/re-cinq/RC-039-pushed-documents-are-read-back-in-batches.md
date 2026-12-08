@@ -46,19 +46,26 @@ updates the source row.** ([validated by a_batch_waits_for_a_deletion_that_holds
 **A source deleted after the batch looked it up has no row left to lock, and the batch answers 404
 as the single read does, not 200 with every id missing.** ([validated by a_batch_on_a_source_deleted_while_it_waits_is_404](crates/utopia-server/src/api/sources_statements_tests.rs#L1502))
 
-**Queueing extraction (`queue_extraction`) locks its documents in id order before its bulk
-`UPDATE`, which would otherwise lock them in the order it scans them. Both paths that lock many
-documents of a source then take them in the same order, so a batch read and a queueing wait for
-each other instead of deadlocking.** ([validated by queueing_extraction_locks_its_documents_in_id_order](crates/utopia-server/src/api/sources_statements_tests.rs#L1533))
+**The documents are held `FOR KEY SHARE`, not `FOR NO KEY UPDATE` as the single read holds its one
+row. Extraction locks and updates documents without touching their key (`FOR NO KEY UPDATE`, and
+bulk updates in the order they scan), which `KEY SHARE` does not wait for, so a batch cannot deadlock
+with queueing or running an extraction.** ([validated by a_batch_does_not_wait_for_an_extraction_that_holds_its_document](crates/utopia-server/src/api/sources_statements_tests.rs#L1533))
 
-The rows stay locked while the originals are read, as in the single read, so a replacement or
-purge cannot move a blob between the ledger and the read. The rows are locked in id order, so two
-batches that share documents wait for each other instead of deadlocking.
+**The single read's promise still holds: nothing removes an original while a batch reads it.
+Purge and every replacement of a document's content lock the document `FOR UPDATE`, which waits for
+`KEY SHARE`. A deletion, which a purge needs first, locks the source `FOR UPDATE`, which waits for
+the batch's `KEY SHARE` on the source. Retention removes only the originals of superseded versions,
+never the current one a batch reads.** ([validated by a_deletion_and_a_purge_wait_for_a_batch_that_holds_the_document](crates/utopia-server/src/api/sources_statements_tests.rs#L1576))
+
+The rows stay locked while the originals are read, as in the single read. They are taken in id
+order; `KEY SHARE` locks do not conflict with each other, so two batches never wait for each other.
 
 ## Consequences
 
 - 500 items cost one authentication, one slot and about six queries instead of 500 of each.
 - At most 32 MiB of originals are held in memory per batch, plus one document of any size.
-- A batch holds its row locks while it reads up to 500 originals from storage; a push to one of
-  those items waits that long.
+- A batch holds its row locks while it reads up to 500 originals from storage; a push that
+  replaces one of those items, a deletion or a purge in that source waits that long.
+- The answer is serialized from a typed struct, and each original is moved into it, so a batch holds
+  its content about once plus the serialized body.
 - The single read is unchanged.

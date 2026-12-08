@@ -732,13 +732,16 @@ pub async fn find_by_external_key(
 /// The live documents of a source under any of the given keys, locked in id order (RC-039).
 ///
 /// Live is what the read by external id serves: not purged, not in the trash and not tombstoned.
-/// `documents_source_key_idx` serves it, so a batch reads only the rows it asks for. The lock is the
-/// one `read_retained` takes for a single read, held until the caller has read the originals.
+/// `documents_source_key_idx` serves it, so a batch reads only the rows it asks for. The rows are held
+/// `FOR KEY SHARE` until the caller has read the originals. That conflicts with the `FOR UPDATE` a
+/// deletion, a purge and a replacement of the content take, so none of them can move or remove an
+/// original under the read, but not with the `FOR NO KEY UPDATE` locks and updates of extraction,
+/// which take documents in their own orders and so cannot deadlock with a batch.
 pub(crate) const LIVE_BY_EXTERNAL_KEYS_SQL: &str = "SELECT * FROM documents
       WHERE source_id = $1 AND external_key = ANY($2)
         AND purged_at IS NULL AND deleted_at IS NULL AND missing_since IS NULL
       ORDER BY id
-        FOR NO KEY UPDATE";
+        FOR KEY SHARE";
 
 /// Lock the source row, then lock and return the live documents of `source_id` filed under any of
 /// `keys` (RC-039); keys with no live document are left out.
@@ -3021,12 +3024,6 @@ pub async fn queue_extraction(
         return Ok(ids);
     }
 
-    // Lock the documents in id order before the bulk UPDATE below, which would otherwise take them in
-    // the order it scans them. A batch read by external id locks the same rows in id order (RC-039).
-    sqlx::query("SELECT id FROM documents WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
         "DELETE FROM jobs WHERE kind = ANY($2) AND status = 'queued'
            AND payload->>'document_id' = ANY($1)",

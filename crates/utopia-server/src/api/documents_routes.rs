@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use utopia_core::models::{Document, Role};
@@ -380,7 +380,10 @@ pub async fn by_external_ids(
         )
             .into_response());
     }
-    let mut by_key: HashMap<String, Retained> = HashMap::new();
+    // Each original becomes the answer's text as soon as it is read, without a copy when it is valid
+    // UTF-8, and is moved, not copied, into the answer below: a batch holds its content about once,
+    // plus the serialized body.
+    let mut by_key: HashMap<String, BatchDocument> = HashMap::new();
     for document in live {
         let version = versions.remove(&document.id).ok_or_else(|| {
             anyhow::anyhow!(
@@ -401,41 +404,57 @@ pub async fn by_external_ids(
             )
             .into());
         }
-        let Some(key) = document.external_key.clone() else {
+        let Some(key) = document.external_key else {
             continue;
         };
+        let content = String::from_utf8(bytes)
+            .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned());
         by_key.insert(
             key,
-            Retained {
-                document,
-                version,
-                bytes,
+            BatchDocument {
+                external_id: String::new(),
+                id: document.id,
+                sha256: document.sha256,
+                version: version.version,
+                updated_at: document.updated_at,
+                content,
             },
         );
     }
     tx.commit().await?;
 
-    let mut documents = Vec::new();
-    let mut missing = Vec::new();
-    for (external_id, key) in &asked {
-        match key.as_ref().and_then(|key| by_key.get(key)) {
-            Some(Retained {
-                document,
-                version,
-                bytes,
-            }) => documents.push(json!({
-                "external_id": external_id,
-                "id": document.id,
-                "sha256": document.sha256,
-                "version": version.version,
-                "updated_at": document.updated_at,
-                "content": String::from_utf8_lossy(bytes),
-            })),
-            None => missing.push(*external_id),
+    let mut answer = BatchAnswer {
+        documents: Vec::with_capacity(by_key.len()),
+        missing: Vec::new(),
+    };
+    for (external_id, key) in asked {
+        match key.and_then(|key| by_key.remove(&key)) {
+            Some(found) => answer.documents.push(BatchDocument {
+                external_id: external_id.to_string(),
+                ..found
+            }),
+            None => answer.missing.push(external_id.to_string()),
         }
     }
-    let body = json!({ "documents": documents, "missing": missing });
-    Ok((StatusCode::OK, Json(body)).into_response())
+    Ok((StatusCode::OK, Json(answer)).into_response())
+}
+
+/// One document of a batch read's answer (RC-039).
+#[derive(Serialize)]
+struct BatchDocument {
+    external_id: String,
+    id: Uuid,
+    sha256: String,
+    version: i32,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    content: String,
+}
+
+/// A batch read's answer: the live documents in the order asked, and the ids that are not live.
+#[derive(Serialize)]
+struct BatchAnswer {
+    documents: Vec<BatchDocument>,
+    missing: Vec<String>,
 }
 
 /// Batch upload (multipart, several files allowed). Duplicate content (same sha256 in the same KB) is skipped.
