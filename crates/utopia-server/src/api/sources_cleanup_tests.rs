@@ -1,6 +1,7 @@
 //! After tombstone cleanup, derivations must catch up (#875). `DELETE /documents/{id}` re-pushes derivations per the library's switch after deleting one document
 //! (`settle_derivations`, shared by deletion, revocation and sync revival); `POST .../missing/cleanup` deletes a batch of
 //! tombstone documents at once. Previously, deleting them did not re-push: conclusions resting on those documents stayed in place until the next scheduled derivation run.
+//! The batch queues that run instead of running it inline (RC-037), so a worker settles it under the one-run-per-base guard.
 //! The same fixture walks both paths; single-document deletion is the control.
 //!
 //! A test that connects to the database; skipped without `UTOPIA_DATABASE_URL` (same as documents_routes_tests).
@@ -228,7 +229,39 @@ impl Fixture {
         .await?)
     }
 
+    /// Inference runs of this base waiting in the queue.
+    async fn queued_inference(&self) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// The inference and recompute tasks this fixture's deletes and cleanups queued: deleting the base does not take them along.
+    async fn drop_jobs(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind IN ('materialize_inferences', 'reattest_facts') AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn drop_queued_inference(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn cleanup(self) -> anyhow::Result<()> {
+        self.drop_jobs().await?;
         // Library first: the deletion records (document_deletions) cascade with the library, and they remember who deleted, so that person must be kept until last
         sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
             .bind(self.kb)
@@ -273,6 +306,7 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
         // Tombstone + cleanup: the same thing, done as a batch
         utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-2".into()])
             .await?;
+        f.drop_queued_inference().await?;
         let (status, body) = f
             .call(
                 "POST",
@@ -287,6 +321,55 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
                 .fetch_one(&f.pool)
                 .await?;
         assert!(gone, "the reading's only evidence was deleted");
+        // RC-037: the batch queues the base's inference run and does not run it itself, so the one-run-per-base guard applies to it
+        assert_eq!(
+            f.queued_inference().await?,
+            1,
+            "the cleanup queues one inference run of the base"
+        );
+        assert!(
+            f.concluded(by_cleanup).await?,
+            "the cleanup did not run the inference itself"
+        );
+        // the worker claims the queued run and dispatches it, as it would any task
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1
+             RETURNING id, kind, payload, attempts, max_attempts, now() AS locked_at",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        // while an earlier run of the same base is running, the queued run waits its turn (RC-025) and reads nothing
+        let (twin,): (i64,) = sqlx::query_as(
+            "INSERT INTO jobs (kind, payload, status, locked_at)
+             VALUES ('materialize_inferences', jsonb_build_object('kb_id', $1::text), 'running', now() - interval '1 minute')
+             RETURNING id",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        let waited = crate::dispatch(&f.state, &job)
+            .await
+            .expect_err("the run waits behind the running one");
+        assert!(
+            utopia_core::is_deferred(&waited).is_some(),
+            "it is deferred, which uses up no attempt: {waited:#}"
+        );
+        let (ran,): (bool,) = sqlx::query_as(
+            "SELECT last_inference_at IS NOT NULL FROM knowledge_bases WHERE id = $1",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        assert!(
+            f.concluded(by_cleanup).await? && !ran,
+            "a deferred run derives nothing and records no run"
+        );
+        sqlx::query("DELETE FROM jobs WHERE id = $1")
+            .bind(twin)
+            .execute(&f.pool)
+            .await?;
+        crate::dispatch(&f.state, &job).await?;
         assert!(
             !f.concluded(by_cleanup).await?,
             "the conclusion that reading supported must be retired as after a single delete"
@@ -380,9 +463,11 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         .await
     };
     let run = async {
+        let mut things = Vec::new();
         for name in ["cup-x", "cup-y", "cup-z"] {
-            f.reading(name).await?;
+            things.push(f.reading(name).await?.1);
         }
+        utopia_store::reasoning::materialize(&f.pool, f.kb).await?;
         let keys: Vec<String> = ["cup-x", "cup-y", "cup-z"]
             .iter()
             .map(|n| format!("api:{n}"))
@@ -390,8 +475,16 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         utopia_store::documents::mark_missing_keys(&f.pool, f.source, &keys).await?;
         let before = queued(f.pool.clone(), f.source).await?;
         let budget = std::time::Duration::from_secs(45);
+        f.drop_queued_inference().await?;
         let first = super::continue_cleanup_within(&f.state, f.kb, f.source, budget, 1).await?;
         let after_first = queued(f.pool.clone(), f.source).await?;
+        // RC-037: the task's batch queues the base's inference run, as the request's does
+        let inference_queued = f.queued_inference().await?;
+        // and does not run the derivation itself: every conclusion still stands, the deleted document's included
+        let mut still_concluded = true;
+        for thing in &things {
+            still_concluded &= f.concluded(*thing).await?;
+        }
         // a document found again after the cleanup listed it is not deleted
         let (found_again, _, _) = f.reading("cup-live").await?;
         let spared = !utopia_store::documents::delete_marked_missing(
@@ -416,7 +509,16 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         let left = utopia_store::documents::list_missing_batch(&f.pool, f.source, 10)
             .await?
             .len();
-        anyhow::Ok((before, first, after_first, second, after_last, left))
+        anyhow::Ok((
+            before,
+            first,
+            after_first,
+            second,
+            after_last,
+            left,
+            inference_queued,
+            still_concluded,
+        ))
     }
     .await;
     sqlx::query("DELETE FROM jobs WHERE kind IN ('cleanup_missing', 'reattest_facts') AND (payload->>'source_id' = $1 OR payload->>'kb_id' = $2)")
@@ -425,8 +527,17 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         .execute(&f.pool)
         .await?;
     f.cleanup().await?;
-    let (before, first, after_first, second, after_last, left) = run?;
+    let (before, first, after_first, second, after_last, left, inference_queued, still_concluded) =
+        run?;
     assert_eq!(before, 0);
+    assert_eq!(
+        inference_queued, 1,
+        "the task's batch queues one inference run of the base"
+    );
+    assert!(
+        still_concluded,
+        "the task's batch leaves the derivation to the queued run"
+    );
     assert_eq!(
         (first, after_first),
         ((1, true), 1),
@@ -438,4 +549,172 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         "a document not marked is spared; the dispatched run deletes the rest and queues nothing"
     );
     Ok(())
+}
+
+/// RC-037: a run the cleanup queued checks the base's switch when it starts; switched off in between, it derives nothing.
+#[tokio::test]
+async fn a_queued_run_does_nothing_once_the_switch_is_off() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let (_, concluded_by, _) = f.reading("cup-off").await?;
+        utopia_store::reasoning::materialize(&f.pool, f.kb).await?;
+        assert!(f.concluded(concluded_by).await?);
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-off".into()])
+            .await?;
+        f.drop_queued_inference().await?;
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(f.queued_inference().await?, 1);
+        sqlx::query("UPDATE knowledge_bases SET materialize_inferences = false WHERE id = $1")
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND status = 'queued' AND payload->>'kb_id' = $1
+             RETURNING id, kind, payload, attempts, max_attempts, now() AS locked_at",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        crate::dispatch(&f.state, &job).await?;
+        let (ran,): (bool,) =
+            sqlx::query_as("SELECT last_inference_at IS NOT NULL FROM knowledge_bases WHERE id = $1")
+                .bind(f.kb)
+                .fetch_one(&f.pool)
+                .await?;
+        assert!(
+            f.concluded(concluded_by).await? && !ran,
+            "a run whose base switched inference off derives nothing and records no run"
+        );
+        // a run whose base was deleted since it was queued ends without error, so it is not retried
+        let gone = utopia_store::jobs::Job {
+            id: 0,
+            kind: "materialize_inferences".into(),
+            payload: json!({ "kb_id": Uuid::now_v7() }),
+            attempts: 0,
+            max_attempts: 3,
+            locked_at: chrono::Utc::now(),
+        };
+        crate::dispatch(&f.state, &gone).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-037: a cleanup queues an inference run only when it deleted a document and the base's switch is on, and a run already queued covers the next batch.
+#[tokio::test]
+async fn a_cleanup_queues_one_run_only_after_a_delete_with_the_switch_on() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let cleanup = || async {
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        anyhow::ensure!(status == StatusCode::OK, "{body}");
+        anyhow::Ok(body["deleted"].clone())
+    };
+    let switch = |on: bool| {
+        sqlx::query("UPDATE knowledge_bases SET materialize_inferences = $2 WHERE id = $1")
+            .bind(f.kb)
+            .bind(on)
+            .execute(&f.pool)
+    };
+    let run = async {
+        for name in ["cup-off", "cup-first", "cup-second"] {
+            f.reading(name).await?;
+        }
+        f.drop_queued_inference().await?;
+        assert_eq!(cleanup().await?, json!(0));
+        assert_eq!(
+            f.queued_inference().await?,
+            0,
+            "a batch that deleted nothing queues no run"
+        );
+        switch(false).await?;
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-off".into()])
+            .await?;
+        assert_eq!(cleanup().await?, json!(1));
+        assert_eq!(
+            f.queued_inference().await?,
+            0,
+            "with the switch off a batch queues no run"
+        );
+        switch(true).await?;
+        for key in ["api:cup-first", "api:cup-second"] {
+            utopia_store::documents::mark_missing_keys(&f.pool, f.source, &[key.into()]).await?;
+            assert_eq!(cleanup().await?, json!(1));
+        }
+        assert_eq!(
+            f.queued_inference().await?,
+            1,
+            "a run already queued covers the next batch"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-037: a run the cleanup cannot queue is logged; the committed deletes are still answered, with their count.
+#[tokio::test]
+async fn a_cleanup_answers_its_deletes_when_the_run_cannot_be_queued() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    // Refuses inference runs for this fixture's base only, so tests sharing the database are not touched
+    let refuse = format!(
+        "CREATE FUNCTION refuse_inference_{k}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.kind = 'materialize_inferences' AND NEW.payload->>'kb_id' = '{kb}' THEN
+             RAISE EXCEPTION 'refused for the test';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER refuse_inference_{k} BEFORE INSERT ON jobs
+           FOR EACH ROW EXECUTE FUNCTION refuse_inference_{k}();",
+        k = f.kb.simple(),
+        kb = f.kb
+    );
+    let allow = format!(
+        "DROP TRIGGER IF EXISTS refuse_inference_{k} ON jobs; DROP FUNCTION IF EXISTS refuse_inference_{k}();",
+        k = f.kb.simple()
+    );
+    let run = async {
+        f.reading("cup-refused").await?;
+        f.drop_queued_inference().await?;
+        utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-refused".into()])
+            .await?;
+        sqlx::raw_sql(&refuse).execute(&f.pool).await?;
+        let (status, body) = f
+            .call(
+                "POST",
+                &format!("/api/v1/kbs/{}/sources/{}/missing/cleanup", f.kb, f.source),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (body["deleted"].clone(), body["more"].clone()),
+            (json!(1), json!(false))
+        );
+        assert_eq!(f.queued_inference().await?, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    sqlx::raw_sql(&allow).execute(&f.pool).await?;
+    f.cleanup().await?;
+    run
 }
