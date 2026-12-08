@@ -1327,40 +1327,46 @@ async fn timed_edges(
     if usable.is_empty() {
         return Ok((edges, spans, meta));
     }
-    // Temporal semantics of the predicate (0031): events read by their bucket, constants open at both ends. Fetch all at once, look up by predicate
-    let temporal_of: HashMap<Uuid, crate::graph::Temporal> = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT id, temporal FROM relation_types WHERE kb_id = $1",
-    )
-    .bind(kb_id)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .map(|(id, t)| (id, crate::graph::Temporal::parse(&t)))
-    .collect();
-
     // The input is **assertions only**. Derivations live in another table, so no filter is even needed here: that is
     // what splitting into tables buys. Forgetting to exclude has the consequence of inferring nothing, not feeding one's own output back into itself.
-    // Rows are streamed (RC-042): each is turned into its edge as it arrives, so the raw rows are never all held at once
+    // Rows are streamed (RC-042): each is turned into its edge as it arrives, so the raw rows are never all held at once.
+    // Each row carries its predicate's temporal semantics (0031: events read by their bucket, constants open at both ends),
+    // read in the same statement, so a fact and the semantics it is read by come from one snapshot
     let mut rows = sqlx::query_as::<_, EdgeRow>(
-        "SELECT id, predicate_id, subject_id, object_id,
-                valid_from, valid_to, valid_from_precision, valid_to_precision, confidence,
-                attested_from, attested_to
-           FROM facts
-          WHERE kb_id = $1
-            AND invalidated_at IS NULL
-            AND predicate_id = ANY($2)
-            AND object_id IS NOT NULL",
+        "SELECT f.id, f.predicate_id, f.subject_id, f.object_id,
+                f.valid_from, f.valid_to, f.valid_from_precision, f.valid_to_precision, f.confidence,
+                f.attested_from, f.attested_to, r.temporal
+           FROM facts f
+           LEFT JOIN relation_types r ON r.id = f.predicate_id AND r.kb_id = f.kb_id
+          WHERE f.kb_id = $1
+            AND f.invalidated_at IS NULL
+            AND f.predicate_id = ANY($2)
+            AND f.object_id IS NOT NULL",
     )
     .bind(kb_id)
     .bind(usable)
     .fetch(&mut *conn);
-    while let Some((id, pred, subj, obj, from, to, fp, tp, conf, attested_from, attested_to)) =
-        rows.try_next().await?
+    while let Some((
+        id,
+        pred,
+        subj,
+        obj,
+        from,
+        to,
+        fp,
+        tp,
+        conf,
+        attested_from,
+        attested_to,
+        temporal,
+    )) = rows.try_next().await?
     {
         // Infer from the read-back intervals (0022): premises with no start start from the earliest evidence, and ones where "ended, date unknown"
         // run up to the document that says it. Read as open, a chain through "former CEO" would infer
         // an edge that still holds today
-        let temporal = temporal_of.get(&pred).copied().unwrap_or_default();
+        let temporal = temporal
+            .map(|t| crate::graph::Temporal::parse(&t))
+            .unwrap_or_default();
         let (f, t, fa, ta) = read_span(
             temporal,
             from,
@@ -1601,6 +1607,8 @@ type EdgeRow = (
     f32,
     Option<chrono::DateTime<chrono::Utc>>,
     Option<chrono::DateTime<chrono::Utc>>,
+    // The predicate's temporal semantics (0031); absent for a predicate of another base, read as the default
+    Option<String>,
 );
 
 type LiveRow = (

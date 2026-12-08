@@ -766,3 +766,78 @@ async fn a_relation_the_graph_refuses_still_reaches_the_review_queue() -> anyhow
         .await?;
     run
 }
+
+/// The predicate a rule concludes may have no axiom of its own; its assertions are still read (RC-042): one that overlaps
+/// the rule's conclusion stops a second, derived copy of the same edge
+#[tokio::test]
+async fn an_overlapping_assertion_on_the_concluded_predicate_stops_its_copy() -> anyhow::Result<()>
+{
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    utopia_store::db::migrate(&pool).await?;
+    let f = seed(&pool).await?;
+
+    let run = async {
+        // upstream_of has no axiom: only the rule below makes it usable
+        edge(
+            &pool,
+            &f,
+            f.upstream_of,
+            "2024-01-01T00:00:00Z",
+            "2024-12-31T00:00:00Z",
+        )
+        .await?;
+        attr(&pool, &f, f.x, f.pressure, 120.0, "2024-01-01T00:00:00Z").await?;
+        attr(&pool, &f, f.y, f.depth, 300.0, "2024-01-15T00:00:00Z").await?;
+        edge(
+            &pool,
+            &f,
+            f.supplies,
+            "2024-01-01T00:00:00Z",
+            "2024-02-01T00:00:00Z",
+        )
+        .await?;
+        utopia_store::business_rules::create(
+            &pool,
+            f.kb,
+            "upstream high pressure",
+            "",
+            f.well,
+            "relation",
+            None,
+            Some(f.upstream_of),
+            None,
+            None,
+            Some(f.supplies),
+            &conditions(&f),
+        )
+        .await?;
+
+        let report = utopia_store::reasoning::materialize(&pool, f.kb).await?;
+        assert_eq!(report.attribute_rules, 1);
+        assert_eq!(
+            report.edges, 2,
+            "the join edge and the asserted upstream_of edge"
+        );
+        let (derived_rows,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM derived_facts WHERE kb_id = $1 AND invalidated_at IS NULL",
+        )
+        .bind(f.kb)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            derived_rows, 0,
+            "the assertion already holds over the whole conclusion"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await?;
+    run
+}

@@ -20,10 +20,10 @@ only the edges of the predicate it joins over. On the internal cluster 243 of 1,
 or that an enabled rule joins over or concludes.** ([validated by a_run_leaves_facts_no_axiom_or_rule_can_use_unread](crates/utopia-store/tests/store/an_inference_run_reads_only_what_it_can_use.rs#L133))
 
 A predicate an axiom lands on is read even without an axiom of its own: an assertion there stops the run from storing a derived
-copy of it. ([validated by an_assertion_on_a_super_property_still_blocks_its_derivation](crates/utopia-store/tests/store/an_inference_run_reads_only_what_it_can_use.rs#L157))
-The same holds for a rule's conclusion predicate.
+copy of it. ([validated by an_assertion_on_a_super_property_still_blocks_its_derivation](crates/utopia-store/tests/store/an_inference_run_reads_only_what_it_can_use.rs#L160))
+The same holds for a rule's conclusion predicate. ([validated by an_overlapping_assertion_on_the_concluded_predicate_stops_its_copy](crates/utopia-store/tests/a_rule_concludes_a_relation.rs#L773))
 
-**The facts are streamed.** Each row becomes its edge as it arrives, so the raw rows are not all held next to the edges. **A check
+**The facts are streamed.** Each row becomes its edge as it arrives, so the raw rows are not all held next to the edges. Each row carries its predicate's temporal semantics from the same statement. The predicates come from the axioms and rules the run evaluates, loaded once. **A check
 round copies the edges only when rule-derived relation edges join them.**
 
 ## Consequences
