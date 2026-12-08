@@ -1152,48 +1152,101 @@ async fn entity_facts_reads_back_a_statements_role_words() -> anyhow::Result<()>
     f.clean().await
 }
 
+/// Gives `fact` one document and one chunk per source, each citing it.
+async fn cite(f: &Fixture, fact: Uuid, sources: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "WITH docs AS (
+             INSERT INTO documents (id, kb_id, filename, sha256)
+             SELECT gen_random_uuid(), $1, 'doc-' || n, gen_random_uuid()::text
+               FROM generate_series(1, $3) n
+             RETURNING id),
+         chunks AS (
+             INSERT INTO chunks (id, kb_id, document_id, seq, text)
+             SELECT gen_random_uuid(), $1, id, 0, 'cited' FROM docs
+             RETURNING id, document_id)
+         INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
+         SELECT $2, id, document_id, 'cited' FROM chunks",
+    )
+    .bind(f.kb)
+    .bind(fact)
+    .bind(sources as i32)
+    .execute(&f.state.pool)
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn entity_facts_says_when_a_names_document_list_is_partial() -> anyhow::Result<()> {
+async fn the_entity_detail_and_entity_facts_say_when_a_names_document_list_is_partial(
+) -> anyhow::Result<()> {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use utopia_store::names::{record, NAME_EVIDENCE_READ};
+
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
     let pool = &f.state.pool;
-    let cited = utopia_store::names::record(pool, f.kb, f.subject, "Alice B.", None, None)
+    let over = record(pool, f.kb, f.subject, "Alice B.", None, None)
         .await?
         .unwrap();
-    utopia_store::names::record(pool, f.kb, f.subject, "A. B.", None, None).await?;
-    let sources = utopia_store::names::NAME_EVIDENCE_READ + 8;
-    // One document and one chunk per source, each citing the name
-    sqlx::query(
-        "WITH docs AS (
-             INSERT INTO documents (id, kb_id, filename, sha256)
-             SELECT gen_random_uuid(), $1, 'doc-' || n, 'sha-' || n FROM generate_series(1, $3) n
-             RETURNING id),
-         chunks AS (
-             INSERT INTO chunks (id, kb_id, document_id, seq, text)
-             SELECT gen_random_uuid(), $1, id, 0, 'Alice B.' FROM docs
-             RETURNING id, document_id)
-         INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
-         SELECT $2, id, document_id, 'Alice B.' FROM chunks",
-    )
-    .bind(f.kb)
-    .bind(cited)
-    .bind(sources as i32)
-    .execute(pool)
-    .await?;
-    let result = f
+    let at = record(pool, f.kb, f.subject, "A. B.", None, None)
+        .await?
+        .unwrap();
+    record(pool, f.kb, f.subject, "AB", None, None).await?;
+    cite(&f, over, NAME_EVIDENCE_READ + 8).await?;
+    cite(&f, at, NAME_EVIDENCE_READ).await?;
+
+    let auth = utopia_store::tokens::authenticate(pool, &f.token).await?;
+    let jwt = crate::auth::issue_token(&f.state, auth.user_id)?;
+    let response = crate::api::router(f.state.clone(), &Default::default())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/kbs/{}/entities/{}", f.kb, f.subject))
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let detail: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    let tool = f
         .call("entity_facts", json!({"entity_id":f.subject}))
         .await?;
-    let names = result["structuredContent"]["names"].as_array().unwrap();
-    let name = |value: &str| names.iter().find(|n| n["name"] == value).unwrap();
-    assert_eq!(name("Alice B.")["evidence_count"], json!(sources));
-    assert_eq!(
-        name("Alice B.")["document_ids"].as_array().unwrap().len() as i64,
-        utopia_store::names::NAME_EVIDENCE_READ
-    );
-    assert_eq!(name("Alice B.")["document_ids_partial"], json!(true));
-    assert_eq!(name("A. B.")["evidence_count"], json!(0));
-    assert_eq!(name("A. B.")["document_ids_partial"], json!(false));
+    // The entity detail route and the MCP tool give the same answer per name
+    for (read, names) in [
+        ("entity detail", &detail["names"]),
+        ("entity_facts", &tool["structuredContent"]["names"]),
+    ] {
+        let names = names
+            .as_array()
+            .unwrap_or_else(|| panic!("{read}: {names}"));
+        let name = |value: &str| names.iter().find(|n| n["name"] == value).unwrap();
+        let listed = |value: &str| name(value)["document_ids"].as_array().unwrap().len() as i64;
+        assert_eq!(
+            name("Alice B.")["evidence_count"],
+            json!(NAME_EVIDENCE_READ + 8),
+            "{read}"
+        );
+        assert_eq!(listed("Alice B."), NAME_EVIDENCE_READ, "{read}");
+        assert_eq!(
+            name("Alice B.")["document_ids_partial"],
+            json!(true),
+            "{read}"
+        );
+        // As many sources as the list reads: every one is listed, so the list is complete
+        assert_eq!(
+            name("A. B.")["evidence_count"],
+            json!(NAME_EVIDENCE_READ),
+            "{read}"
+        );
+        assert_eq!(listed("A. B."), NAME_EVIDENCE_READ, "{read}");
+        assert_eq!(
+            name("A. B.")["document_ids_partial"],
+            json!(false),
+            "{read}"
+        );
+        assert_eq!(name("AB")["evidence_count"], json!(0), "{read}");
+        assert_eq!(name("AB")["document_ids_partial"], json!(false), "{read}");
+    }
     f.clean().await
 }
 

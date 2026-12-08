@@ -150,31 +150,35 @@ async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_coun
         .bind(sources as i32)
         .execute(&pool)
         .await?;
-        // Four rows without a document, first in key order (ids below any random one): they count toward the rows read and name no document
-        let undocumented = 4;
+        // First in key order (ids below any random one), six rows of one more document: four of them without a
+        // document, which count toward the rows read and name none, and two with it, which name it once
+        let (undocumented, twice) = (4, 2);
         sqlx::query(
-            "WITH chunks AS (
+            "WITH doc AS (
+                 INSERT INTO documents (id, kb_id, filename, sha256)
+                 VALUES (gen_random_uuid(), $1, 'twice', 'sha-twice') RETURNING id),
+             chunks AS (
                  INSERT INTO chunks (id, kb_id, document_id, seq, text)
                  SELECT ('00000000-0000-' || substr(md5(random()::text), 1, 4) || '-'
                          || substr(md5(random()::text), 1, 4) || '-'
-                         || substr(md5(random()::text), 1, 12))::uuid, $1,
-                        (SELECT id FROM documents WHERE kb_id = $1 LIMIT 1), n, 'src/auth.ts'
-                   FROM generate_series(1, $3) n
-                 RETURNING id)
+                         || substr(md5(random()::text), 1, 12))::uuid, $1, doc.id, n, 'src/auth.ts'
+                   FROM doc, generate_series(1, $3 + $4) n
+                 RETURNING id, document_id, seq)
              INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
-             SELECT $2, id, NULL, 'src/auth.ts' FROM chunks",
+             SELECT $2, id, CASE WHEN seq > $3 THEN document_id END, 'src/auth.ts' FROM chunks",
         )
         .bind(f.kb)
         .bind(fact)
         .bind(undocumented as i32)
+        .bind(twice as i32)
         .execute(&pool)
         .await?;
 
         let name = names::for_entity(&pool, f.kb, entity, None).await?.remove(0);
         assert_eq!(
             name.document_ids.len() as i64,
-            names::NAME_EVIDENCE_READ - undocumented,
-            "the name reads its first rows, those without a document included, and lists their documents"
+            names::NAME_EVIDENCE_READ - undocumented - (twice - 1),
+            "the name reads its first rows, those without a document included, and lists each of their documents once"
         );
         let first: Vec<Uuid> = sqlx::query_scalar(
             "SELECT DISTINCT document_id FROM (
@@ -191,24 +195,17 @@ async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_coun
             name.document_ids, first,
             "the documents of the first rows in key order, listed in document order"
         );
-        assert!(
-            name.evidence_count >= sources,
-            "the count still covers every source: {} of at least {sources}",
-            name.evidence_count
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE fact_id = $1")
+            .bind(fact)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            name.evidence_count, rows,
+            "every row is counted, those without a document included"
         );
         assert!(
             name.document_ids_partial,
             "the name says its list may leave documents out"
-        );
-        names::record(&pool, f.kb, entity, "auth.ts", None, None).await?;
-        let short = names::for_entity(&pool, f.kb, entity, None)
-            .await?
-            .into_iter()
-            .find(|n| n.name == "auth.ts")
-            .unwrap();
-        assert!(
-            !short.document_ids_partial,
-            "a name with few sources lists them all"
         );
         anyhow::Ok(())
     }
