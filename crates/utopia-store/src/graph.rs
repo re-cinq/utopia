@@ -4,8 +4,9 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use utopia_core::models::{
-    ChunkFactView, EntityFact, EntityHistoryEvent, EntityType, EvidenceView, FactQualifier,
-    FactReviewItem, GraphChange, GraphEdge, GraphNode, RelationType, StatementQualifier,
+    ChunkFactView, EntityFact, EntityHistoryEvent, EntityNeighbour, EntityType, EvidenceView,
+    FactDirection, FactQualifier, FactReviewItem, GraphChange, GraphEdge, GraphNode, RelationType,
+    StatementQualifier,
 };
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
@@ -2011,6 +2012,63 @@ pub async fn entity_detail(
     Ok((node, facts))
 }
 
+/// The neighbours of entities over one predicate (RC-043): `$1` the base, `$2` the asked entity ids, `$3` the predicate.
+///
+/// It lists the other entity of exactly the facts `entity_detail` lists now (no `as_of`, no `at`) with this `predicate_key` and
+/// this `direction`, and reads nothing else of them. The same rows are visible: held now and not a statement a live typed row
+/// stands for. The detail also hides name facts; a name is a value, so it has no other entity to list here. A fact from an
+/// entity to itself is `out` in the detail, so `in` leaves it out.
+///
+/// The order of the checks is fixed by what each one reads. A fact with a predicate is judged by its relation's key before
+/// anything else is looked up. `stands_for` is [`REPRESENTED_BY_TYPED`] as a lateral lookup of one row, so it is an index
+/// lookup per remaining fact and never a pass over all typed rows. The `CASE` reads it, so only a fact without a predicate
+/// that no typed row stands for has its wording looked up in its evidence (`fact_surface_predicate`), as the detail names it.
+pub(crate) fn entity_neighbours_sql(direction: FactDirection) -> String {
+    let (asked, other, not_itself) = match direction {
+        FactDirection::Out => ("subject_id", "object_id", ""),
+        FactDirection::In => ("object_id", "subject_id", "AND f.subject_id <> f.object_id"),
+    };
+    format!(
+        "SELECT DISTINCT f.{asked} AS entity_id, o.id, o.canonical_name AS name
+           FROM facts f
+           LEFT JOIN relation_types r ON r.id = f.predicate_id
+           LEFT JOIN LATERAL (
+                SELECT true AS found FROM typed_fact_sources src JOIN facts ty ON ty.id = src.fact_id
+                 WHERE src.statement_id = f.id AND ty.invalidated_at IS NULL
+                 LIMIT 1) stands_for ON true
+           JOIN entities o ON o.id = f.{other}
+          WHERE f.kb_id = $1 AND f.{asked} = ANY($2) AND {held} {not_itself}
+            AND (r.id IS NULL OR r.key = $3)
+            AND stands_for.found IS NULL
+            AND CASE WHEN r.id IS NOT NULL THEN true
+                     WHEN stands_for.found THEN false
+                     ELSE fact_surface_predicate(f.id) = $3 END
+          ORDER BY 1, 3, 2",
+        held = crate::record_axis::facts_held_at("f", None),
+    )
+}
+
+/// For each of `entity_ids`, the entities on the other side of its facts with this predicate in this direction (RC-043):
+/// one row per asked entity and other entity. An entity the base does not hold, or one without such a fact, has no row.
+pub async fn entity_neighbours(
+    pool: &PgPool,
+    kb_id: Uuid,
+    entity_ids: &[Uuid],
+    predicate: &str,
+    direction: FactDirection,
+) -> AppResult<Vec<EntityNeighbour>> {
+    // Postgres text holds no NUL, so no predicate has one
+    if entity_ids.is_empty() || predicate.contains('\0') {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(&entity_neighbours_sql(direction))
+        .bind(kb_id)
+        .bind(entity_ids)
+        .bind(predicate)
+        .fetch_all(pool)
+        .await?)
+}
+
 /// Manually corrects an entity's type or name. Returns (snapshot before the change, state after) — the caller records the audit ledger from this.
 ///
 /// A wrong type judgement or a garbled name previously could only be fixed by re-extracting the whole KB, a sledgehammer. Extraction gives a first guess, not a verdict.
@@ -2878,3 +2936,7 @@ mod overview_plan_tests;
 #[cfg(test)]
 #[path = "graph_same_name_plan_tests.rs"]
 mod same_name_plan_tests;
+
+#[cfg(test)]
+#[path = "graph_neighbours_plan_tests.rs"]
+mod neighbours_plan_tests;

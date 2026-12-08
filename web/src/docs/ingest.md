@@ -266,6 +266,31 @@ To search one source, add its `source_id`; a source of another base is a `404`. 
 
 Page by raising `offset` by `top_k` while `has_more` is `true`. Pages stop at a depth of 100: a request with `offset + top_k` above 100 is a `422` (`page_too_deep`), and the page that reaches 100 has `has_more: false`. Pages join without repeats only while the base does not change between requests.
 
+## Reading an entity's neighbours
+
+When a service needs only which entities are linked to some entities by one relation, it can ask for that alone instead of reading each entity's detail. It takes the same personal access token.
+
+```
+POST {your-utopia-base}/api/v1/kbs/{kb_id}/entities/neighbours
+Authorization: Bearer utp_pat_…
+Content-Type: application/json
+
+{ "entity_ids": ["0199…a1", "0199…a2"], "predicate": "covers", "direction": "in" }
+```
+
+```json
+{
+  "neighbours": [
+    { "entity_id": "0199…a1", "id": "0199…c7", "name": "adds an item" },
+    { "entity_id": "0199…a1", "id": "0199…c8", "name": "adds two items" }
+  ]
+}
+```
+
+`entity_id` is the entity you asked about; `id` and `name` are the entity on the other side of the fact. `direction` is `"out"` for facts where the asked entity is the subject and `"in"` for facts where it is the object; a fact from an entity to itself is `"out"` only. `predicate` is matched against the `predicate_key` that `GET /api/v1/kbs/{kb_id}/entities/{entity_id}` shows for the fact: the relation's key, or the source's wording for a fact without a relation.
+
+The rows are the other entities of exactly the facts the entity detail lists now with that `predicate_key` and `direction`: facts that were retracted are left out, facts whose validity has ended are kept, and a fact whose object is a value has no row. Each pair of `entity_id` and `id` is answered once, however many facts link the two. An entity with no such fact, or an id this base does not hold, has no rows; that is not a `404`. An empty `entity_ids` answers an empty list. More than 200 ids is `400` with `"code": "too_many_entity_ids"`; an id asked twice counts twice towards the 200 and is answered once.
+
 ---
 
 ## Shared semantics
