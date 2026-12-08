@@ -213,6 +213,16 @@ jobs:
             echo "Expected wal_compression lz4, max_wal_size 8GB, checkpoint_timeout 15min, temp_file_limit 4GB; got: ${got:-<missing>}"
             exit 1
           fi
+      - name: The database ends the statements of a client that is gone, by default and on the internal cluster
+        run: |
+          for values in "" "-f deploy/clusters/internal-cluster.values.yaml"; do
+            got=$(helm template utopia deploy/chart -n utopia $values --show-only templates/database.yaml | ruby -ryaml -e 'p = YAML.safe_load(STDIN.read).dig("spec", "postgresql", "parameters"); puts %w[client_connection_check_interval tcp_keepalives_idle tcp_keepalives_interval tcp_keepalives_count].map { |k| p[k].inspect }.join(" ")')
+            # CNPG takes parameters as strings: an unquoted number is refused at sync.
+            if [ "$got" != '"10s" "30" "10" "3"' ]; then
+              echo "Expected client_connection_check_interval \"10s\" and keepalives \"30\" \"10\" \"3\" (strings) with '${values:-the defaults}'; got: ${got:-<missing>}"
+              exit 1
+            fi
+          done
       - name: The internal cluster's database gets 3 CPU and 16Gi with 4GB of shared buffers
         run: |
           got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \

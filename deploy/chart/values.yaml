@@ -72,6 +72,23 @@ database:
     # A query that needs more temporary files than this fails on its own
     # instead of filling the volume the database shares with its WAL.
     temp_file_limit: 4GB
+    # While a statement runs, PostgreSQL does not look at its client's socket,
+    # so the statements of a replaced Utopia pod ran on: on 2026-12-08, eight
+    # minutes after a rollout, 3 of the 8 longest statements (500 to 890 s)
+    # still belonged to the pod that was gone, and their disk reads pushed an
+    # interactive read from 0.7 s into its 30 s timeout. Every 10 s a backend
+    # now asks the kernel whether its client closed the connection, and ends
+    # the statement when it did.
+    client_connection_check_interval: 10s
+    # The kernel learns of a client that vanished without closing (its node or
+    # its pod network gone) only by probing, by default after two hours. A
+    # connection that is silent for 30 s is probed every 10 s and counts as
+    # closed after 3 unanswered probes, about a minute in all; the check above
+    # then ends the statement. The kernel of a live client answers the probes,
+    # however busy the client is. All four reload without a restart.
+    tcp_keepalives_idle: "30"
+    tcp_keepalives_interval: "10"
+    tcp_keepalives_count: "3"
   # Base backups nightly plus continuous WAL through the barman-cloud plugin.
   # `objectStore` is the `configuration` of a barman ObjectStore, passed through
   # as written (GCS, S3 or Azure Blob); empty: no backups. Example, GCS:
