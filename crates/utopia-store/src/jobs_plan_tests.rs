@@ -62,36 +62,39 @@ async fn a_claim_past_a_reattest_backlog_reads_only_other_work() -> anyhow::Resu
         .max_connections(1)
         .connect(&url)
         .await?;
-    let mut tx = pool.begin().await?;
-    sqlx::raw_sql(&format!(
-        "CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;
-         INSERT INTO jobs (kind, payload, status)
-              SELECT 'kind ' || (n % 12), '{{}}', 'done' FROM generate_series(1, {FINISHED}) n;
-         INSERT INTO jobs (kind, payload, run_at)
-              SELECT 'reattest_facts', '{{}}', now() - interval '2 hours' FROM generate_series(1, {QUEUED}) n;
-         INSERT INTO jobs (kind, payload, run_at)
-              SELECT 'extract_document', '{{}}', now() - interval '1 hour' FROM generate_series(1, 50) n;
-         ANALYZE pg_temp.jobs"
-    ))
-    .execute(&mut *tx)
-    .await?;
+    // any lane, and the lane-2 claim of a slot kept for it (RC-030)
+    for from in [ClaimFrom::Any, ClaimFrom::Lane(2)] {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(&format!(
+            "CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;
+             INSERT INTO jobs (kind, payload, status)
+                  SELECT 'kind ' || (n % 12), '{{}}', 'done' FROM generate_series(1, {FINISHED}) n;
+             INSERT INTO jobs (kind, payload, run_at)
+                  SELECT 'reattest_facts', '{{}}', now() - interval '2 hours' FROM generate_series(1, {QUEUED}) n;
+             INSERT INTO jobs (kind, payload, run_at)
+                  SELECT 'extract_document', '{{}}', now() - interval '1 hour' FROM generate_series(1, 50) n;
+             ANALYZE pg_temp.jobs"
+        ))
+        .execute(&mut *tx)
+        .await?;
 
-    let plan: serde_json::Value = sqlx::query_scalar(&format!(
-        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
-        claim_sql(ClaimFrom::Any, true)
-    ))
-    .persistent(false)
-    .fetch_one(&mut *tx)
-    .await?;
-    let claimed: Option<String> =
-        sqlx::query_scalar("SELECT kind FROM jobs WHERE status = 'running'")
-            .fetch_optional(&mut *tx)
-            .await?;
-    tx.rollback().await?;
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+            claim_sql(from, true)
+        ))
+        .persistent(false)
+        .fetch_one(&mut *tx)
+        .await?;
+        let claimed: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM jobs WHERE status = 'running'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.rollback().await?;
 
-    assert_eq!(claimed.as_deref(), Some("extract_document"));
-    let read = job_rows_read(&plan[0]["Plan"]);
-    assert!(read < 1_000, "{read} job rows read: {plan:#}");
+        assert_eq!(claimed.as_deref(), Some("extract_document"), "{from:?}");
+        let read = job_rows_read(&plan[0]["Plan"]);
+        assert!(read < 1_000, "{from:?}: {read} job rows read: {plan:#}");
+    }
     Ok(())
 }
 

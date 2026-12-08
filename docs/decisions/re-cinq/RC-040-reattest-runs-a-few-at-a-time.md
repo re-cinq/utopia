@@ -5,8 +5,8 @@
 ## Context
 
 A `reattest_facts` task recomputes the witnesses of a few hundred facts after documents were
-pushed, deleted or restored (RC-026, RC-033). Its `UPDATE`s read every evidence row of those
-facts and join each to its document; a fact can have hundreds of thousands of evidence rows, so
+pushed, deleted or restored (RC-026, RC-033). Its `UPDATE`s read the evidence rows of those
+facts and join them to their documents; a fact can have hundreds of thousands of evidence rows, so
 the work reads mostly from disk.
 
 The worker had no limit per kind: every free regular slot of lane 2 could take one. On 8 Dec,
@@ -21,7 +21,7 @@ Lore's 10 s limit for coverage reads.
 run, a claim passes over that kind and takes the next due task of any other kind, even a later
 one; when one of the four ends, whether it succeeds or fails, the next claim may take another.** ([validated by reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots](crates/utopia-store/tests/reattest_runs_a_few_at_a_time.rs#L13), [a_full_reattest_share_passes_over_reattest_to_later_work](crates/utopia-store/src/jobs_claim_tests.rs#L103), [a_kept_lane_claim_passes_over_reattest_while_the_share_is_full](crates/utopia-store/src/jobs_claim_tests.rs#L136))
 
-**A claim that passes over `reattest_facts` reads only the queued tasks of other kinds, through
+**A claim that passes over `reattest_facts`, from any lane or from lane 2 alone, reads only the queued tasks of other kinds, through
 `jobs_priority_claim_other_than_reattest_idx` (migration 9024), not the reattest backlog queued
 before them.** ([validated by a_claim_past_a_reattest_backlog_reads_only_other_work](crates/utopia-store/src/jobs_plan_tests.rs#L57))
 

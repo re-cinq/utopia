@@ -679,11 +679,13 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
         ClaimFrom::Any => String::new(),
         ClaimFrom::Lane(lane) => format!("AND job_priority(kind) = {lane}"),
     };
-    // A literal too: it matches the predicate of `jobs_priority_claim_other_than_reattest_idx` (9024), so the claim reads only the other kinds
-    let skip = if reattest_full {
-        "AND kind <> 'reattest_facts'"
+    // A literal too: it matches the predicate of `jobs_priority_claim_other_than_reattest_idx` (9024), so the claim reads only the other kinds.
+    // The `id` at the end of the order is in that index and not in `jobs_priority_claim_idx`: the planner cannot tell how many reattest tasks
+    // queue ahead, and with the same order both indexes look equally cheap, so without it the choice flips with the statistics
+    let (skip, then_id) = if reattest_full {
+        ("AND kind <> 'reattest_facts'", ", id")
     } else {
-        ""
+        ("", "")
     };
     format!(
         "UPDATE jobs SET status = 'running', locked_at = now(),
@@ -691,7 +693,7 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
          WHERE id = (
              SELECT id FROM jobs
              WHERE status = 'queued' AND run_at <= now() {only} {skip}
-             ORDER BY job_priority(kind), run_at
+             ORDER BY job_priority(kind), run_at{then_id}
              FOR UPDATE SKIP LOCKED
              LIMIT 1
          )
