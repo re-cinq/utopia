@@ -239,6 +239,17 @@ impl Fixture {
         .await?)
     }
 
+    /// The inference and recompute tasks this fixture's deletes and cleanups queued: deleting the base does not take them along.
+    async fn drop_jobs(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind IN ('materialize_inferences', 'reattest_facts') AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn drop_queued_inference(&self) -> anyhow::Result<()> {
         sqlx::query(
             "DELETE FROM jobs WHERE kind = 'materialize_inferences' AND payload->>'kb_id' = $1",
@@ -250,7 +261,7 @@ impl Fixture {
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
-        self.drop_queued_inference().await?;
+        self.drop_jobs().await?;
         // Library first: the deletion records (document_deletions) cascade with the library, and they remember who deleted, so that person must be kept until last
         sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
             .bind(self.kb)
@@ -524,6 +535,16 @@ async fn a_queued_run_does_nothing_once_the_switch_is_off() -> anyhow::Result<()
             f.concluded(concluded_by).await? && !ran,
             "a run whose base switched inference off derives nothing and records no run"
         );
+        // a run whose base was deleted since it was queued ends without error, so it is not retried
+        let gone = utopia_store::jobs::Job {
+            id: 0,
+            kind: "materialize_inferences".into(),
+            payload: json!({ "kb_id": Uuid::now_v7() }),
+            attempts: 0,
+            max_attempts: 3,
+            locked_at: chrono::Utc::now(),
+        };
+        crate::dispatch(&f.state, &gone).await?;
         anyhow::Ok(())
     }
     .await;
