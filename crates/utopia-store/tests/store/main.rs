@@ -160,6 +160,7 @@ mod an_extraction_is_queued_once_per_document;
 mod an_identity_name_attaches_by_its_exact_name;
 mod an_identity_name_skips_what_it_must_not_hold;
 mod an_implied_row_reads_the_role_words_of_the_statement_that_implied_it;
+mod an_inference_run_reads_only_what_it_can_use;
 mod an_instance_list_names_what_a_type_lacks;
 mod an_old_version_keeps_no_vector;
 mod an_open_statement_keeps_the_documents_words;

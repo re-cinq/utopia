@@ -145,7 +145,7 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         let loop_fact = fact(&pool, f.kb, f.a, f.owns, f.a).await?;
 
         let r = reasoning::run(&pool, f.kb).await?;
-        assert_eq!(r.edges, 5);
+        assert_eq!(r.edges, 3, "the two mentions facts are not read: no axiom or rule can use them (RC-042)");
         assert_eq!(
             open_kinds(&pool, f.kb).await?,
             vec!["asymmetry", "self_loop"],
@@ -212,7 +212,8 @@ async fn the_ontology_is_the_only_judge() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
         let attrs = reasoning::run(&pool, f.kb).await?;
-        assert_eq!(attrs.edges, 4, "the one with a literal-value object must not be taken as an edge");
+        // The owns edges left from above; the two mentions facts are not read (RC-042)
+        assert_eq!(attrs.edges, 2, "the one with a literal-value object must not be taken as an edge");
 
         // ---- 7. A store with no ontology package: the conclusion is "no criterion", not "no contradiction"
         sqlx::query("UPDATE relation_types SET is_asymmetric = FALSE, is_irreflexive = FALSE WHERE kb_id = $1")
