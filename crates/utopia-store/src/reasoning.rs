@@ -2456,12 +2456,11 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
     })
 }
 
-/// Runs one inference over the base and writes what changed (see [`materialize_here`]).
+/// Runs one inference over the base and writes what changed (see [`materialize_here`]); waits for a run that is going.
 ///
 /// **On a thread of its own (RC-041).** A run reads every asserted fact of the base and works through them in memory without
 /// yielding: on the internal cluster on 8 Dec, one over 2.5 million facts held the runtime's worker threads for about 40 s, and
 /// Utopia answered no request in that time, its health check included. The run is driven on a blocking-pool thread, so the
-/// worker threads keep serving. It still uses the same pool and the same IO driver. Once started it runs to its end even
 /// worker threads keep serving. It still uses the same pool and the same IO driver.
 ///
 /// **One run at a time in the process.** Each run holds the whole base in memory, and two overlapping runs on the large base
@@ -2469,12 +2468,35 @@ async fn resolve(conn: &mut PgConnection, kb_id: Uuid) -> AppResult<Resolved> {
 /// the read until the run has really ended.
 ///
 /// **A caller that stops waiting writes nothing.** As before the move, a dropped request leaves no derived rows without its
-/// audit entry and graph event: the run checks before its first write and gives up
+/// audit entry and graph event: the run checks before its first write and before it commits, and gives up
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<DeriveReport> {
     let permit = ONE_RUN
         .acquire()
         .await
         .map_err(|e| anyhow::anyhow!("the inference run limit was closed: {e}"))?;
+    materialize_with(pool, kb_id, RunPermit { _held: permit }).await
+}
+
+/// The right to start the one inference run of the process; held until the run has ended
+pub struct RunPermit {
+    _held: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// The permit for a run, when no other run is going. A scheduled run takes it before it records its run, and is deferred
+/// without it, so it never waits in a worker slot behind another base's run
+pub fn try_start() -> Option<RunPermit> {
+    ONE_RUN
+        .try_acquire()
+        .ok()
+        .map(|held| RunPermit { _held: held })
+}
+
+/// [`materialize`] with a permit already taken (see [`try_start`])
+pub async fn materialize_with(
+    pool: &PgPool,
+    kb_id: Uuid,
+    permit: RunPermit,
+) -> AppResult<DeriveReport> {
     let gone = Arc::new(AtomicBool::new(false));
     let mut caller = CallerGone(Some(gone.clone()));
     let pool = pool.clone();
@@ -2801,6 +2823,10 @@ async fn materialize_here(
             .execute(&mut *tx)
             .await?;
         }
+    }
+    // A caller that stopped waiting while the run wrote gets nothing committed: the transaction rolls back when dropped (RC-041)
+    if caller_gone.load(Ordering::Relaxed) {
+        return Err(anyhow::anyhow!("the caller of the inference run stopped waiting").into());
     }
     tx.commit().await?;
     Ok(report)

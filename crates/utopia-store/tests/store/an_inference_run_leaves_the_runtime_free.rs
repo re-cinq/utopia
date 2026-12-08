@@ -7,7 +7,8 @@
 //! A ticker on that runtime wakes every 10 ms; it must never wait long while a run over a large base computes.
 //!
 //! A run on its own thread goes on when its caller stops waiting. It must then write nothing: a request handler that was dropped
-//! records no audit entry and sends no graph event for it.
+//! records no audit entry and sends no graph event for it. While it goes on it is the process's one run, so a scheduled run gets
+//! no permit and is deferred.
 
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +89,8 @@ async fn a_run_whose_caller_stopped_waiting_writes_nothing() -> anyhow::Result<(
     )
     .await
     .is_err();
+    // the run is still going: a scheduled run would be deferred now, and the caller gave up on a run that had started
+    let went_on = reasoning::try_start().is_none();
     reasoning::wait_for_runs().await;
     let derived: i64 = sqlx::query_scalar("SELECT count(*) FROM derived_facts WHERE kb_id = $1")
         .bind(kb)
@@ -98,6 +101,7 @@ async fn a_run_whose_caller_stopped_waiting_writes_nothing() -> anyhow::Result<(
     cleanup(&pool, kb).await?;
 
     assert!(gave_up, "the run ended before its caller gave up");
+    assert!(went_on, "no run was going after its caller gave up");
     assert_eq!(derived, 0, "a run whose caller stopped waiting wrote");
     assert_eq!(written?, MIRRORED as usize);
     Ok(())
@@ -200,6 +204,7 @@ async fn cleanup(pool: &PgPool, kb: Uuid) -> anyhow::Result<()> {
         tx = pool.begin().await?;
     }
     for sql in [
+        "DELETE FROM fact_derivations WHERE derived_fact_id IN (SELECT id FROM derived_facts WHERE kb_id = $1)",
         "DELETE FROM derived_facts WHERE kb_id = $1",
         "DELETE FROM facts WHERE kb_id = $1",
         "DELETE FROM entities WHERE kb_id = $1",
