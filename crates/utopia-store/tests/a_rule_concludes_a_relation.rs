@@ -831,6 +831,18 @@ async fn an_overlapping_assertion_on_the_concluded_predicate_stops_its_copy() ->
             derived_rows, 0,
             "the assertion already holds over the whole conclusion"
         );
+
+        // A disabled rule makes nothing usable: its join and conclusion predicates are no longer read
+        sqlx::query("UPDATE attribute_rules SET enabled = FALSE WHERE kb_id = $1")
+            .bind(f.kb)
+            .execute(&pool)
+            .await?;
+        let report = utopia_store::reasoning::materialize(&pool, f.kb).await?;
+        assert_eq!(report.attribute_rules, 0);
+        assert_eq!(
+            report.edges, 0,
+            "no axiom and no enabled rule, so no relation fact is read"
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;

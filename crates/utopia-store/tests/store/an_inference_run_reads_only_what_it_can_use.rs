@@ -153,6 +153,82 @@ async fn a_run_leaves_facts_no_axiom_or_rule_can_use_unread() -> anyhow::Result<
         vec![(f.a, f.part_of, f.c)],
         "the transitive step still lands"
     );
+
+    // An axiom declared later makes the next run read that predicate's facts: nothing else needs to change
+    sqlx::query("UPDATE relation_types SET is_symmetric = TRUE WHERE id = $1")
+        .bind(f.mentions)
+        .execute(&pool)
+        .await?;
+    let r = reasoning::materialize(&pool, f.kb).await?;
+    assert_eq!(
+        r.edges, 5,
+        "mentions now has an axiom, so its three facts are read too"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_base_with_no_axiom_and_no_rule_reads_no_facts() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    // Like the Lore repository bases: relation types without a single axiom, and no rule
+    sqlx::query(
+        "UPDATE relation_types SET is_transitive = FALSE, sub_property_of = NULL WHERE kb_id = $1",
+    )
+    .bind(f.kb)
+    .execute(&pool)
+    .await?;
+    for (s, o) in [(f.a, f.b), (f.b, f.c)] {
+        fact(&pool, f.kb, (s, f.part_of, o)).await?;
+        fact(&pool, f.kb, (s, f.mentions, o)).await?;
+    }
+
+    let r = reasoning::materialize(&pool, f.kb).await?;
+    assert_eq!(r.edges, 0, "no predicate is usable, so no fact is read");
+    assert!(live_derived(&pool, f.kb).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_assertion_on_an_inverse_still_blocks_its_derivation() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let (parent_of, child_of) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO relation_types (id, kb_id, key, label) VALUES ($1, $2, 'child_of', 'child of')",
+    )
+    .bind(child_of)
+    .bind(f.kb)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO relation_types (id, kb_id, key, label, inverse_of)
+         VALUES ($1, $2, 'parent_of', 'parent of', $3)",
+    )
+    .bind(parent_of)
+    .bind(f.kb)
+    .bind(child_of)
+    .execute(&pool)
+    .await?;
+
+    // `child_of` is the inverse an axiom lands on: its assertion is read and stops a derived copy
+    fact(&pool, f.kb, (f.a, parent_of, f.b)).await?;
+    fact(&pool, f.kb, (f.b, child_of, f.a)).await?;
+    fact(&pool, f.kb, (f.c, parent_of, f.b)).await?;
+
+    let r = reasoning::materialize(&pool, f.kb).await?;
+    assert_eq!(r.edges, 3);
+    assert_eq!(
+        live_derived(&pool, f.kb).await?,
+        vec![(f.b, child_of, f.c)],
+        "only the derivation with no matching assertion lands"
+    );
     Ok(())
 }
 
