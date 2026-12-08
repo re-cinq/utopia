@@ -23,17 +23,17 @@ was a peak, not a leak.
 
 **A cleanup batch that deleted a document queues one `materialize_inferences` run of the base,
 when the base's switch is on, and does not run the inference itself; a run already queued is not
-queued again.** ([validated by a_cleanup_queues_one_run_only_after_a_delete_with_the_switch_on](crates/utopia-server/src/api/sources_cleanup_tests.rs#L612)) ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
+queued again.** ([validated by a_cleanup_queues_one_run_only_after_a_delete_with_the_switch_on](crates/utopia-server/src/api/sources_cleanup_tests.rs#L615)) ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
 
 The queued run is a normal task, so the one-run-per-base guard of RC-025 applies to it: while an
 earlier run of the base is running, it is deferred and reads nothing. ([validated by a_cleanup_retires_what_its_documents_concluded](crates/utopia-server/src/api/sources_cleanup_tests.rs#L280))
 
 **A `materialize_inferences` run reads the base's switch again when it starts; switched off since it
-was queued, or whose base was deleted since, it derives nothing, records no run and does not fail.** ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L553))
+was queued, or whose base was deleted since, it derives nothing, records no run and does not fail.** ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L556))
 
 The inline run read the switch at the moment it ran. A queued run waits, and the switch can change
 in between. The check sits in the one handler of every `materialize_inferences` run, so it covers the
-runs the periodic scan and `reattest_facts` queue as well. ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L553))
+runs the periodic scan and `reattest_facts` queue as well. ([validated by a_queued_run_does_nothing_once_the_switch_is_off](crates/utopia-server/src/api/sources_cleanup_tests.rs#L556))
 
 ## Consequences
 
@@ -45,7 +45,7 @@ runs the periodic scan and `reattest_facts` queue as well. ([validated by a_queu
   This record does not touch an undo or a revival by sync either; they handle one document at a
   time and were not seen in the incident. Moving them to the queue is a separate decision.
 - A run the cleanup cannot queue is logged, and the request still answers the deletes it committed.
-  The scheduled run and the recomputes the deletes queued bring the derivations up to date. ([validated by a_cleanup_answers_its_deletes_when_the_run_cannot_be_queued](crates/utopia-server/src/api/sources_cleanup_tests.rs#L671))
+  The scheduled run and the recomputes the deletes queued bring the derivations up to date. ([validated by a_cleanup_answers_its_deletes_when_the_run_cannot_be_queued](crates/utopia-server/src/api/sources_cleanup_tests.rs#L674))
 - The inference itself still reads the whole base at once. Reading it in portions is a separate
   change.
 - The switch is read before the run records its start, not in the same statement. A switch turned

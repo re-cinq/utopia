@@ -348,9 +348,12 @@ async fn a_cleanup_retires_what_its_documents_concluded() -> anyhow::Result<()> 
         .bind(f.kb.to_string())
         .fetch_one(&f.pool)
         .await?;
+        let waited = crate::dispatch(&f.state, &job)
+            .await
+            .expect_err("the run waits behind the running one");
         assert!(
-            crate::dispatch(&f.state, &job).await.is_err(),
-            "the run is deferred behind the running one"
+            utopia_core::is_deferred(&waited).is_some(),
+            "it is deferred, which uses up no attempt: {waited:#}"
         );
         let (ran,): (bool,) = sqlx::query_as(
             "SELECT last_inference_at IS NOT NULL FROM knowledge_bases WHERE id = $1",
