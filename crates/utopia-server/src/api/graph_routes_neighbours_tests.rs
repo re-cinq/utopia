@@ -374,6 +374,55 @@ async fn more_than_200_entity_ids_are_refused_with_400() -> anyhow::Result<()> {
     result
 }
 
+/// An id asked twice counts twice towards the 200: 100 ids each asked twice are read, 101 each asked twice are refused
+#[tokio::test]
+async fn an_id_asked_twice_counts_twice_towards_the_limit() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let twice = |distinct: usize| {
+            let mut ids: Vec<Uuid> = (1..distinct).map(|_| Uuid::now_v7()).collect();
+            ids.push(f.live);
+            let ids = [ids.clone(), ids].concat();
+            json!({ "entity_ids": ids, "predicate": "covers", "direction": "in" })
+        };
+        let (status, answer) = f.ask(f.kb, &f.session, twice(100)).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status}: {answer}");
+        anyhow::ensure!(
+            answer["neighbours"].as_array().map(Vec::len) == Some(2),
+            "{answer}"
+        );
+        let (status, answer) = f.ask(f.kb, &f.session, twice(101)).await?;
+        anyhow::ensure!(status == StatusCode::BAD_REQUEST, "{status}: {answer}");
+        anyhow::ensure!(answer["code"] == "too_many_entity_ids", "{answer}");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// No predicate holds a NUL character, so one that does answers no rows, not an error
+#[tokio::test]
+async fn a_predicate_with_a_nul_character_answers_no_rows() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let body = json!({ "entity_ids": [f.live], "predicate": "cov\0ers", "direction": "in" });
+        let answered = f.ask(f.kb, &f.session, body).await?;
+        anyhow::ensure!(
+            answered == (StatusCode::OK, json!({ "neighbours": [] })),
+            "{answered:?}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
 /// A read token for this base reads it; a token for another base gets 404 and no rows, as on the detail; without a
 /// credential it is 401
 #[tokio::test]
