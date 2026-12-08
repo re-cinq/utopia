@@ -121,6 +121,58 @@ async fn a_new_entity_carries_its_name_and_an_alias_brings_a_later_mention_home(
 }
 
 #[tokio::test]
+async fn a_name_with_many_sources_lists_the_documents_of_its_first_rows_and_counts_all(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let run = async {
+        let entity = mention(&pool, &f, "src/auth.ts").await?.entity_id;
+        let fact = names::for_entity(&pool, f.kb, entity, None).await?[0].fact_id;
+        let sources = names::NAME_EVIDENCE_READ * 3;
+        // One document and one chunk per source, each citing the name: a source file that many documents mention
+        sqlx::query(
+            "WITH docs AS (
+                 INSERT INTO documents (id, kb_id, filename, sha256)
+                 SELECT gen_random_uuid(), $1, 'doc-' || n, 'sha-' || n FROM generate_series(1, $3) n
+                 RETURNING id),
+             chunks AS (
+                 INSERT INTO chunks (id, kb_id, document_id, seq, text)
+                 SELECT gen_random_uuid(), $1, id, 0, 'src/auth.ts' FROM docs
+                 RETURNING id, document_id)
+             INSERT INTO fact_evidence (fact_id, chunk_id, document_id, quote)
+             SELECT $2, id, document_id, 'src/auth.ts' FROM chunks",
+        )
+        .bind(f.kb)
+        .bind(fact)
+        .bind(sources as i32)
+        .execute(&pool)
+        .await?;
+
+        let name = names::for_entity(&pool, f.kb, entity, None).await?.remove(0);
+        assert_eq!(
+            name.document_ids.len() as i64,
+            names::NAME_EVIDENCE_READ,
+            "the name lists the documents of the first rows it reads, not of every row"
+        );
+        let mut sorted = name.document_ids.clone();
+        sorted.sort();
+        assert_eq!(name.document_ids, sorted, "the listed documents stay in order");
+        assert!(
+            name.evidence_count >= sources,
+            "the count still covers every source: {} of at least {sources}",
+            name.evidence_count
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    teardown(&pool, &f).await?;
+    run
+}
+
+#[tokio::test]
 async fn a_name_is_neither_a_listed_fact_nor_a_degree() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
