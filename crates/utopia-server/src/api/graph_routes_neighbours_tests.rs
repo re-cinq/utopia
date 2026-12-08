@@ -329,6 +329,18 @@ async fn an_unknown_id_has_no_rows_and_a_repeated_id_is_answered_once() -> anyho
             (f.twice, covering),
         ];
         anyhow::ensure!(answered == expected, "{answered:?}");
+        let body =
+            json!({ "entity_ids": [f.twice, f.twice], "predicate": "covers", "direction": "in" });
+        let (status, raw) = f.ask(f.kb, &f.session, body).await?;
+        let expected_raw = json!({ "neighbours": [{
+            "entity_id": f.twice,
+            "id": f.tests[0],
+            "name": "adds an item",
+        }] });
+        anyhow::ensure!(
+            (status, &raw) == (StatusCode::OK, &expected_raw),
+            "the repeated id is answered once in the body: {status} {raw}"
+        );
         let body = json!({ "entity_ids": [], "predicate": "covers", "direction": "in" });
         let answered = f.ask(f.kb, &f.session, body).await?;
         anyhow::ensure!(
