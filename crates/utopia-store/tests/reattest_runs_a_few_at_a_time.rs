@@ -1,5 +1,5 @@
 //! RC-040: a worker runs at most `REATTEST_AT_ONCE` `reattest_facts` tasks at the same time; other work still takes the free slots, and
-//! when one of them ends the next one starts.
+//! when one of them ends, whether it succeeds or fails, the next one starts.
 //!
 //! Starts the real `run_worker`, which claims any queued task in the database, so it is its own binary (see
 //! `tests/store/main.rs`). The handler only accepts tasks carrying this test's marker; others' tasks all error out, so it does no one else's work.
@@ -38,13 +38,16 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let ours = mark.clone();
     let gate = release.clone();
+    // the first reattest task to end succeeds, every later one fails
+    let ended = Arc::new(AtomicUsize::new(0));
     // sixteen regular slots: room for every task of this test, so only the cap can hold reattest back
     let worker = tokio::spawn(jobs::run_worker(
         pool.clone(),
         Arc::new(AtomicUsize::new(16)),
         || None,
         move |job| {
-            let (ours, started, gate) = (ours.clone(), started.clone(), gate.clone());
+            let (ours, started, gate, ended) =
+                (ours.clone(), started.clone(), gate.clone(), ended.clone());
             async move {
                 anyhow::ensure!(
                     job.payload["cap_test"] == ours.as_str(),
@@ -53,6 +56,10 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
                 started.send(job.kind.clone())?;
                 if job.kind == "reattest_facts" {
                     gate.acquire().await?.forget();
+                    anyhow::ensure!(
+                        ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
+                        "this reattest task fails"
+                    );
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -77,6 +84,13 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
         anyhow::ensure!(
             next == ["reattest_facts"],
             "claimed after one ended: {next:?}"
+        );
+        // one fails: its place is free too (the failed task waits for its retry, so it is not the one claimed)
+        release.add_permits(1);
+        let after_failure = take(&mut claimed).await;
+        anyhow::ensure!(
+            after_failure == ["reattest_facts"],
+            "claimed after one failed: {after_failure:?}"
         );
         anyhow::Ok(())
     }
