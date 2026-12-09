@@ -1617,6 +1617,9 @@ impl LlmClient {
     }
 
     async fn embed_once(&self, texts: &[String]) -> anyhow::Result<(Vec<Vec<f32>>, Option<Usage>)> {
+        if self.google_identity.is_some() {
+            return self.embed_through_vertex_predict(texts).await;
+        }
         let resp = self
             .request("/embeddings")
             .await?
@@ -1645,6 +1648,67 @@ impl LlmClient {
             out.push(v);
         }
         Ok((out, usage_in(&body)))
+    }
+
+    /// Vertex has no working OpenAI-style `/embeddings`; it embeds through its own `:predict` method.
+    async fn embed_through_vertex_predict(
+        &self,
+        texts: &[String],
+    ) -> anyhow::Result<(Vec<Vec<f32>>, Option<Usage>)> {
+        let (publisher, model) = self.model.split_once('/').ok_or_else(|| {
+            anyhow::anyhow!(
+                "Vertex embedding model '{}' must be named publisher/model",
+                self.model
+            )
+        })?;
+        let instances: Vec<_> = texts
+            .iter()
+            .map(|text| json!({ "content": text }))
+            .collect();
+        let resp = self
+            .request(&format!("/publishers/{publisher}/models/{model}:predict"))
+            .await?
+            .json(&json!({ "instances": instances }))
+            .send()
+            .await
+            .map_err(Unreachable)?;
+        let status = resp.status();
+        let retry_after = retry_after_of(resp.headers());
+        if !status.is_success() {
+            return Err(response_failure("Embedding", status, retry_after, resp).await?);
+        }
+        let body: serde_json::Value = resp.json().await.map_err(Unreachable)?;
+        let predictions = body["predictions"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Unexpected embedding response shape"))?;
+        anyhow::ensure!(
+            predictions.len() == texts.len(),
+            "Embedding response has {} items for {} inputs",
+            predictions.len(),
+            texts.len()
+        );
+        let mut vectors = Vec::with_capacity(predictions.len());
+        let mut prompt_tokens = 0;
+        for prediction in predictions {
+            let embeddings = &prediction["embeddings"];
+            let values = embeddings["values"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("embedding response is missing the vectors"))?;
+            vectors.push(
+                values
+                    .iter()
+                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                    .collect(),
+            );
+            prompt_tokens += embeddings["statistics"]["token_count"]
+                .as_u64()
+                .unwrap_or_default();
+        }
+        let usage = Usage {
+            prompt_tokens,
+            completion_tokens: 0,
+        };
+        Ok((vectors, Some(usage)))
     }
 }
 
@@ -2561,6 +2625,47 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(client.chat(&messages).await.unwrap(), "hello");
         }
+    }
+
+    #[tokio::test]
+    async fn a_google_identity_client_embeds_hello_and_world_through_vertex_predict_in_order() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path(
+                "/computeMetadata/v1/instance/service-accounts/default/token",
+            ))
+            .and(header("Metadata-Flavor", "Google"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.from-metadata", "expires_in": 3599, "token_type": "Bearer" })))
+            .mount(&metadata_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/publishers/google/models/gemini-embedding-001:predict",
+            ))
+            .and(header("authorization", "Bearer ya29.from-metadata"))
+            .and(body_json(serde_json::json!({
+                "instances": [{ "content": "hello" }, { "content": "world" }] })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "predictions": [
+                    { "embeddings": { "statistics": { "token_count": 1, "truncated": false }, "values": [0.1, 0.2] } },
+                    { "embeddings": { "statistics": { "token_count": 1, "truncated": false }, "values": [0.3, 0.4] } }
+                ],
+                "metadata": { "billableCharacterCount": 10 } })))
+            .expect(1)
+            .mount(&model_server)
+            .await;
+        let client =
+            LlmClient::for_embeddings(&model_server.uri(), None, "google/gemini-embedding-001")
+                .with_google_identity(GoogleIdentity::at(&metadata_server.uri()));
+        let vectors = client
+            .embed(&["hello".to_string(), "world".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(vectors, vec![vec![0.1_f32, 0.2], vec![0.3, 0.4]]);
     }
 
     #[test]
