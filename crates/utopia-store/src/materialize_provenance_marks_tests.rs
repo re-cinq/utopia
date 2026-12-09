@@ -3,7 +3,7 @@
 use super::{
     continuation_needed, copy_provenance, copy_provenance_between, copy_provenance_job,
     copy_provenance_within, copy_rest, copy_step, enqueue_provenance_copy, is_provenance_only,
-    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, ProvenanceCopy,
+    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, CopyRun, ProvenanceCopy,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -911,7 +911,14 @@ async fn a_copy_out_of_time_stops_and_its_continuation_finishes_it() -> anyhow::
 
         // No time: one batch of one row, then it stops
         assert_eq!(
-            copy_rest(&pool, base.kb, 1, std::time::Duration::ZERO).await,
+            copy_rest(
+                &pool,
+                base.kb,
+                1,
+                std::time::Duration::ZERO,
+                CopyRun::Continuation
+            )
+            .await,
             ProvenanceCopy::More
         );
         assert_eq!(holding_c1(&pool, &base).await?, 1);
@@ -937,7 +944,15 @@ async fn a_copy_out_of_time_stops_and_its_continuation_finishes_it() -> anyhow::
         loop {
             runs += 1;
             assert!(runs <= 20, "the continuation ends");
-            match copy_rest(&pool, base.kb, 1, std::time::Duration::ZERO).await {
+            match copy_rest(
+                &pool,
+                base.kb,
+                1,
+                std::time::Duration::ZERO,
+                CopyRun::Continuation,
+            )
+            .await
+            {
                 ProvenanceCopy::More => continue,
                 ProvenanceCopy::Done => break,
                 other => panic!("{other:?}"),
@@ -959,8 +974,9 @@ async fn a_copy_out_of_time_stops_and_its_continuation_finishes_it() -> anyhow::
     run
 }
 
-/// A recompute queued while a long copy runs gets the base before the copy finished: the copy stops
-/// after the batch it is in, the recompute takes the lock, and its own copy finishes the rest.
+/// A recompute queued while a long copy-only continuation runs gets the base before the copy
+/// finished: the continuation stops after the batch it is in, the recompute takes the lock, and its
+/// own copy finishes the rest.
 #[tokio::test]
 async fn a_recompute_queued_during_a_long_copy_gets_its_turn() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
@@ -975,7 +991,7 @@ async fn a_recompute_queued_during_a_long_copy_gets_its_turn() -> anyhow::Result
         // After the first batch a recompute of the base is queued (and deferred: the copy holds the
         // base for each batch)
         let queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let end = copy_provenance_within(&pool, base.kb, 1, None, || {
+        let end = copy_provenance_within(&pool, base.kb, 1, None, CopyRun::Continuation, || {
             let (pool, kb, queued) = (pool.clone(), base.kb, queued.clone());
             async move {
                 if !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1030,30 +1046,32 @@ async fn a_walk_cut_off_by_a_restart_goes_on_after_walked_to() -> anyhow::Result
         assert_eq!(rows.len(), 4);
 
         // The job dies right after its first batch committed
-        let died = copy_provenance_within(&pool, base.kb, 1, None, || async {
-            Err(utopia_core::AppError::Validation(
-                "the pod went away".into(),
-            ))
-        })
-        .await;
+        let died =
+            copy_provenance_within(&pool, base.kb, 1, None, CopyRun::Continuation, || async {
+                Err(utopia_core::AppError::Validation(
+                    "the pod went away".into(),
+                ))
+            })
+            .await;
         assert!(died.is_err());
         assert_eq!(walk_state(&pool, base.kb).await?, Some((rows[0], false)));
 
         // A new job, stopped after its first batch: where does the walk stand? (Stopping it keeps
         // the test finite when the walk ignores `walked_to` and starts at nil every batch.)
         let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let stopped = copy_provenance_within(&pool, base.kb, 1, None, || {
-            let (pool, seen, kb) = (pool.clone(), seen.clone(), base.kb);
-            async move {
-                *seen.lock().unwrap() = walk_state(&pool, kb)
-                    .await
-                    .map_err(utopia_core::AppError::Other)?;
-                Err(utopia_core::AppError::Validation(
-                    "stopped after one batch".into(),
-                ))
-            }
-        })
-        .await;
+        let stopped =
+            copy_provenance_within(&pool, base.kb, 1, None, CopyRun::Continuation, || {
+                let (pool, seen, kb) = (pool.clone(), seen.clone(), base.kb);
+                async move {
+                    *seen.lock().unwrap() = walk_state(&pool, kb)
+                        .await
+                        .map_err(utopia_core::AppError::Other)?;
+                    Err(utopia_core::AppError::Validation(
+                        "stopped after one batch".into(),
+                    ))
+                }
+            })
+            .await;
         assert!(stopped.is_err());
         let after_first = *seen.lock().unwrap();
         assert_eq!(after_first, Some((rows[1], false)));
@@ -1155,6 +1173,61 @@ async fn a_copy_only_job_runs_no_recompute() -> anyhow::Result<()> {
         assert_eq!(copy_provenance_job(&pool, base.kb).await, ProvenanceCopy::Done);
         assert_eq!(typed().await?, 1, "the continuation recomputed nothing");
         assert_eq!(materialize(&pool, base.kb).await?.added, 1, "the statement was due");
+        anyhow::Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("the test timed out")));
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// The copy right after a recompute copies even when the next recompute of the base is already
+/// queued: it copies until its budget is used and only then gives the base to the queued
+/// recompute, which takes the lock and finishes the copy after itself. A large base nearly always
+/// has a recompute queued; a copy that yielded at once copied nothing, round after round.
+#[tokio::test]
+async fn the_copy_after_a_recompute_copies_its_budget_before_it_yields() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-after-recompute", 4).await?;
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        restart_the_walk_with_c1(&pool, &base).await?;
+        crate::jobs::enqueue(
+            &pool,
+            crate::phrase_bindings::MATERIALIZE_KIND,
+            serde_json::json!({ "kb_id": base.kb }),
+        )
+        .await?;
+
+        // A budget of one batch: it copies that batch, then yields to the queued recompute
+        assert_eq!(
+            copy_rest(
+                &pool,
+                base.kb,
+                1,
+                std::time::Duration::ZERO,
+                CopyRun::AfterRecompute
+            )
+            .await,
+            ProvenanceCopy::Yielded
+        );
+        assert_eq!(holding_c1(&pool, &base).await?, 1);
+        // The worker claims the queued recompute: it gets the lock, and its copy finishes the rest
+        sqlx::query(
+            "UPDATE jobs SET status = 'running', locked_at = now()
+              WHERE kind = 'materialize_typed' AND payload->>'kb_id' = $1",
+        )
+        .bind(base.kb.to_string())
+        .execute(&pool)
+        .await?;
+        let outcome = try_materialize(&pool, base.kb)
+            .await?
+            .expect("the base is free");
+        assert_eq!(outcome.provenance, ProvenanceCopy::Done);
+        assert_eq!(holding_c1(&pool, &base).await?, 4);
         anyhow::Ok(())
     })
     .await

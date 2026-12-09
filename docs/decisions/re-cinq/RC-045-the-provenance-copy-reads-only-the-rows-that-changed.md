@@ -59,13 +59,19 @@ after the delete's cascade has removed the base's facts, whether the base goes o
 
 **A job copies for at most 60 seconds (`PROVENANCE_BUDGET`), finishes the batch it is in, reports
 `More` and queues a copy-only continuation: a `materialize_typed` job whose payload carries
-`provenance_only`, which copies without recomputing. Before every batch the copy looks whether a full
+`provenance_only`, which copies without recomputing. Before every batch a continuation looks whether a full
 recompute of the base is queued and stops for it (`Yielded`), queuing nothing: that recompute copies
 after itself. A continuation does not count as such a recompute. The decisions are pure functions: `job_follow_up`
 (`More` queues the continuation, `Done` and `Yielded` end the job, `Busy` parks it for ten seconds,
 `Failed` fails it for a retry) and `continuation_needed` for phrase alignment's waiting recompute
 (`More`, `Busy` and `Failed` queue the continuation). A job that dies after a committed
-batch loses nothing: the next copy goes on after the stored `walked_to`.** ([validated by a_copy_out_of_time_stops_and_its_continuation_finishes_it](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L902), [a_recompute_queued_during_a_long_copy_gets_its_turn](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L965), [a_walk_cut_off_by_a_restart_goes_on_after_walked_to](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1020), [each_way_a_jobs_copy_ends_has_its_follow_up](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1073), [a_waiting_recompute_queues_a_continuation_only_when_its_copy_is_unfinished](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1091), [only_a_payload_marked_provenance_only_is_a_continuation](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1101), [a_copy_only_job_runs_no_recompute](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1115))
+batch loses nothing: the next copy goes on after the stored `walked_to`.** ([validated by a_copy_out_of_time_stops_and_its_continuation_finishes_it](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L902), [a_recompute_queued_during_a_long_copy_gets_its_turn](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L981), [a_walk_cut_off_by_a_restart_goes_on_after_walked_to](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1036), [each_way_a_jobs_copy_ends_has_its_follow_up](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1091), [a_waiting_recompute_queues_a_continuation_only_when_its_copy_is_unfinished](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1109), [only_a_payload_marked_provenance_only_is_a_continuation](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1119), [a_copy_only_job_runs_no_recompute](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1133))
+
+**The copy right after a recompute copies for its whole budget before it gives the base to a queued
+recompute; only once its budget is used does it stop for one (`Yielded`) instead of queuing a
+continuation.** A large base nearly always has its next recompute queued, so a copy that yielded at
+once copied nothing in any round. Now every recompute round copies for about a minute, and a
+waiting recompute still gets the base after at most one budget. ([validated by the_copy_after_a_recompute_copies_its_budget_before_it_yields](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1189))
 
 RC-019 holds otherwise: the rows a run writes get their copy inside the run, every batch is its own
 transaction, tries the base's lock first and stops (`Busy`) instead of waiting.
@@ -104,7 +110,8 @@ Why these choices:
   for milliseconds; a queued recompute tries it every ten seconds and is deferred each time it
   misses. A walk of 2.79 million typed rows, about 8,000 a minute, shut the base's recompute out for
   about five hours, and the marks it left kept the loop going. A recompute every round would double
-  the cost, so the copy only stops when one is queued. The continuation keeps the recompute's job
+  the cost, so the copy only stops when one is queued. The copy after a recompute stops only
+  after its budget: yielding at once let a base whose next recompute is always queued copy nothing. The continuation keeps the recompute's job
   kind, and with it its place in the claim order, without a migration.
 - *A revived row marks its sources* rather than the copy keeping marks whose rows it passed over as
   void. A row retired for good would keep such a mark forever, and every copy would read it again.
