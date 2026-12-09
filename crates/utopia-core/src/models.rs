@@ -570,6 +570,45 @@ impl LlmSettings {
     }
 }
 
+/// Deployment-wide model settings for a workspace that has none of its own; they carry no key
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelDefaults {
+    pub chat_base_url: Option<String>,
+    pub chat_model: Option<String>,
+    pub embed_base_url: Option<String>,
+    pub embed_model: Option<String>,
+    pub embed_dim: Option<i32>,
+}
+
+impl ModelDefaults {
+    /// The settings a workspace runs with: its own row where it has one, the defaults where it has none.
+    pub fn applied_to(&self, workspace_id: Uuid, own: Option<LlmSettings>) -> Option<LlmSettings> {
+        if own.is_some() {
+            return own;
+        }
+        Some(LlmSettings {
+            workspace_id,
+            chat_base_url: self.chat_base_url.clone(),
+            chat_api_key: None,
+            chat_model: self.chat_model.clone(),
+            embed_base_url: self.embed_base_url.clone(),
+            embed_api_key: None,
+            embed_model: self.embed_model.clone(),
+            embed_dim: self.embed_dim,
+            updated_at: Utc::now(),
+            ocr_base_url: None,
+            ocr_api_key: None,
+            ocr_backend: None,
+            ocr_provider: "mineru".into(),
+            ocr_model: None,
+            transcribe_base_url: None,
+            transcribe_api_key: None,
+            transcribe_model: None,
+            chat_reasoning_effort: None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct EntityType {
     pub id: Uuid,
@@ -1824,4 +1863,51 @@ pub struct TokenView {
     /// **Revocation is stamped, not deleted**: the fact of revoking itself must be left on record
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod model_defaults_tests {
+    use super::ModelDefaults;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_workspace_with_no_settings_runs_with_the_default_gemini_3_flash_and_gemini_embedding_001()
+    {
+        let chat_url =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
+        let embed_url = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
+        let defaults = ModelDefaults {
+            chat_base_url: Some(chat_url.into()),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: Some(embed_url.into()),
+            embed_model: Some("google/gemini-embedding-001".into()),
+            embed_dim: Some(3072),
+        };
+        let workspace_id = Uuid::new_v4();
+
+        let applied = defaults.applied_to(workspace_id, None).unwrap();
+
+        assert_eq!(
+            (
+                applied.workspace_id,
+                applied.chat_base_url,
+                applied.chat_api_key,
+                applied.chat_model,
+                applied.embed_base_url,
+                applied.embed_api_key,
+                applied.embed_model,
+                applied.embed_dim,
+            ),
+            (
+                workspace_id,
+                Some(chat_url.into()),
+                None,
+                Some("google/gemini-3-flash-preview".into()),
+                Some(embed_url.into()),
+                None,
+                Some("google/gemini-embedding-001".into()),
+                Some(3072),
+            )
+        );
+    }
 }
