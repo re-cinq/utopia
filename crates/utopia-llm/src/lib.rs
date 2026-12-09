@@ -490,6 +490,40 @@ fn report(
     }
 }
 
+/// The pod's own Google identity, served by the metadata server
+#[derive(Clone)]
+pub struct GoogleIdentity {
+    metadata_base: String,
+}
+
+impl GoogleIdentity {
+    pub fn at(base_url: &str) -> Self {
+        Self {
+            metadata_base: base_url.trim_end_matches('/').to_string(),
+        }
+    }
+
+    async fn token(&self, http: &reqwest::Client) -> anyhow::Result<String> {
+        let url = format!(
+            "{}/computeMetadata/v1/instance/service-accounts/default/token",
+            self.metadata_base
+        );
+        let reply: serde_json::Value = http
+            .get(url)
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .map_err(Unreachable)?
+            .json()
+            .await
+            .map_err(Unreachable)?;
+        let token = reply["access_token"].as_str();
+        Ok(token
+            .ok_or_else(|| anyhow::anyhow!("metadata server reply has no access_token"))?
+            .to_string())
+    }
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     observer: Option<CallObserver>,
@@ -498,6 +532,7 @@ pub struct LlmClient {
     api_key: Option<String>,
     /// The header that carries `api_key`; `None` is `Authorization: Bearer`. See [`CHAT_KEY_HEADER_ENV`]
     api_key_header: Option<reqwest::header::HeaderName>,
+    google_identity: Option<GoogleIdentity>,
     /// Connect and read timeouts, kept so the HTTP client can be rebuilt when a key header changes its redirect policy
     timeouts: (Duration, Duration),
     /// Whether `http` follows only same-origin redirects, so the client is rebuilt only when that changes
@@ -717,6 +752,11 @@ impl LlmClient {
         self
     }
 
+    pub fn with_google_identity(mut self, identity: GoogleIdentity) -> Self {
+        self.google_identity = Some(identity);
+        self
+    }
+
     pub fn with_observer(mut self, observer: CallObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -782,6 +822,7 @@ impl LlmClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.map(String::from),
             api_key_header,
+            google_identity: None,
             timeouts: (connect, read),
             strict_redirects,
             model: model.to_string(),
@@ -818,20 +859,23 @@ impl LlmClient {
         }
     }
 
-    fn request(&self, path: &str) -> reqwest::RequestBuilder {
+    async fn request(&self, path: &str) -> anyhow::Result<reqwest::RequestBuilder> {
         let req = self.http.post(format!("{}{path}", self.base_url));
+        if let Some(identity) = &self.google_identity {
+            return Ok(req.bearer_auth(identity.token(&self.http).await?));
+        }
         let Some(key) = &self.api_key else {
-            return req;
+            return Ok(req);
         };
         match &self.api_key_header {
-            None => req.bearer_auth(key),
+            None => Ok(req.bearer_auth(key)),
             Some(name) => match reqwest::header::HeaderValue::from_str(key) {
                 Ok(mut value) => {
                     value.set_sensitive(true);
-                    req.header(name.clone(), value)
+                    Ok(req.header(name.clone(), value))
                 }
                 // A key that is not a valid header value fails at send, as `bearer_auth` does with it
-                Err(_) => req.header(name.clone(), key.as_str()),
+                Err(_) => Ok(req.header(name.clone(), key.as_str())),
             },
         }
     }
@@ -895,6 +939,7 @@ impl LlmClient {
         let resp = loop {
             let resp = self
                 .request("/chat/completions")
+                .await?
                 .json(&body)
                 .send()
                 .await
@@ -990,6 +1035,7 @@ impl LlmClient {
             body[limit_key] = json!(ceiling);
             let resp = self
                 .request("/chat/completions")
+                .await?
                 .json(&body)
                 .send()
                 .await
@@ -1225,6 +1271,7 @@ impl LlmClient {
             let learned = self.tools_without_effort.load(Ordering::Relaxed);
             let resp = self
                 .request("/chat/completions")
+                .await?
                 .json(&self.tools_body(messages, tools, tool_choice, stream))
                 .send()
                 .await
@@ -1477,6 +1524,7 @@ impl LlmClient {
     ) -> anyhow::Result<impl Stream<Item = anyhow::Result<String>> + Send + use<>> {
         let resp =
             self.request("/chat/completions")
+                .await?
                 .json(&self.with_effort(
                     json!({ "model": self.model, "messages": messages, "stream": true }),
                 ))
@@ -1541,6 +1589,7 @@ impl LlmClient {
     async fn embed_once(&self, texts: &[String]) -> anyhow::Result<(Vec<Vec<f32>>, Option<Usage>)> {
         let resp = self
             .request("/embeddings")
+            .await?
             .json(&json!({ "model": self.model, "input": texts }))
             .send()
             .await
@@ -2375,6 +2424,40 @@ mod tests {
             .with_api_key_header(None);
         assert!(client.embed(&["x".to_string()]).await.is_err());
         assert_eq!(elsewhere.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_with_a_google_identity_sends_the_metadata_servers_token_as_bearer() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path("/computeMetadata/v1/instance/service-accounts/default/token"))
+            .and(header("Metadata-Flavor", "Google"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.from-metadata", "expires_in": 3599, "token_type": "Bearer" })))
+            .mount(&metadata_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer ya29.from-metadata"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "hello" } }] })))
+            .expect(1)
+            .mount(&model_server)
+            .await;
+        let client =
+            LlmClient::for_chat(&model_server.uri(), None, "google/gemini-3-flash-preview")
+                .with_google_identity(GoogleIdentity::at(&metadata_server.uri()));
+        let reply = client
+            .chat(&[ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(reply, "hello");
     }
 
     #[test]
