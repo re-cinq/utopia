@@ -143,7 +143,14 @@ pub async fn enqueue_provenance_copy(pool: &PgPool, kb_id: Uuid) -> AppResult<()
 /// The copy-only continuation's run: the copy for the base, within [`PROVENANCE_BUDGET`], without
 /// a recompute (RC-045).
 pub async fn copy_provenance_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
-    copy_rest(pool, kb_id, PROVENANCE_BATCH, PROVENANCE_BUDGET).await
+    copy_rest(
+        pool,
+        kb_id,
+        PROVENANCE_BATCH,
+        PROVENANCE_BUDGET,
+        CopyRun::Continuation,
+    )
+    .await
 }
 
 /// A (statement, binding) pair to materialize, plus what to copy from the statement.
@@ -243,18 +250,37 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
 /// and a copied batch stays copied. The caller reports how it ended
 /// ([`Outcome::provenance`]) and the copy is run again until it finds nothing left (RC-019, RC-045).
 async fn copy_provenance_after(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
-    copy_rest(pool, kb_id, PROVENANCE_BATCH, PROVENANCE_BUDGET).await
+    copy_rest(
+        pool,
+        kb_id,
+        PROVENANCE_BATCH,
+        PROVENANCE_BUDGET,
+        CopyRun::AfterRecompute,
+    )
+    .await
 }
 
-/// The copy for the base as a job runs it: for at most `budget`, and only while no full recompute
-/// of the base is queued (RC-045).
+/// Which copy runs, and so when it gives the base to a queued full recompute (RC-045).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyRun {
+    /// The copy right after its own recompute: it copies for its whole budget before it gives the
+    /// base to a queued recompute. A large base nearly always has the next recompute queued, so a
+    /// copy that yielded at once copied nothing, round after round.
+    AfterRecompute,
+    /// A copy-only continuation: it gives the base to a queued recompute before every batch.
+    Continuation,
+}
+
+/// The copy for the base as a job runs it: for at most `budget`, giving the base to a queued full
+/// recompute as `run` says (RC-045).
 pub(crate) async fn copy_rest(
     pool: &PgPool,
     kb_id: Uuid,
     batch: i64,
     budget: std::time::Duration,
+    run: CopyRun,
 ) -> ProvenanceCopy {
-    match copy_provenance_within(pool, kb_id, batch, Some(budget), || async { Ok(()) }).await {
+    match copy_provenance_within(pool, kb_id, batch, Some(budget), run, || async { Ok(()) }).await {
         Ok(CopyEnd::Finished(_)) => ProvenanceCopy::Done,
         Ok(CopyEnd::Busy) => ProvenanceCopy::Busy,
         Ok(CopyEnd::OutOfTime(_)) => ProvenanceCopy::More,
@@ -558,8 +584,9 @@ async fn copy_written(
 /// skips what is there.
 ///
 /// A job copies for at most [`PROVENANCE_BUDGET`] and stops after the batch it is in
-/// ([`ProvenanceCopy::More`]); before every batch it looks whether a full recompute of the base is
-/// queued, and stops for it ([`ProvenanceCopy::Yielded`]). Between two batches the base's lock is
+/// ([`ProvenanceCopy::More`]). A copy-only continuation looks before every batch whether a full
+/// recompute of the base is queued, and stops for it ([`ProvenanceCopy::Yielded`]); the copy right
+/// after a recompute copies its whole budget first, and then stops for a queued recompute. Between two batches the base's lock is
 /// free for milliseconds only, and a queued recompute tries it every ten seconds, so without both a
 /// long walk shut the base's recompute out for hours (RC-045).
 #[cfg(test)]
@@ -585,7 +612,9 @@ where
     Fut: std::future::Future<Output = AppResult<()>>,
 {
     Ok(
-        match copy_provenance_within(pool, kb_id, batch, None, between).await? {
+        match copy_provenance_within(pool, kb_id, batch, None, CopyRun::Continuation, between)
+            .await?
+        {
             CopyEnd::Finished(copied) => Some(copied),
             CopyEnd::Busy | CopyEnd::OutOfTime(_) | CopyEnd::Yielded(_) => None,
         },
@@ -621,14 +650,17 @@ async fn recompute_waits(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
     .await?)
 }
 
-/// The copy loop: a batch per transaction until nothing is left, another run holds the base, a
-/// full recompute of the base is queued (checked before every batch), or `budget` is used (checked
-/// after every committed batch). `between` runs after every committed batch.
+/// The copy loop: a batch per transaction until nothing is left, another run holds the base, or
+/// `budget` is used (checked after every committed batch). A continuation also stops before every
+/// batch when a full recompute of the base is queued; the copy after a recompute looks only once
+/// its budget is used, and then stops for a queued recompute rather than for a continuation.
+/// `between` runs after every committed batch.
 pub(crate) async fn copy_provenance_within<F, Fut>(
     pool: &PgPool,
     kb_id: Uuid,
     batch: i64,
     budget: Option<std::time::Duration>,
+    run: CopyRun,
     mut between: F,
 ) -> AppResult<CopyEnd>
 where
@@ -638,7 +670,7 @@ where
     let started = std::time::Instant::now();
     let mut copied = 0;
     loop {
-        if recompute_waits(pool, kb_id).await? {
+        if run == CopyRun::Continuation && recompute_waits(pool, kb_id).await? {
             return Ok(CopyEnd::Yielded(copied));
         }
         let mut tx = pool.begin().await?;
@@ -660,6 +692,10 @@ where
         copied += n;
         between().await?;
         if budget.is_some_and(|budget| started.elapsed() >= budget) {
+            // A queued recompute copies after itself: no continuation needed
+            if recompute_waits(pool, kb_id).await? {
+                return Ok(CopyEnd::Yielded(copied));
+            }
             return Ok(CopyEnd::OutOfTime(copied));
         }
     }
