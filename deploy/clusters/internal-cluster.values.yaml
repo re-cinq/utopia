@@ -7,8 +7,8 @@ hostname: utopia.gcp.re-cinq.com
 
 image:
   repository: ghcr.io/re-cinq/utopia
-  tag: 0.1.0-re.89
-  digest: sha256:fe7f84cb4c334ca873e708269a194d162b533a9f69ed6018ad92f22120206aa7
+  tag: 0.1.0-re.90
+  digest: sha256:6bf5c48cfbe2508141e0a83761814e3d4ce1267b11d6e6cd854ac26669f0ec65
   pullSecret: ghcr-pull-secret
 
 # The account and its Vertex AI role are defined in re-cinq/infrastructure, projects/internal/utopia.tf.
