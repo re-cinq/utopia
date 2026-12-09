@@ -25,24 +25,24 @@ copy passed it over while it was void. Each is one write, and can be recorded as
 source, is marked in `provenance_marks` (migration 9026) by a statement-level trigger, in the
 writer's transaction. After a recompute, the copy reads the oldest marks of the base, a batch at a
 time, and copies only onto the live typed rows that follow the marked statements, through their
-`typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L131), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146), [a_typed_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L682), [an_implied_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L701))
+`typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L132), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146), [a_typed_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L683), [an_implied_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L702))
 
 **A typed row whose `invalidated_at` goes back to NULL (a document restore, a merge retraction)
 marks its sources, by a row trigger on `facts` that fires only for that change.** A copy batch passes
 a void row over and still consumes the mark that pointed at it, so without this the row would come
-back without what its statements gained meanwhile. ([validated by a_row_that_comes_back_to_life_gets_what_its_statement_gained_meanwhile](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L391))
+back without what its statements gained meanwhile. ([validated by a_row_that_comes_back_to_life_gets_what_its_statement_gained_meanwhile](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L392))
 
 **A batch of the copy reads the typed rows that follow its marks and none of the base's other typed
-rows.** ([validated by an_untouched_typed_row_is_not_read_by_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L181))
+rows.** ([validated by an_untouched_typed_row_is_not_read_by_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L182))
 
 **A batch copies onto at most 2,000 typed rows (RC-019's lock bound): it takes the oldest marks in
 order while the rows that follow their statements fit. When the oldest mark alone has more rows, it
 is worked off over several transactions, 2,000 rows each by id after the mark's `copied_to`, and
-deleted only once every row was copied.** ([validated by a_batch_takes_the_oldest_marks_whose_rows_fit](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L772), [a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L499))
+deleted only once every row was copied.** ([validated by a_batch_takes_the_oldest_marks_whose_rows_fit](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L773), [a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L500))
 
 **A batch deletes exactly the marks it worked off, by their sequence value, in the transaction that
 copied for them. A mark it did not read stays for the next copy, even one with a lower sequence
-value that commits while the batch runs.** ([validated by a_mark_written_while_a_batch_runs_is_not_lost](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L239))
+value that commits while the batch runs.** ([validated by a_mark_written_while_a_batch_runs_is_not_lost](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L240))
 
 **Marks exist only from migration 9026 on, so a base walks every live typed row once, as RC-019 did,
 before it copies by marks. The walk stores the last row a committed batch covered
@@ -50,19 +50,22 @@ before it copies by marks. The walk stores the last row a committed batch covere
 no row left records that the walk is finished. Marks written before or during the walk stay; the
 copy works them off after it, a batch per transaction. A walk starts only for a base that exists:
 its first batch inserts the walk row only while the base row is there, holding it `FOR KEY SHARE`
-until the batch commits, and a copy for a deleted base ends without writing.** ([validated by a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L291), [a_typed_row_copies_its_statements_evidence_in_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L8), [a_copy_for_a_deleted_base_writes_no_walk](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L617))
+until the batch commits, and a copy for a deleted base ends without writing.** ([validated by a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L292), [a_typed_row_copies_its_statements_evidence_in_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L8), [a_copy_for_a_deleted_base_writes_no_walk](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L618))
 
 **Neither table has a foreign key to `knowledge_bases`. A statement-level `AFTER DELETE` trigger on
 `knowledge_bases` deletes the marks and walk of every deleted base, in the deleting transaction,
 after the delete's cascade has removed the base's facts, whether the base goes on its own
-(`kbs::delete`) or with its workspace or organization.** ([validated by deleting_a_base_while_evidence_is_added_does_not_deadlock](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L429), [a_base_deleted_with_its_workspace_leaves_no_marks_or_walk](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L590))
+(`kbs::delete`) or with its workspace or organization.** ([validated by deleting_a_base_while_evidence_is_added_does_not_deadlock](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L430), [a_base_deleted_with_its_workspace_leaves_no_marks_or_walk](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L591))
 
 **A job copies for at most 60 seconds (`PROVENANCE_BUDGET`), finishes the batch it is in, reports
 `More` and queues a copy-only continuation: a `materialize_typed` job whose payload carries
 `provenance_only`, which copies without recomputing. Before every batch the copy looks whether a full
 recompute of the base is queued and stops for it (`Yielded`), queuing nothing: that recompute copies
-after itself. A continuation does not count as such a recompute. A job that dies after a committed
-batch loses nothing: the next copy goes on after the stored `walked_to`.** ([validated by a_copy_out_of_time_stops_and_its_continuation_finishes_it](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L901), [a_recompute_queued_during_a_long_copy_gets_its_turn](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L964), [a_walk_cut_off_by_a_restart_goes_on_after_walked_to](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1019))
+after itself. A continuation does not count as such a recompute. The decisions are pure functions: `job_follow_up`
+(`More` queues the continuation, `Done` and `Yielded` end the job, `Busy` parks it for ten seconds,
+`Failed` fails it for a retry) and `continuation_needed` for phrase alignment's waiting recompute
+(`More`, `Busy` and `Failed` queue the continuation). A job that dies after a committed
+batch loses nothing: the next copy goes on after the stored `walked_to`.** ([validated by a_copy_out_of_time_stops_and_its_continuation_finishes_it](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L902), [a_recompute_queued_during_a_long_copy_gets_its_turn](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L965), [a_walk_cut_off_by_a_restart_goes_on_after_walked_to](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1020), [each_way_a_jobs_copy_ends_has_its_follow_up](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1073), [a_waiting_recompute_queues_a_continuation_only_when_its_copy_is_unfinished](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1091), [only_a_payload_marked_provenance_only_is_a_continuation](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1101), [a_copy_only_job_runs_no_recompute](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1115))
 
 RC-019 holds otherwise: the rows a run writes get their copy inside the run, every batch is its own
 transaction, tries the base's lock first and stops (`Busy`) instead of waiting.

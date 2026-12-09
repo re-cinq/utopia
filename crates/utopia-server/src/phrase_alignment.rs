@@ -1446,11 +1446,7 @@ async fn align_phrases_locked(
     tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
     // The copy for the rest of the base did not finish: a copy-only job runs it again, unless it stopped for a queued recompute, which copies after itself
     // (RC-019, RC-045)
-    if !matches!(
-        typed.provenance,
-        utopia_store::materialize::ProvenanceCopy::Done
-            | utopia_store::materialize::ProvenanceCopy::Yielded
-    ) {
+    if utopia_store::materialize::continuation_needed(typed.provenance) {
         utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
     }
     if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {

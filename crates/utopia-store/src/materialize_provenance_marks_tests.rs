@@ -1,8 +1,9 @@
 //! RC-045: after a base's one full walk, the provenance copy reads only the typed rows that follow
 //! statements marked since the last copy, and a mark it did not read stays for the next copy.
 use super::{
-    copy_provenance, copy_provenance_between, copy_provenance_within, copy_rest, copy_step,
-    enqueue_provenance_copy, materialize, try_materialize, CopyEnd, ProvenanceCopy,
+    continuation_needed, copy_provenance, copy_provenance_between, copy_provenance_job,
+    copy_provenance_within, copy_rest, copy_step, enqueue_provenance_copy, is_provenance_only,
+    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, ProvenanceCopy,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1057,6 +1058,103 @@ async fn a_walk_cut_off_by_a_restart_goes_on_after_walked_to() -> anyhow::Result
         let after_first = *seen.lock().unwrap();
         assert_eq!(after_first, Some((rows[1], false)));
         assert_eq!(holding_c1(&pool, &base).await?, 2);
+        anyhow::Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("the test timed out")));
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// A job's follow-up for each way its copy ends: out of time queues a copy-only continuation, a
+/// stop for a queued recompute and a finished copy end the job, a busy base parks it for ten
+/// seconds, a failed batch fails it for a retry.
+#[test]
+fn each_way_a_jobs_copy_ends_has_its_follow_up() {
+    use ProvenanceCopy::*;
+    let ten = std::time::Duration::from_secs(10);
+    assert_eq!(
+        [Done, Yielded, More, Busy, Failed].map(job_follow_up),
+        [
+            CopyFollowUp::End,
+            CopyFollowUp::End,
+            CopyFollowUp::QueueContinuation,
+            CopyFollowUp::Defer(ten),
+            CopyFollowUp::Retry,
+        ]
+    );
+}
+
+/// Phrase alignment's recompute queues a copy-only continuation when its copy ran out of time, met
+/// a busy base or failed, and nothing when it finished or stopped for a queued recompute.
+#[test]
+fn a_waiting_recompute_queues_a_continuation_only_when_its_copy_is_unfinished() {
+    use ProvenanceCopy::*;
+    assert_eq!(
+        [Done, Yielded, More, Busy, Failed].map(continuation_needed),
+        [false, false, true, true, true]
+    );
+}
+
+/// Only a payload with `provenance_only: true` is a copy-only continuation.
+#[test]
+fn only_a_payload_marked_provenance_only_is_a_continuation() {
+    let kb = Uuid::nil();
+    assert!(is_provenance_only(
+        &serde_json::json!({ "kb_id": kb, "provenance_only": true })
+    ));
+    assert!(!is_provenance_only(&serde_json::json!({ "kb_id": kb })));
+    assert!(!is_provenance_only(
+        &serde_json::json!({ "kb_id": kb, "provenance_only": false })
+    ));
+}
+
+/// A copy-only continuation copies and recomputes nothing: a statement that became due after the
+/// last recompute gets no typed row from it, and does from the next recompute.
+#[tokio::test]
+async fn a_copy_only_job_runs_no_recompute() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-copy-only", 1).await?;
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let [c0, _, _] = base.chunks;
+        // One more person who is based in Port Ellen: a statement due for a typed row
+        sqlx::raw_sql(&format!(
+            "WITH person AS (SELECT type_id FROM entities e JOIN facts f ON f.subject_id = e.id
+                              WHERE f.id = '{says}'),
+                  added AS (
+                      INSERT INTO entities(id,kb_id,type_id,canonical_name)
+                      SELECT gen_random_uuid(), '{kb}', type_id, 'person late' FROM person
+                      RETURNING id),
+                  said AS (
+                      INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase,confidence)
+                      SELECT gen_random_uuid(), '{kb}', a.id, s.object_id, 'open', 'is based in', 0.9
+                        FROM added a, facts s WHERE s.id = '{says}'
+                      RETURNING id)
+             INSERT INTO fact_evidence(fact_id,chunk_id,document_id,quote)
+             SELECT id, '{c0}', '{doc}', 'q' FROM said;",
+            kb = base.kb,
+            says = base.pairs[0].0,
+            doc = base.doc,
+        ))
+        .execute(&pool)
+        .await?;
+        let typed = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM facts WHERE kb_id = $1 AND layer = 'typed'
+                    AND invalidated_at IS NULL",
+            )
+            .bind(base.kb)
+            .fetch_one(&pool)
+            .await
+        };
+        assert_eq!(typed().await?, 1);
+
+        assert_eq!(copy_provenance_job(&pool, base.kb).await, ProvenanceCopy::Done);
+        assert_eq!(typed().await?, 1, "the continuation recomputed nothing");
+        assert_eq!(materialize(&pool, base.kb).await?.added, 1, "the statement was due");
         anyhow::Ok(())
     })
     .await

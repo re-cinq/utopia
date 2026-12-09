@@ -96,6 +96,39 @@ pub fn is_provenance_only(payload: &serde_json::Value) -> bool {
     payload.get(PROVENANCE_ONLY).and_then(|v| v.as_bool()) == Some(true)
 }
 
+/// What a `materialize_typed` job does once the copy for the rest of its base stopped (RC-045).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFollowUp {
+    /// The job ends: nothing was left, or a queued recompute takes the rest
+    End,
+    /// The job ends after queuing a copy-only continuation ([`enqueue_provenance_copy`])
+    QueueContinuation,
+    /// The job is parked and comes back after this long, like a busy recompute
+    Defer(std::time::Duration),
+    /// The job fails, to be retried within its attempts
+    Retry,
+}
+
+/// The job's follow-up for how its copy ended: a copy out of time queues a continuation, so a
+/// recompute queued for the base meanwhile is claimed in between; one that stopped for a queued
+/// recompute leaves the rest to it; a busy base parks the job for ten seconds; a failed batch is
+/// retried (RC-019, RC-045).
+pub fn job_follow_up(copy: ProvenanceCopy) -> CopyFollowUp {
+    match copy {
+        ProvenanceCopy::Done | ProvenanceCopy::Yielded => CopyFollowUp::End,
+        ProvenanceCopy::More => CopyFollowUp::QueueContinuation,
+        ProvenanceCopy::Busy => CopyFollowUp::Defer(std::time::Duration::from_secs(10)),
+        ProvenanceCopy::Failed => CopyFollowUp::Retry,
+    }
+}
+
+/// Whether a caller outside the job queue (phrase alignment's waiting recompute) queues a copy-only
+/// continuation after its copy: whenever the copy did not finish, except when it stopped for a
+/// queued recompute, which copies after itself (RC-045).
+pub fn continuation_needed(copy: ProvenanceCopy) -> bool {
+    !matches!(copy, ProvenanceCopy::Done | ProvenanceCopy::Yielded)
+}
+
 /// Queues the copy-only continuation for the base, unless one is queued already.
 pub async fn enqueue_provenance_copy(pool: &PgPool, kb_id: Uuid) -> AppResult<()> {
     crate::jobs::enqueue_unless_queued(

@@ -981,29 +981,23 @@ fn secret_key_file(data_dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
     Ok(key)
 }
 
-/// What a `materialize_typed` job does once the copy for the rest of its base stopped (RC-019,
-/// RC-045). A copy that used its time queues a copy-only continuation, so a recompute queued for
-/// the base meanwhile is claimed in between; one that stopped for a queued recompute leaves the
-/// rest to it; a busy base parks the job like a busy recompute; a failed batch is retried within
-/// the job's budget.
+/// What a `materialize_typed` job does once the copy for the rest of its base stopped: the
+/// decision is [`utopia_store::materialize::job_follow_up`] (RC-019, RC-045).
 async fn provenance_follow_up(
     pool: &sqlx::PgPool,
     kb_id: Uuid,
     copy: utopia_store::materialize::ProvenanceCopy,
 ) -> anyhow::Result<()> {
-    use utopia_store::materialize::ProvenanceCopy;
-    match copy {
-        ProvenanceCopy::Done | ProvenanceCopy::Yielded => Ok(()),
-        ProvenanceCopy::More => {
+    use utopia_store::materialize::CopyFollowUp;
+    match utopia_store::materialize::job_follow_up(copy) {
+        CopyFollowUp::End => Ok(()),
+        CopyFollowUp::QueueContinuation => {
             utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
             Ok(())
         }
-        ProvenanceCopy::Busy => Err(
-            anyhow::anyhow!("provenance copy waits for the base").context(
-                utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
-            ),
-        ),
-        ProvenanceCopy::Failed => {
+        CopyFollowUp::Defer(retry_in) => Err(anyhow::anyhow!("provenance copy waits for the base")
+            .context(utopia_core::Deferred::new(retry_in))),
+        CopyFollowUp::Retry => {
             anyhow::bail!("provenance copy failed after the recompute committed")
         }
     }
