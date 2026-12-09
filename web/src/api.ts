@@ -336,6 +336,14 @@ export interface LlmSettingsView {
   transcribe_base_url?: string | null;
   transcribe_model?: string | null;
   has_transcribe_key?: boolean;
+  /** The deployment's default models, each group present only when complete; a workspace with none of its own runs on them */
+  defaults?: {
+    chat_base_url?: string;
+    chat_model?: string;
+    embed_base_url?: string;
+    embed_model?: string;
+    embed_dim?: number;
+  };
 }
 
 export interface Member {

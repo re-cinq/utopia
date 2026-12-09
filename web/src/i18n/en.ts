@@ -1450,6 +1450,7 @@ export const en = {
     save: "Save",
     saving: "Saving…",
     saved: "Saved",
+    usingDeploymentDefault: "Using the deployment default:",
     savedRefreshFailed: "Saved, but the latest settings could not be loaded.",
     reloadSettings: "Reload settings",
     test: "Test connection",
