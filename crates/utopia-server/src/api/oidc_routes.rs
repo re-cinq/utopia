@@ -200,8 +200,9 @@ async fn read_capped(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u
 
 /// The token endpoint's response. When it refuses, the status alone does not say why (a wrong secret, an expired one,
 /// a redirect URI that is not registered, a code already used): the identity provider says it in the body, so the error
-/// quotes that after the status. A body that cannot be read, or that names no reason, leaves the status alone
-async fn read_token_response(mut resp: reqwest::Response) -> Result<Value, String> {
+/// quotes that after the status. A body that cannot be read, or that names no reason, leaves the status alone.
+/// `sent` is what the request carried that must not be quoted back (see `provider_reason`)
+async fn read_token_response(mut resp: reqwest::Response, sent: &[&str]) -> Result<Value, String> {
     let status = resp.status();
     if status.is_success() {
         return read_json(resp, TOKEN_LIMIT).await;
@@ -210,7 +211,7 @@ async fn read_token_response(mut resp: reqwest::Response) -> Result<Value, Strin
         .await
         .ok()
         .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-        .and_then(|body| provider_reason(&body));
+        .and_then(|body| provider_reason(&body, sent));
     Err(match said {
         Some(said) => format!("status {status}: {said}"),
         None => format!("status {status}"),
@@ -219,12 +220,22 @@ async fn read_token_response(mut resp: reqwest::Response) -> Result<Value, Strin
 
 /// What an OAuth error response says (RFC 6749 section 5.2): `error` and `error_description`, and nothing else from
 /// the body, which is never quoted whole. The text ends up in a log line and in the ledger, so it is flattened to
-/// one line and cut at `PROVIDER_REASON_MAX` characters
-fn provider_reason(body: &Value) -> Option<String> {
+/// one line and cut at `PROVIDER_REASON_MAX` characters.
+///
+/// The description is free text, and the ledger cannot be edited afterwards: an identity provider that repeats what
+/// it was sent must not get the client secret, the code or the verifier in there, so every value in `sent` is blanked first
+fn provider_reason(body: &Value, sent: &[&str]) -> Option<String> {
+    let blank = |text: &str| {
+        sent.iter()
+            .filter(|value| !value.is_empty())
+            .fold(text.to_string(), |text, value| {
+                text.replace(value, "[redacted]")
+            })
+    };
     let said = ["error", "error_description"]
         .iter()
         .filter_map(|field| body[*field].as_str())
-        .map(one_line)
+        .map(|text| one_line(&blank(text)))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(": ");
@@ -876,7 +887,8 @@ async fn redeem(
         .send()
         .await
         .map_err(|e| refuse("unavailable", format!("token endpoint: {e}")))?;
-    read_token_response(resp)
+    let secret = c.secret.as_deref().unwrap_or_default();
+    read_token_response(resp, &[secret, &form_encode(secret), code, verifier])
         .await
         .map_err(|e| refuse("denied", format!("token endpoint: {e}")))
 }
@@ -1175,6 +1187,16 @@ mod tests {
                 post(move || async move { (StatusCode::UNAUTHORIZED, Json(refusal)) }),
             )
             .route(
+                "/echoes",
+                post(|| async {
+                    let said = "code the-code-1, verifier the-verifier-1, secret the+secret:1 or the%2Bsecret%3A1";
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid_grant", "error_description": said})),
+                    )
+                }),
+            )
+            .route(
                 "/grants",
                 post(|| async { Json(json!({"id_token": "header.claims.signature"})) }),
             );
@@ -1183,7 +1205,11 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
         let redeem = |path: &str| {
             let url = reqwest::Url::parse(&format!("{base}{path}")).unwrap();
-            async move { super::redeem(&config(), url, "code", "verifier").await }
+            let c = super::Config {
+                secret: Some("the+secret:1".into()),
+                ..config()
+            };
+            async move { super::redeem(&c, url, "the-code-1", "the-verifier-1").await }
         };
 
         let Err(refused) = redeem("/refuses").await else {
@@ -1197,6 +1223,15 @@ mod tests {
             )
         );
 
+        // An identity provider that repeats the request does not get what Utopia sent into the log
+        let Err(echoed) = redeem("/echoes").await else {
+            panic!("a 400 from the token endpoint was accepted");
+        };
+        assert_eq!(
+            echoed.reason,
+            "token endpoint: status 400 Bad Request: invalid_grant: code [redacted], verifier [redacted], secret [redacted] or [redacted]"
+        );
+
         let Ok(tokens) = redeem("/grants").await else {
             panic!("a 200 from the token endpoint was refused");
         };
@@ -1208,19 +1243,22 @@ mod tests {
     fn what_the_identity_provider_said_is_one_line_of_at_most_300_characters() {
         use serde_json::json;
         // A line break, an escape sequence, a Unicode line separator and a direction override: none reaches the log
-        let forged = super::provider_reason(&json!({
-            "error": "invalid_grant\n2026-12-09T10:00:00Z  WARN single sign-on rejected",
-            "error_description": "  first\r\n\tsecond\u{1b}[31m\u{2028}third\u{202e}fourth  ",
-        }));
+        let forged = super::provider_reason(
+            &json!({
+                "error": "invalid_grant\n2026-12-09T10:00:00Z  WARN single sign-on rejected",
+                "error_description": "  first\r\n\tsecond\u{1b}[31m\u{2028}third\u{202e}fourth  ",
+            }),
+            &[],
+        );
         assert_eq!(
             forged.as_deref(),
             Some("invalid_grant 2026-12-09T10:00:00Z WARN single sign-on rejected: first second [31m third fourth")
         );
 
-        let long = super::provider_reason(&json!({
-            "error": "invalid_request",
-            "error_description": "名".repeat(1000),
-        }))
+        let long = super::provider_reason(
+            &json!({"error": "invalid_request", "error_description": "名".repeat(1000)}),
+            &[],
+        )
         .unwrap();
         assert_eq!(
             long,
@@ -1236,7 +1274,7 @@ mod tests {
                 json!({"error_description": "only a description"}),
                 json!({"error": " \n ", "error_description": "an empty code is left out"}),
             ]
-            .map(|body| super::provider_reason(&body)),
+            .map(|body| super::provider_reason(&body, &[])),
             [
                 Some("invalid_client".to_string()),
                 Some("only a description".into()),
@@ -1252,7 +1290,7 @@ mod tests {
                 .status(401)
                 .body(body)
                 .unwrap();
-            super::read_token_response(reqwest::Response::from(response)).await
+            super::read_token_response(reqwest::Response::from(response), &[]).await
         };
         let mut oversized = br#"{"error":"invalid_client","error_description":""#.to_vec();
         oversized.extend(vec![b'a'; super::TOKEN_LIMIT]);
