@@ -1,11 +1,14 @@
-//! Marks only for facts something follows (RC-045, migration 9027): a typed row nothing follows is
-//! not marked, a statement still is, and the copy forgets marks of facts nothing follows in
-//! bounded batches.
+//! Fewer useless marks (RC-045, migration 9027): the copy's own writes onto a typed row nothing
+//! follows write no mark, every other writer marks as before, and the copy forgets marks of facts
+//! nothing follows in bounded batches.
 
 use super::provenance_marks_tests::{
     add_evidence, drop_base, evidence_chunks, link_a_new_row, seed, Base,
 };
-use super::{copy_provenance, copy_step_paused, forget_marks_without_followers, FORGET_MARKS_SQL};
+use super::{
+    copy_provenance, copy_step, copy_step_paused, forget_marks_without_followers,
+    FORGET_MARKS_DELETE_SQL, FORGET_MARKS_PICK_SQL,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -41,60 +44,146 @@ where
     run
 }
 
-/// Evidence the copy (or anyone) writes onto a typed row that nothing follows writes no mark.
+/// A role word for `fact` on `chunk`.
+async fn add_role_word(pool: &PgPool, fact: Uuid, chunk: Uuid) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO statement_qualifiers(fact_id,role,value,chunk_id) VALUES ($1,'lines','\"3-4\"',$2)",
+    )
+    .bind(fact)
+    .bind(chunk)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Evidence and a role word that anyone but the copy writes onto a typed row nothing follows (a
+/// person's edit, the errata agent) still write a mark: a follower may be on its way in a
+/// transaction the trigger cannot see.
 #[tokio::test]
-async fn evidence_on_a_typed_row_nothing_follows_writes_no_mark() -> anyhow::Result<()> {
-    with_base("provenance-followers-typed", 1, |pool, base| async move {
+async fn evidence_written_outside_the_copy_on_a_typed_row_nothing_follows_writes_a_mark(
+) -> anyhow::Result<()> {
+    with_base("provenance-followers-outside", 2, |pool, base| async move {
         let [_, c1, _] = base.chunks;
-        let (_, typed) = base.pairs[0];
-        add_evidence(&pool, &base, typed, c1).await?;
+        let [(_, first), (_, second)] = [base.pairs[0], base.pairs[1]];
+        add_evidence(&pool, &base, first, c1).await?;
+        add_role_word(&pool, second, c1).await?;
+        assert_eq!(marks_of(&pool, &base, first).await?, 1);
+        assert_eq!(marks_of(&pool, &base, second).await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+/// The evidence and role words the copy itself writes onto a typed row nothing follows write no
+/// mark.
+#[tokio::test]
+async fn the_copys_own_writes_on_a_typed_row_nothing_follows_write_no_mark() -> anyhow::Result<()> {
+    with_base("provenance-followers-copy", 1, |pool, base| async move {
+        let [_, c1, _] = base.chunks;
+        let (says, typed) = base.pairs[0];
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        add_evidence(&pool, &base, says, c1).await?;
+        add_role_word(&pool, says, c1).await?;
+        // One batch, looked at right after it: a later batch's cleanup would hide a stray mark
+        let mut tx = pool.begin().await?;
+        let copied = copy_step(&mut tx, base.kb, 2_000, || async { Ok(()) }).await?;
+        tx.commit().await?;
+        assert!(copied.is_some_and(|n| n > 0), "the batch copied");
+        assert!(
+            evidence_chunks(&pool, typed).await?.contains(&c1),
+            "the copy wrote"
+        );
         assert_eq!(marks_of(&pool, &base, typed).await?, 0);
         Ok(())
     })
     .await
 }
 
-/// A role word on a typed row that nothing follows writes no mark either.
+/// The copy's own write onto a typed row that a typed row follows still marks it, so the follower
+/// gets the evidence too, one batch later.
 #[tokio::test]
-async fn a_role_word_on_a_typed_row_nothing_follows_writes_no_mark() -> anyhow::Result<()> {
-    with_base("provenance-followers-role", 1, |pool, base| async move {
-        let [_, c1, _] = base.chunks;
-        let (_, typed) = base.pairs[0];
-        sqlx::query(
-            "INSERT INTO statement_qualifiers(fact_id,role,value,chunk_id) VALUES ($1,'lines','\"3-4\"',$2)",
-        )
-        .bind(typed)
-        .bind(c1)
-        .execute(&pool)
-        .await?;
-        assert_eq!(marks_of(&pool, &base, typed).await?, 0);
-        Ok(())
-    })
-    .await
-}
-
-/// Evidence on a typed row that a typed row follows still writes a mark.
-#[tokio::test]
-async fn evidence_on_a_typed_row_something_follows_writes_a_mark() -> anyhow::Result<()> {
+async fn the_copys_write_on_a_typed_row_something_follows_reaches_its_follower(
+) -> anyhow::Result<()> {
     with_base(
         "provenance-followers-followed",
         1,
         |pool, base| async move {
             let [_, c1, _] = base.chunks;
-            let (_, typed) = base.pairs[0];
-            link_a_new_row(&pool, &base, typed, false).await?;
+            let (says, typed) = base.pairs[0];
+            let follower = link_a_new_row(&pool, &base, typed, false).await?;
             copy_provenance(&pool, base.kb, 2_000).await?;
-            assert_eq!(
-                marks_of(&pool, &base, typed).await?,
-                0,
-                "the link's mark was worked off"
-            );
 
-            add_evidence(&pool, &base, typed, c1).await?;
-            assert_eq!(marks_of(&pool, &base, typed).await?, 1);
+            add_evidence(&pool, &base, says, c1).await?;
+            copy_provenance(&pool, base.kb, 2_000).await?;
+            assert!(evidence_chunks(&pool, typed).await?.contains(&c1));
+            assert!(evidence_chunks(&pool, follower).await?.contains(&c1));
             Ok(())
         },
     )
+    .await
+}
+
+/// A typed row the copy gave evidence while nothing followed it (so it got no mark) gains its first
+/// follower later: the link marks it, and the next copy gives the follower that evidence. No needed
+/// mark is lost.
+#[tokio::test]
+async fn a_row_that_gains_its_first_follower_later_gets_marked_by_the_link() -> anyhow::Result<()> {
+    with_base("provenance-followers-later", 1, |pool, base| async move {
+        let [_, c1, _] = base.chunks;
+        let (says, typed) = base.pairs[0];
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        add_evidence(&pool, &base, says, c1).await?;
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert!(evidence_chunks(&pool, typed).await?.contains(&c1));
+        assert_eq!(marks_of(&pool, &base, typed).await?, 0);
+
+        let follower = link_a_new_row(&pool, &base, typed, false).await?;
+        assert_eq!(
+            marks_of(&pool, &base, typed).await?,
+            1,
+            "the link marked it"
+        );
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert!(evidence_chunks(&pool, follower).await?.contains(&c1));
+        Ok(())
+    })
+    .await
+}
+
+/// A typed row that only an implied row follows: the copy's write onto it marks it, so the implied
+/// row gets the evidence; a mark written on it from outside the copy survives the cleanup until the
+/// copy works it off.
+#[tokio::test]
+async fn a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied(
+) -> anyhow::Result<()> {
+    with_base("provenance-followers-implied", 1, |pool, base| async move {
+        let [_, c1, c2] = base.chunks;
+        let (says, typed) = base.pairs[0];
+        let implied = link_a_new_row(&pool, &base, typed, true).await?;
+        copy_provenance(&pool, base.kb, 2_000).await?;
+
+        add_evidence(&pool, &base, says, c1).await?;
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert!(
+            evidence_chunks(&pool, implied).await?.contains(&c1),
+            "the copy's write marked the typed row"
+        );
+
+        add_evidence(&pool, &base, typed, c2).await?;
+        assert_eq!(marks_of(&pool, &base, typed).await?, 1);
+        let mut tx = pool.begin().await?;
+        forget_marks_without_followers(&mut tx, base.kb, 10_000).await?;
+        tx.commit().await?;
+        assert_eq!(
+            marks_of(&pool, &base, typed).await?,
+            1,
+            "the cleanup keeps it"
+        );
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert_eq!(marks_of(&pool, &base, typed).await?, 0);
+        assert!(evidence_chunks(&pool, implied).await?.contains(&c2));
+        Ok(())
+    })
     .await
 }
 
@@ -130,30 +219,6 @@ async fn a_statement_nothing_follows_is_still_marked_and_the_copy_forgets_it() -
     .await
 }
 
-/// A typed row nothing followed gains its first follower later: the link marks it, and the next copy
-/// gives the new follower the evidence the row gained while it had no mark. No needed mark is lost.
-#[tokio::test]
-async fn a_row_that_gains_its_first_follower_later_gets_marked_by_the_link() -> anyhow::Result<()> {
-    with_base("provenance-followers-later", 1, |pool, base| async move {
-        let [_, c1, _] = base.chunks;
-        let (_, typed) = base.pairs[0];
-        copy_provenance(&pool, base.kb, 2_000).await?;
-        add_evidence(&pool, &base, typed, c1).await?;
-        assert_eq!(marks_of(&pool, &base, typed).await?, 0);
-
-        let follower = link_a_new_row(&pool, &base, typed, false).await?;
-        assert_eq!(
-            marks_of(&pool, &base, typed).await?,
-            1,
-            "the link marked it"
-        );
-        copy_provenance(&pool, base.kb, 2_000).await?;
-        assert!(evidence_chunks(&pool, follower).await?.contains(&c1));
-        Ok(())
-    })
-    .await
-}
-
 /// The cleanup looks at the oldest `window` marks only, deletes those whose fact nothing follows,
 /// and leaves a mark whose fact something follows. Marks, oldest first: nothing follows, follows,
 /// nothing follows, nothing follows; window 2.
@@ -183,46 +248,6 @@ async fn the_cleanup_forgets_only_marks_nothing_follows_a_window_at_a_time() -> 
                 .fetch_all(&pool)
                 .await?;
         assert_eq!(left, vec![says]);
-        Ok(())
-    })
-    .await
-}
-
-/// A typed row that only an implied row follows: its new evidence writes a mark, the cleanup keeps
-/// that mark, and the copy works it off and gives the implied row the evidence.
-#[tokio::test]
-async fn a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied(
-) -> anyhow::Result<()> {
-    with_base("provenance-followers-implied", 1, |pool, base| async move {
-        let [_, c1, _] = base.chunks;
-        let (_, typed) = base.pairs[0];
-        let implied = link_a_new_row(&pool, &base, typed, true).await?;
-        copy_provenance(&pool, base.kb, 2_000).await?;
-        assert_eq!(
-            marks_of(&pool, &base, typed).await?,
-            0,
-            "the link's mark was worked off"
-        );
-
-        add_evidence(&pool, &base, typed, c1).await?;
-        assert_eq!(
-            marks_of(&pool, &base, typed).await?,
-            1,
-            "an implied follower counts"
-        );
-
-        let mut tx = pool.begin().await?;
-        forget_marks_without_followers(&mut tx, base.kb, 10_000).await?;
-        tx.commit().await?;
-        assert_eq!(
-            marks_of(&pool, &base, typed).await?,
-            1,
-            "the cleanup keeps it"
-        );
-
-        copy_provenance(&pool, base.kb, 2_000).await?;
-        assert_eq!(marks_of(&pool, &base, typed).await?, 0);
-        assert!(evidence_chunks(&pool, implied).await?.contains(&c1));
         Ok(())
     })
     .await
@@ -317,9 +342,10 @@ async fn deleting_a_base_while_a_copy_batch_cleans_up_does_not_deadlock() -> any
     .await
 }
 
-/// The cleanup checks each mark's followers by a key lookup, never by an anti-join over every
-/// base's links: with nested loops off, an `EXISTS` the planner may pull up becomes a hash or
-/// merge anti-join. Sequential scans are off too, so the tiny test tables do not hide the plan.
+/// The cleanup checks each mark's followers by a key lookup and reaches `provenance_marks` only by
+/// its primary key: no anti-join over every base's links, no join or scan over the base's marks.
+/// Nested loops and sequential scans are off, so the planner shows what it would do without them,
+/// and the tiny test tables do not hide the plan.
 #[tokio::test]
 async fn the_cleanup_checks_followers_by_key_lookups_not_a_join() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
@@ -331,19 +357,29 @@ async fn the_cleanup_checks_followers_by_key_lookups_not_a_join() -> anyhow::Res
         sqlx::raw_sql("SET LOCAL enable_nestloop = off; SET LOCAL enable_seqscan = off")
             .execute(&mut *tx)
             .await?;
-        let sql = FORGET_MARKS_SQL
-            .replace("$1", &format!("'{}'", Uuid::nil()))
-            .replace("$2", "10000");
-        let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {sql}"))
-            .fetch_all(&mut *tx)
-            .await?;
-        tx.rollback().await?;
-        let plan = plan.join("\n");
-        assert!(!plan.contains("Anti Join"), "{plan}");
-        for table in ["typed_fact_sources", "implied_fact_sources"] {
-            assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
+        let kb = format!("'{}'", Uuid::nil());
+        let mut plans = Vec::new();
+        for sql in [
+            FORGET_MARKS_PICK_SQL
+                .replace("$1", &kb)
+                .replace("$2", "10000"),
+            FORGET_MARKS_DELETE_SQL
+                .replace("$1", &kb)
+                .replace("$2", "ARRAY[1, 2, 3]::bigint[]"),
+        ] {
+            let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {sql}"))
+                .fetch_all(&mut *tx)
+                .await?;
+            plans.push(plan.join("\n"));
         }
-        assert!(plan.contains("SubPlan"), "{plan}");
+        tx.rollback().await?;
+        for plan in &plans {
+            for shape in ["Anti Join", "Hash Join", "Merge Join", "Seq Scan"] {
+                assert!(!plan.contains(shape), "{shape}:\n{plan}");
+            }
+            assert!(plan.contains("provenance_marks_pkey"), "{plan}");
+        }
+        assert!(plans[0].contains("SubPlan"), "{}", plans[0]);
         anyhow::Ok(())
     })
     .await

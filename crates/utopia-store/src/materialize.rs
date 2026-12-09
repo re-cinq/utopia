@@ -544,20 +544,24 @@ const PROVENANCE_BATCH: i64 = 2_000;
 /// follows (RC-045).
 const MARK_CLEANUP_WINDOW: i64 = 10_000;
 
-/// The statement of [`forget_marks_without_followers`]. Each follower check is a sublink with
-/// `OFFSET 0`, which the planner does not pull up into an anti-join (it drops a constant `LIMIT 1`
-/// from an `EXISTS` and pulls that up): it stays one key lookup per mark on
-/// `typed_fact_sources_statement_idx` / `implied_fact_sources_statement_idx`, and never a hash or
-/// merge join over every base's links.
-pub(crate) const FORGET_MARKS_SQL: &str = "WITH oldest AS (
-         SELECT seq, statement_id FROM provenance_marks
-          WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2)
-     DELETE FROM provenance_marks m USING oldest o
-      WHERE m.kb_id = $1 AND m.seq = o.seq
-        AND NOT EXISTS (SELECT 1 FROM typed_fact_sources s
+/// The statements of [`forget_marks_without_followers`]: the first picks, among the base's
+/// `window` oldest marks, those whose fact nothing follows; the second deletes them by primary key.
+/// Each follower check is a sublink with `OFFSET 0`, which the planner does not pull up into an
+/// anti-join (it drops a constant `LIMIT 1` from an `EXISTS` and pulls that up): it stays one key
+/// lookup per mark on `typed_fact_sources_statement_idx` / `implied_fact_sources_statement_idx`.
+/// Deleting by `seq` keeps the delete on `provenance_marks_pkey`; a `DELETE … USING` the picked
+/// rows could be planned as a join that reads every mark of the base.
+pub(crate) const FORGET_MARKS_PICK_SQL: &str = "SELECT o.seq
+       FROM (SELECT seq, statement_id FROM provenance_marks
+              WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2) o
+      WHERE NOT EXISTS (SELECT 1 FROM typed_fact_sources s
                          WHERE s.statement_id = o.statement_id OFFSET 0)
         AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
                          WHERE s.statement_id = o.statement_id OFFSET 0)";
+
+/// See [`FORGET_MARKS_PICK_SQL`].
+pub(crate) const FORGET_MARKS_DELETE_SQL: &str =
+    "DELETE FROM provenance_marks WHERE kb_id = $1 AND seq = ANY($2)";
 
 /// Deletes, among the base's `window` oldest marks, those whose fact nothing follows (no
 /// `typed_fact_sources` or `implied_fact_sources` row names it): they would be read and deleted
@@ -570,10 +574,19 @@ pub(crate) async fn forget_marks_without_followers(
     kb_id: Uuid,
     window: i64,
 ) -> AppResult<u64> {
-    Ok(sqlx::query(FORGET_MARKS_SQL)
+    let seqs: Vec<i64> = sqlx::query_scalar(FORGET_MARKS_PICK_SQL)
         .persistent(false)
         .bind(kb_id)
         .bind(window)
+        .fetch_all(&mut **tx)
+        .await?;
+    if seqs.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(FORGET_MARKS_DELETE_SQL)
+        .persistent(false)
+        .bind(kb_id)
+        .bind(&seqs)
         .execute(&mut **tx)
         .await?
         .rows_affected())
@@ -998,6 +1011,33 @@ async fn walk_batch(
 /// One batch of [`copy_provenance`]: the given typed rows, each checked again to be live, and
 /// every lookup bound to their keys.
 async fn copy_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[Uuid],
+) -> AppResult<u64> {
+    // The copy's own writes: a typed row nothing follows gets no mark for them (migration 9027).
+    // Only the copy may skip that mark: it runs under the base's `typed_materialize` lock, so a
+    // follower created meanwhile is worked off by a later batch, which reads these rows
+    set_provenance_copy(tx, true).await?;
+    let copied = copy_batch_rows(tx, rows).await;
+    set_provenance_copy(tx, false).await?;
+    copied
+}
+
+/// Sets the transaction-local flag `utopia.provenance_copy` that tells the marking trigger the
+/// evidence and role words being written are the copy's own (migration 9027).
+async fn set_provenance_copy(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    on: bool,
+) -> AppResult<()> {
+    sqlx::query("SELECT set_config('utopia.provenance_copy', $1, true)")
+        .persistent(false)
+        .bind(if on { "on" } else { "off" })
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn copy_batch_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rows: &[Uuid],
 ) -> AppResult<u64> {
