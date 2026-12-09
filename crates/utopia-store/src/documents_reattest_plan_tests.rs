@@ -264,19 +264,34 @@ async fn a_large_base_leaves_the_witness_index_to_an_admin() -> anyhow::Result<(
     if !copy_the_evidence_table(&mut tx).await? {
         return Ok(());
     }
-    // The internal cluster's count on 2026-12-09
+    // The internal cluster's count on 2026-12-09, and an admin's concurrent build still running: not valid yet (building an index
+    // counts the rows again, so the count is set after it)
     let large = run_9025(
         &mut tx,
         "UPDATE pg_class SET reltuples = 183000000 WHERE oid = 'pg_temp.fact_evidence'::regclass",
     )
     .await?;
+    let building = run_9025(
+        &mut tx,
+        "CREATE INDEX fact_evidence_witness_idx ON pg_temp.fact_evidence (fact_id, chunk_id)
+            INCLUDE (document_id, doc_version, attested_at);
+         UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'pg_temp.fact_evidence_witness_idx'::regclass;
+         UPDATE pg_class SET reltuples = 183000000 WHERE oid = 'pg_temp.fact_evidence'::regclass",
+    )
+    .await?;
     let small = run_9025(
         &mut tx,
-        "UPDATE pg_class SET reltuples = 20000 WHERE oid = 'pg_temp.fact_evidence'::regclass",
+        "DROP INDEX pg_temp.fact_evidence_witness_idx;
+         UPDATE pg_class SET reltuples = 20000 WHERE oid = 'pg_temp.fact_evidence'::regclass",
     )
     .await?;
     tx.rollback().await?;
     assert_eq!(large, None, "no witness index built on a large base");
+    assert_eq!(
+        building,
+        Some(false),
+        "a build not valid yet left alone on a large base"
+    );
     assert_eq!(small, Some(true), "the witness index built on a small base");
     Ok(())
 }

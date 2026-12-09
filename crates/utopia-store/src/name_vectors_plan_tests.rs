@@ -330,6 +330,11 @@ async fn the_evidence_of_a_chunk_is_found_by_an_index() -> anyhow::Result<()> {
     tx.rollback().await?;
 
     let plan = plan.join("\n");
-    assert!(plan.contains("fact_evidence_chunk_idx"), "{plan}");
+    // `fact_evidence_chunk_idx` (9013) and `fact_evidence_chunk_fk_idx` (0127) are the same index on `chunk_id`: either will do
+    assert!(
+        (plan.contains("fact_evidence_chunk_idx") || plan.contains("fact_evidence_chunk_fk_idx"))
+            && plan.contains("Index Cond: (chunk_id = "),
+        "{plan}"
+    );
     Ok(())
 }

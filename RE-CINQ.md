@@ -59,7 +59,8 @@ Push one tag at a time: GitHub starts no workflow for a push that carries more t
 A migration that indexes a large table (`fact_evidence`, `facts`, …) leaves the build to an admin
 on a large base: Utopia runs its migrations before it opens its port, as a role that cannot raise
 `temp_file_limit`, and the internal cluster replaces its one pod, so the build would keep Utopia down
-or fail. The migration warns and changes nothing (9025 does so above 5 million rows). Before or right
+or fail. The migration warns and changes nothing, not even an index that is not valid yet, which may be the
+admin's build still running (9025 does so above 5 million rows or 1 GB on disk). Before or right
 after the release, an admin, in a superuser session on the database pod:
 
 1. checks free disk: the build needs room for the sort and the index, about twice the table's
