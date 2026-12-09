@@ -6,8 +6,8 @@
 
 A `reattest_facts` task recomputes the witnesses (`attested_from`, `attested_by`) of a few hundred
 facts (RC-010, RC-026, RC-033). Its two witness `UPDATE`s read every evidence row of those facts:
-the open step for `document_id`, `doc_version`, `attested_at`, `attested_by` and `chunk_id`, the
-last step for `document_id`. `fact_evidence_pkey (fact_id, chunk_id)` finds the rows but holds none
+the open step for `document_id`, `doc_version`, `attested_at` and `chunk_id` (and `attested_by` of
+the row it picks), the last step for `document_id`. `fact_evidence_pkey (fact_id, chunk_id)` finds the rows but holds none
 of those columns, so every row was fetched from the table.
 
 On the internal cluster on 2026-12-09 `fact_evidence` held 183 million rows in a 21 GB table, 97.6%
@@ -18,13 +18,23 @@ coverage uploads.
 
 ## Decision
 
-**`fact_evidence_witness_idx (fact_id, chunk_id) INCLUDE (document_id, doc_version, attested_at,
-attested_by)` (migration 9025) holds every column both witness statements read, so both read a
-fact's evidence as an index-only scan in key order, once, and fetch no row from the table.**
-([validated by a_recompute_reads_its_witnesses_without_fetching_evidence_rows](crates/utopia-store/src/documents_reattest_plan_tests.rs#L67))
+**`fact_evidence_witness_idx (fact_id, chunk_id) INCLUDE (document_id, doc_version, attested_at)`
+(migration 9025) holds every column the two witness statements need to pick a fact's witness, so
+both read a fact's evidence as an index-only scan in key order, once, and fetch no row from the
+table for it.** ([validated by a_recompute_reads_its_witnesses_without_fetching_evidence_rows](crates/utopia-store/src/documents_reattest_plan_tests.rs#L67))
 
-The statements are unchanged; they are named constants (`OPEN_WITNESS_SQL`, `OWN_WITNESS_SQL`) so
-the plan test reads the statements the task runs.
+**`attested_by`, the name of a date, is not in the index: it is free text of any length, and a
+B-tree entry, included columns too, has a size limit, so a long name would fail the build or a
+later insert. The open step picks its row from the index and then reads the name of that one row
+by its key.** (Codex review round 1)
+
+Both statements are named constants (`OPEN_WITNESS_SQL`, `OWN_WITNESS_SQL`) so the plan test reads
+the statements the task runs. The last step's statement is unchanged; the open step's picks the same
+row and writes the same witness as before.
+
+The RC-032 count of evidence rows read turns index-only scans off: `idx_tup_fetch` counts rows
+fetched from the table, which an index-only scan over all-visible pages does not do, so the count
+would depend on when the table was last vacuumed (Codex review round 1).
 
 ## Consequences
 

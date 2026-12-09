@@ -1415,22 +1415,27 @@ async fn delete_settling(
     })
 }
 
-/// The witness of each live open statement in `$1`: its earliest evidence, along with that date's name ([`reattest_tx`]). Reads
-/// `fact_evidence` through `fact_evidence_witness_idx` (9025), which holds every column it needs (RC-044)
+/// The witness of each live open statement in `$1`: its earliest evidence, along with that date's name ([`reattest_tx`]). Picks the
+/// row from `fact_evidence_witness_idx` (9025), which holds every column the pick needs, and reads the name, free text the index
+/// leaves out, by its key for the picked row alone, and only when that row carries its own date (RC-044)
 pub(crate) const OPEN_WITNESS_SQL: &str =
     "UPDATE facts f SET attested_from = w.at, attested_by = w.by
-           FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id,
-                        COALESCE(fe.attested_at, own.at) AS at,
-                        CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END AS by
-                   FROM fact_evidence fe
-                   JOIN documents d ON d.id = fe.document_id
-              LEFT JOIN document_versions v ON v.document_id = fe.document_id
-                                           AND v.version = fe.doc_version
-                  CROSS JOIN LATERAL (
-                        SELECT CASE WHEN d.doc_time_source IN ('content', 'source')
-                                    THEN COALESCE(v.doc_time, d.doc_time) END AS at) own
-                  WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL
-                  ORDER BY fe.fact_id, COALESCE(fe.attested_at, own.at) NULLS LAST, fe.chunk_id) w
+           FROM (SELECT p.fact_id, p.at,
+                        CASE WHEN p.attested
+                             THEN (SELECT e.attested_by FROM fact_evidence e
+                                    WHERE e.fact_id = p.fact_id AND e.chunk_id = p.chunk_id) END AS by
+                   FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id, fe.chunk_id,
+                                COALESCE(fe.attested_at, own.at) AS at,
+                                fe.attested_at IS NOT NULL AS attested
+                           FROM fact_evidence fe
+                           JOIN documents d ON d.id = fe.document_id
+                      LEFT JOIN document_versions v ON v.document_id = fe.document_id
+                                                   AND v.version = fe.doc_version
+                          CROSS JOIN LATERAL (
+                                SELECT CASE WHEN d.doc_time_source IN ('content', 'source')
+                                            THEN COALESCE(v.doc_time, d.doc_time) END AS at) own
+                          WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL
+                          ORDER BY fe.fact_id, COALESCE(fe.attested_at, own.at) NULLS LAST, fe.chunk_id) p) w
           WHERE f.id = w.fact_id AND f.layer = 'open' AND f.invalidated_at IS NULL
             AND (f.attested_from IS DISTINCT FROM w.at OR f.attested_by IS DISTINCT FROM w.by)";
 
