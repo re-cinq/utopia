@@ -736,3 +736,108 @@ async fn link_after_the_walk_copies(
     assert_eq!(evidence_chunks(pool, row).await?, vec![chunk]);
     Ok(())
 }
+
+/// Adds `n` typed rows (for new places) that follow `says` through `typed_fact_sources`.
+async fn add_followers(pool: &PgPool, base: &Base, says: Uuid, n: i32) -> anyhow::Result<()> {
+    sqlx::raw_sql(&format!(
+        "WITH town AS (SELECT type_id FROM entities WHERE kb_id = '{kb}' AND canonical_name = 'Port Ellen'),
+              places AS (
+                  INSERT INTO entities(id,kb_id,type_id,canonical_name)
+                  SELECT gen_random_uuid(), '{kb}', town.type_id, 'place {says} ' || g
+                    FROM town, generate_series(1, {n}) g
+                  RETURNING id),
+              added AS (
+                  INSERT INTO facts(id,kb_id,subject_id,object_id,predicate_id,layer)
+                  SELECT gen_random_uuid(), '{kb}', s.subject_id, p.id, r.id, 'typed'
+                    FROM places p, facts s, relation_types r
+                   WHERE s.id = '{says}' AND r.kb_id = '{kb}' AND r.key = 'based_in'
+                  RETURNING id)
+         INSERT INTO typed_fact_sources(fact_id, statement_id) SELECT id, '{says}' FROM added;",
+        kb = base.kb
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One batch takes the oldest marks while the rows that follow their statements fit, counts a
+/// statement marked twice once, deletes exactly the marks it took, and leaves the first mark whose
+/// rows would overflow the batch for the next one. Statements A (1 row, marked twice), B (2 rows),
+/// C (2 rows) and D (4 rows), marked in that order, batch 3: the first batch copies A and B and
+/// deletes 3 marks; the second copies C and leaves D; D is then worked off over two batches.
+#[tokio::test]
+async fn a_batch_takes_the_oldest_marks_whose_rows_fit() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-batch-loop", 4).await?;
+    let run = async {
+        let [_, c1, c2] = base.chunks;
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| base.pairs[i].0);
+        for (statement, more) in [(b, 1), (c, 1), (d, 3)] {
+            add_followers(&pool, &base, statement, more).await?;
+        }
+        // The walk and the marks of the new links are done before the marks under test
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        let followers: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT src.fact_id FROM typed_fact_sources src JOIN facts s ON s.id = src.statement_id
+              WHERE s.kb_id = $1",
+        )
+        .bind(base.kb)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(followers.len(), 9);
+        let mark_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM provenance_marks WHERE kb_id = $1")
+                .bind(base.kb)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(mark_count, 0);
+
+        for (statement, chunk) in [(a, c1), (a, c2), (b, c1), (c, c1), (d, c1)] {
+            add_evidence(&pool, &base, statement, chunk).await?;
+        }
+        // After each batch: followers holding c1, and which of A to D are still marked, oldest
+        // first. (The evidence a batch copies marks the typed rows too; nothing follows them, so
+        // later batches delete those marks without copying.)
+        let mut seen = Vec::new();
+        loop {
+            let mut tx = pool.begin().await?;
+            let step = copy_step(&mut tx, base.kb, 3, || async { Ok(()) }).await?;
+            tx.commit().await?;
+            if step.is_none() {
+                break;
+            }
+            let holding: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM fact_evidence WHERE fact_id = ANY($1) AND chunk_id = $2",
+            )
+            .bind(&followers)
+            .bind(c1)
+            .fetch_one(&pool)
+            .await?;
+            let marked: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT statement_id FROM provenance_marks
+                  WHERE kb_id = $1 AND statement_id = ANY($2) ORDER BY seq",
+            )
+            .bind(base.kb)
+            .bind([a, b, c, d])
+            .fetch_all(&pool)
+            .await?;
+            seen.push((holding, marked));
+            assert!(seen.len() <= 10, "the copy ends");
+        }
+        let rest = seen.split_off(4.min(seen.len()));
+        assert!(rest.iter().all(|step| *step == (9, vec![])), "{rest:?}");
+        assert_eq!(
+            seen,
+            vec![(3, vec![c, d]), (5, vec![d]), (8, vec![d]), (9, vec![]),]
+        );
+        let (_, typed_a) = base.pairs[0];
+        assert!(evidence_chunks(&pool, typed_a).await?.contains(&c2));
+        anyhow::Ok(())
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}

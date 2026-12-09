@@ -38,7 +38,7 @@ rows.** ([validated by an_untouched_typed_row_is_not_read_by_the_copy](crates/ut
 **A batch copies onto at most 2,000 typed rows (RC-019's lock bound): it takes the oldest marks in
 order while the rows that follow their statements fit. When the oldest mark alone has more rows, it
 is worked off over several transactions, 2,000 rows each by id after the mark's `copied_to`, and
-deleted only once every row was copied.** ([validated by a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L496))
+deleted only once every row was copied.** ([validated by a_batch_takes_the_oldest_marks_whose_rows_fit](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L769), [a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L496))
 
 **A batch deletes exactly the marks it worked off, by their sequence value, in the transaction that
 copied for them. A mark it did not read stays for the next copy, even one with a lower sequence
