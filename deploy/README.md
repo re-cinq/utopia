@@ -24,6 +24,8 @@ Not yet run against a real Entra tenant. What the code needs from it:
 
 A person whose token has no `email`, or no true `xms_edov`, is sent back to the login page and gets no account.
 
+When Entra refuses the sign-in at its token endpoint, the person is sent back to the login page with `sso_error=denied`, and the page says no more than that. The reason is in the server log (`single sign-on rejected`) and in the audit entry `auth.oidc_login_failed`: the status, then Entra's `error` and `error_description` on one line and cut at 300 characters, for example `token endpoint: status 401 Unauthorized: invalid_client: AADSTS7000218: …`. Nothing else from Entra's answer is logged.
+
 ## Backups and restore
 
 `database.backup.objectStore` (a barman ObjectStore `configuration`, here GCS) sends a nightly base backup and continuous WAL through the barman-cloud plugin. The cluster's Kubernetes service account `utopia-db` reaches the bucket through Workload Identity; the Google service account and the bucket are defined in re-cinq/infrastructure, `projects/internal/database-backups.tf`.

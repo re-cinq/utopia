@@ -26,7 +26,10 @@ use axum::{
     Json,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -49,6 +52,8 @@ const MAX_PENDING_FLOWS: i64 = 1000;
 /// identity provider must not be able to eat the server's memory.
 const DOC_LIMIT: usize = 256 * 1024;
 const TOKEN_LIMIT: usize = 64 * 1024;
+/// How many characters of the identity provider's own error text a refusal quotes
+const PROVIDER_REASON_MAX: usize = 300;
 /// Cache lifetime for the discovery document and JWKS. When rotating keys, a `kid` that is not found forces one refresh
 const CACHE_TTL: Duration = Duration::from_secs(600);
 /// Minimum gap between two forced refreshes of the same address. `kid` is written by the requester, and `exchange` needs no login:
@@ -178,6 +183,11 @@ async fn read_json(mut resp: reqwest::Response, limit: usize) -> Result<Value, S
     if !resp.status().is_success() {
         return Err(format!("status {}", resp.status()));
     }
+    let body = read_capped(&mut resp, limit).await?;
+    serde_json::from_slice(&body).map_err(|e| format!("not JSON: {e}"))
+}
+
+async fn read_capped(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     if resp.content_length().is_some_and(|n| n > limit as u64) {
         return Err(format!("response larger than {limit} bytes"));
     }
@@ -188,7 +198,72 @@ async fn read_json(mut resp: reqwest::Response, limit: usize) -> Result<Value, S
             return Err(format!("response larger than {limit} bytes"));
         }
     }
-    serde_json::from_slice(&body).map_err(|e| format!("not JSON: {e}"))
+    Ok(body)
+}
+
+/// The token endpoint's response. When it refuses, the status alone does not say why (a wrong secret, an expired one,
+/// a redirect URI that is not registered, a code already used): the identity provider says it in the body, so the error
+/// quotes that after the status. A body that cannot be read, or that names no reason, leaves the status alone.
+/// `sent` is what the request carried that must not be quoted back (see `provider_reason`)
+async fn read_token_response(mut resp: reqwest::Response, sent: &[&str]) -> Result<Value, String> {
+    let status = resp.status();
+    if status.is_success() {
+        return read_json(resp, TOKEN_LIMIT).await;
+    }
+    let said = read_capped(&mut resp, TOKEN_LIMIT)
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+        .and_then(|body| provider_reason(&body, sent));
+    Err(match said {
+        Some(said) => format!("status {status}: {said}"),
+        None => format!("status {status}"),
+    })
+}
+
+/// What an OAuth error response says (RFC 6749 section 5.2): `error` and `error_description`, and nothing else from
+/// the body, which is never quoted whole. The text ends up in a log line and in the ledger, so it is flattened to
+/// one line and cut at `PROVIDER_REASON_MAX` characters.
+///
+/// The description is free text, and the ledger cannot be edited afterwards: an identity provider that repeats what
+/// it was sent must not get the client secret, the code or the verifier in there, so every value in `sent` is blanked first
+fn provider_reason(body: &Value, sent: &[&str]) -> Option<String> {
+    let blank = |text: &str| {
+        sent.iter()
+            .filter(|value| !value.is_empty())
+            .fold(text.to_string(), |text, value| {
+                text.replace(value, "[redacted]")
+            })
+    };
+    let said = ["error", "error_description"]
+        .iter()
+        .filter_map(|field| body[*field].as_str())
+        .map(|text| one_line(&blank(text)))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(": ");
+    if said.is_empty() {
+        return None;
+    }
+    Some(match said.char_indices().nth(PROVIDER_REASON_MAX) {
+        Some((cut, _)) => format!("{}...", &said[..cut]),
+        None => said,
+    })
+}
+
+/// Text from outside, made safe to quote in a log line: every run of whitespace, control characters and invisible
+/// formatting characters (direction overrides, zero-width marks) becomes one space. A line break left in would let
+/// whoever wrote the text start a log line of their own
+fn one_line(text: &str) -> String {
+    let breaks = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    };
+    text.split(breaks)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 type Cache = tokio::sync::Mutex<HashMap<String, (Instant, Value)>>;
@@ -743,25 +818,7 @@ async fn finish(
     *linking = link_user.is_some();
 
     let meta = metadata(&c).await?;
-    let mut req = client()?
-        .post(endpoint(&c, &meta, "token_endpoint")?)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
-            ("redirect_uri", c.redirect.as_str()),
-            ("client_id", c.client_id.as_str()),
-            ("code_verifier", verifier.as_str()),
-        ]);
-    if let Some(secret) = &c.secret {
-        req = req.basic_auth(form_encode(&c.client_id), Some(form_encode(secret)));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| refuse("unavailable", format!("token endpoint: {e}")))?;
-    let tokens = read_json(resp, TOKEN_LIMIT)
-        .await
-        .map_err(|e| refuse("denied", format!("token endpoint: {e}")))?;
+    let tokens = redeem(&c, endpoint(&c, &meta, "token_endpoint")?, &code, &verifier).await?;
     let id_token = tokens["id_token"]
         .as_str()
         .ok_or_else(|| refuse("denied", "token response has no id_token"))?;
@@ -809,6 +866,46 @@ async fn finish(
             Ok(Done::SignedIn(user_id))
         }
     }
+}
+
+/// Redeem the authorization code at the token endpoint. A refusal keeps the code `denied` for the page; its reason,
+/// for the log and the ledger, carries the status and what the identity provider said about it
+async fn redeem(
+    c: &Config,
+    token_endpoint: reqwest::Url,
+    code: &str,
+    verifier: &str,
+) -> Result<Value, Refusal> {
+    let mut req = client()?.post(token_endpoint).form(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", c.redirect.as_str()),
+        ("client_id", c.client_id.as_str()),
+        ("code_verifier", verifier),
+    ]);
+    if let Some(secret) = &c.secret {
+        req = req.basic_auth(form_encode(&c.client_id), Some(form_encode(secret)));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| refuse("unavailable", format!("token endpoint: {e}")))?;
+    // Every form the secret, the code and the verifier took on the wire, and their plain text
+    let secret = c.secret.as_deref().unwrap_or_default();
+    let key = form_encode(secret);
+    let basic = STANDARD.encode(format!("{}:{key}", form_encode(&c.client_id)));
+    let sent = [
+        secret,
+        &key,
+        &basic,
+        code,
+        &form_encode(code),
+        verifier,
+        &form_encode(verifier),
+    ];
+    read_token_response(resp, &sent)
+        .await
+        .map_err(|e| refuse("denied", format!("token endpoint: {e}")))
 }
 
 /// Which account this subject logs in to: the person's own bound one first; if none is bound and the email falls in an allowed domain,
@@ -1086,6 +1183,152 @@ mod tests {
                 .unwrap()["a"],
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_code_names_what_the_identity_provider_said() {
+        use axum::{http::StatusCode, routing::post, Json};
+        use serde_json::json;
+        // What Microsoft Entra answers when the client secret is missing or not accepted, line breaks included
+        let refusal = json!({
+            "error": "invalid_client",
+            "error_description": "AADSTS7000218: The request body must contain the following parameter: 'client_assertion' or 'client_secret'.\r\nTrace ID: 11111111-2222-3333-4444-555555555555\r\nTimestamp: 2026-12-09 10:00:00Z",
+            "error_codes": [7000218],
+            "correlation_id": "not-quoted",
+        });
+        let provider = axum::Router::new()
+            .route(
+                "/refuses",
+                post(move || async move { (StatusCode::UNAUTHORIZED, Json(refusal)) }),
+            )
+            .route(
+                "/echoes",
+                post(|headers: axum::http::HeaderMap, body: String| async move {
+                    let said = format!(
+                        "{} {body} plain: the/code+1 the+secret:1",
+                        headers["authorization"].to_str().unwrap()
+                    );
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid_grant", "error_description": said})),
+                    )
+                }),
+            )
+            .route(
+                "/grants",
+                post(|| async { Json(json!({"id_token": "header.claims.signature"})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+        let redeem = |path: &str| {
+            let url = reqwest::Url::parse(&format!("{base}{path}")).unwrap();
+            let c = super::Config {
+                secret: Some("the+secret:1".into()),
+                ..config()
+            };
+            async move { super::redeem(&c, url, "the/code+1", "the-verifier-1").await }
+        };
+
+        let Err(refused) = redeem("/refuses").await else {
+            panic!("a 401 from the token endpoint was accepted");
+        };
+        assert_eq!(
+            (refused.code, refused.reason.as_str()),
+            (
+                "denied",
+                "token endpoint: status 401 Unauthorized: invalid_client: AADSTS7000218: The request body must contain the following parameter: 'client_assertion' or 'client_secret'. Trace ID: 11111111-2222-3333-4444-555555555555 Timestamp: 2026-12-09 10:00:00Z"
+            )
+        );
+
+        // An identity provider that repeats the request, as sent or decoded, gets none of its secrets into the log
+        let Err(echoed) = redeem("/echoes").await else {
+            panic!("a 400 from the token endpoint was accepted");
+        };
+        assert_eq!(
+            echoed.reason,
+            "token endpoint: status 400 Bad Request: invalid_grant: Basic [redacted] grant_type=authorization_code&code=[redacted]&redirect_uri=https%3A%2F%2Futopia.example.test%2Fapi%2Fv1%2Fauth%2Foidc%2Fcallback&client_id=utopia-test&code_verifier=[redacted] plain: [redacted] [redacted]"
+        );
+
+        let Ok(tokens) = redeem("/grants").await else {
+            panic!("a 200 from the token endpoint was refused");
+        };
+        assert_eq!(tokens["id_token"], "header.claims.signature");
+        server.abort();
+    }
+
+    #[test]
+    fn what_the_identity_provider_said_is_one_line_of_at_most_300_characters() {
+        use serde_json::json;
+        // A line break, an escape sequence, a Unicode line separator and a direction override: none reaches the log
+        let forged = super::provider_reason(
+            &json!({
+                "error": "invalid_grant\n2026-12-09T10:00:00Z  WARN single sign-on rejected",
+                "error_description": "  first\r\n\tsecond\u{1b}[31m\u{2028}third\u{202e}fourth  ",
+            }),
+            &[],
+        );
+        assert_eq!(
+            forged.as_deref(),
+            Some("invalid_grant 2026-12-09T10:00:00Z WARN single sign-on rejected: first second [31m third fourth")
+        );
+
+        let long = super::provider_reason(
+            &json!({"error": "invalid_request", "error_description": "名".repeat(1000)}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            long,
+            format!(
+                "invalid_request: {}...",
+                "名".repeat(300 - "invalid_request: ".len())
+            )
+        );
+
+        assert_eq!(
+            [
+                json!({"error": "invalid_client"}),
+                json!({"error_description": "only a description"}),
+                json!({"error": " \n ", "error_description": "an empty code is left out"}),
+            ]
+            .map(|body| super::provider_reason(&body, &[])),
+            [
+                Some("invalid_client".to_string()),
+                Some("only a description".into()),
+                Some("an empty code is left out".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_an_oauth_error_names_the_status_alone() {
+        let refused = |body: Vec<u8>| async move {
+            let response = axum::http::Response::builder()
+                .status(401)
+                .body(body)
+                .unwrap();
+            super::read_token_response(reqwest::Response::from(response), &[]).await
+        };
+        let mut oversized = br#"{"error":"invalid_client","error_description":""#.to_vec();
+        oversized.extend(vec![b'a'; super::TOKEN_LIMIT]);
+        oversized.extend(br#""}"#);
+        for body in [
+            b"<html><body>Unauthorized</body></html>".to_vec(),
+            Vec::new(),
+            br#"{"message":"no","client_secret":"not-quoted"}"#.to_vec(),
+            br#"{"error":{"code":"invalid_client"},"error_description":7}"#.to_vec(),
+            br#"{"error":"","error_description":"\r\n"}"#.to_vec(),
+            br#"["invalid_client"]"#.to_vec(),
+            oversized,
+        ] {
+            let shown = String::from_utf8_lossy(&body[..body.len().min(60)]).into_owned();
+            assert_eq!(
+                refused(body).await,
+                Err("status 401 Unauthorized".to_string()),
+                "{shown}"
+            );
+        }
     }
 
     #[tokio::test]
