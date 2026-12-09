@@ -1,8 +1,11 @@
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use utopia_core::models::Role;
+use std::collections::HashSet;
+use utopia_core::models::{EntityNeighbour, FactDirection, Role};
 use utopia_core::AppError;
 use uuid::Uuid;
 
@@ -18,6 +21,10 @@ mod time_tests;
 #[cfg(test)]
 #[path = "graph_routes_pool_tests.rs"]
 mod pool_tests;
+
+#[cfg(test)]
+#[path = "graph_routes_neighbours_tests.rs"]
+mod neighbours_tests;
 
 pub(super) async fn require_kb(
     state: &AppState,
@@ -226,6 +233,61 @@ pub async fn entity_detail(
         "entity": entity, "facts": facts, "names": names,
         "derived": derived, "blocked": blocked, "same_name": same_name,
     })))
+}
+
+/// The most entity ids one neighbours read may ask for (RC-043).
+pub const NEIGHBOUR_ENTITY_IDS_LIMIT: usize = 200;
+
+#[derive(Deserialize)]
+pub struct NeighboursBody {
+    pub entity_ids: Vec<Uuid>,
+    pub predicate: String,
+    pub direction: FactDirection,
+}
+
+/// The answer of a neighbours read (RC-043).
+#[derive(Serialize)]
+struct NeighboursAnswer {
+    neighbours: Vec<EntityNeighbour>,
+}
+
+/// The neighbours of up to 200 entities over one predicate, in one direction (RC-043).
+///
+/// For each asked entity it answers the id and name of the other entity of the facts the entity detail lists now with this
+/// `predicate_key` and `direction`, once per other entity. It reads no evidence lists, qualifiers, names or derived facts. The
+/// same reader rule as the detail, and one query on the interactive pool. An entity the base does not hold has no row.
+pub async fn entity_neighbours(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path(kb_id): Path<Uuid>,
+    Json(body): Json<NeighboursBody>,
+) -> ApiResult<Response> {
+    require_reader_kb(&state, &reader, kb_id).await?;
+    if body.entity_ids.len() > NEIGHBOUR_ENTITY_IDS_LIMIT {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("At most {NEIGHBOUR_ENTITY_IDS_LIMIT} entity ids per request"),
+                "code": "too_many_entity_ids",
+            })),
+        )
+            .into_response());
+    }
+    let mut seen = HashSet::new();
+    let entity_ids: Vec<Uuid> = body
+        .entity_ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let neighbours = utopia_store::graph::entity_neighbours(
+        &state.interactive_pool,
+        kb_id,
+        &entity_ids,
+        &body.predicate,
+        body.direction,
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(NeighboursAnswer { neighbours })).into_response())
 }
 
 #[derive(Deserialize)]
