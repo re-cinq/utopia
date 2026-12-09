@@ -72,11 +72,13 @@ pub async fn remember_entity(
     Ok(())
 }
 
-/// The most recent chunk in the same document (`$1`, other than chunk `$2`) that was superseded,
-/// extracted, and had statements recorded: the previous version carried over. The callers read it and
+/// The most recent chunk in the same document (`$1`, other than chunk `$2`) at chunk `$2`'s position (`seq`) that was superseded,
+/// extracted, and had statements recorded: the previous version carried over. A pushed item is one chunk at position 0
+/// (`pipeline`); pairing by position keeps a document of several chunks from carrying one chunk's memo into every other (RC-048). The callers read it and
 /// its memo in one statement, so a [`forget_older`] committing in between cannot empty what they read.
 const PREVIOUS_CHUNK_SQL: &str = "SELECT c.id FROM chunks c
      WHERE c.document_id = $1 AND c.id <> $2
+       AND c.seq = (SELECT n.seq FROM chunks n WHERE n.id = $2)
        AND c.superseded_at IS NOT NULL AND c.extracted_at IS NOT NULL
        AND EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = c.id)
      ORDER BY c.superseded_at DESC LIMIT 1";
@@ -162,48 +164,6 @@ pub async fn carry_over(
     chunk_id: Uuid,
     keys: &[String],
 ) -> AppResult<HashMap<usize, Uuid>> {
-    Ok(carry_over_counted(pool, document_id, chunk_id, keys)
-        .await?
-        .statements)
-}
-
-/// What [`carry_over_counted`] carried over, and what the document's earlier versions remembered (RC-048)
-#[derive(Debug, Default)]
-pub struct CarriedOver {
-    /// Original position in the new chunk → the fact carried onto it
-    pub statements: HashMap<usize, Uuid>,
-    /// The facts the memos of the document's superseded chunks still hold, live or not; empty without a previous version
-    pub earlier: Vec<Uuid>,
-}
-
-impl CarriedOver {
-    /// Whether this re-push carried over every fact any earlier version of the document still remembers (RC-048). Then no
-    /// statement of those versions can be resting only on a superseded chunk: each moved onto the new chunk. A remembered fact
-    /// that is no longer live (a person rejected it, a close or a merge voided and rewrote it) is never carried, so the close
-    /// runs and looks for what may have taken its place
-    pub fn dropped_nothing(&self) -> bool {
-        let carried: HashSet<&Uuid> = self.statements.values().collect();
-        !self.earlier.is_empty() && self.earlier.iter().all(|f| carried.contains(f))
-    }
-}
-
-/// The distinct facts the memos of document `$1`'s superseded chunks hold, other than chunk `$2`'s. Read through the
-/// document's chunks (`chunks_document_idx`) and each chunk's memo (its primary key); only the versions [`forget_older`]
-/// has not reached yet still have one, so this is the previous version's statements and, until the re-push after it,
-/// the version before. The chunks are read first, on their own: joined in one step, the planner may weigh a memo of a
-/// few hundred rows per chunk against a parallel scan of every chunk of the base, and pick the scan
-const EARLIER_FACTS_SQL: &str = "WITH older AS MATERIALIZED (
-         SELECT c.id FROM chunks c
-          WHERE c.document_id = $1 AND c.id <> $2 AND c.superseded_at IS NOT NULL)
-     SELECT DISTINCT w.fact_id FROM older JOIN pushed_statement_writes w ON w.chunk_id = older.id";
-
-/// [`carry_over`], also answering the facts the document's earlier versions remember (RC-048)
-pub async fn carry_over_counted(
-    pool: &PgPool,
-    document_id: Uuid,
-    chunk_id: Uuid,
-    keys: &[String],
-) -> AppResult<CarriedOver> {
     let remembered: Vec<(Uuid, String, Uuid)> = sqlx::query_as(&format!(
         "SELECT w.chunk_id, w.key, w.fact_id FROM pushed_statement_writes w
          JOIN facts f ON f.id = w.fact_id
@@ -215,17 +175,7 @@ pub async fn carry_over_counted(
     .fetch_all(pool)
     .await?;
     let Some(&(previous, _, _)) = remembered.first() else {
-        return Ok(CarriedOver::default());
-    };
-    // Read before anything moves or is forgotten: this round's own `forget_older` runs after the carry-over
-    let earlier: Vec<Uuid> = sqlx::query_scalar(EARLIER_FACTS_SQL)
-        .bind(document_id)
-        .bind(chunk_id)
-        .fetch_all(pool)
-        .await?;
-    let counted = |statements| CarriedOver {
-        statements,
-        earlier,
+        return Ok(HashMap::new());
     };
     let mut available: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
     for (_, key, fact_id) in &remembered {
@@ -241,7 +191,7 @@ pub async fn carry_over_counted(
         }
     }
     if reused.is_empty() {
-        return Ok(counted(HashMap::new()));
+        return Ok(HashMap::new());
     }
     // First all of them in one statement (RC-047): the statements nobody holds right now are locked, moved and remembered
     // together, so an item that changed a few lines out of a few hundred costs one round trip here instead of one per statement.
@@ -308,7 +258,36 @@ pub async fn carry_over_counted(
             carried.insert(*raw_index, *fact_id);
         }
     }
-    Ok(counted(carried))
+    Ok(carried)
+}
+
+/// The distinct facts the memos of document `$1`'s superseded chunks hold, live or not. Read through the
+/// document's chunks (`chunks_document_idx`) and each chunk's memo (its primary key); only the versions [`forget_older`]
+/// has not reached yet still have one, so this is the previous version's statements and, until the re-push after it,
+/// the version before. The chunks are read first, on their own: joined in one step, the planner may weigh a memo of a
+/// few hundred rows per chunk against a parallel scan of every chunk of the base, and pick the scan
+const EARLIER_FACTS_SQL: &str = "WITH older AS MATERIALIZED (
+         SELECT c.id FROM chunks c
+          WHERE c.document_id = $1 AND c.superseded_at IS NOT NULL)
+     SELECT DISTINCT w.fact_id FROM older JOIN pushed_statement_writes w ON w.chunk_id = older.id";
+
+/// The facts the memos of the document's earlier versions still hold (RC-048), read once per extraction, before its first carry-over:
+/// that round's own [`forget_older`] runs after each chunk's carry-over and would take the version before the previous one with it
+pub async fn earlier_facts(pool: &PgPool, document_id: Uuid) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(EARLIER_FACTS_SQL)
+        .bind(document_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Whether a re-push dropped nothing (RC-048): every fact its document's earlier versions remember (`earlier`, from [`earlier_facts`])
+/// was carried over by one of the chunks it wrote (`carried`, what [`carry_over`] returned for each). Then no statement of those versions
+/// can be resting only on a superseded chunk: each moved onto a new chunk. A remembered fact that is no longer live (a person rejected
+/// it, a close or a merge voided and rewrote it) is never carried, so the answer is no, and so it is with no earlier version at all.
+/// The chunks are taken together: a statement that moved to another position is carried there or not at all
+pub fn dropped_nothing(earlier: &[Uuid], carried: &[HashMap<usize, Uuid>]) -> bool {
+    let carried: HashSet<&Uuid> = carried.iter().flat_map(HashMap::values).collect();
+    !earlier.is_empty() && earlier.iter().all(|f| carried.contains(f))
 }
 
 /// Whether a later version of chunk `c`'s document is one [`PREVIOUS_CHUNK_SQL`] can return: superseded

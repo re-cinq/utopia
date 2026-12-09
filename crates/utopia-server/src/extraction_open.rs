@@ -1297,8 +1297,13 @@ pub(crate) async fn run_open(
     let mut work = OpenWork::default();
     // Whether this round carried anything over from a previous version: only a re-push may leave `resolve_time` out (RC-047)
     let mut carried_any = false;
-    // Whether every chunk this round carried over all the live statements its previous version had (RC-048); `None` until a chunk is written
-    let mut dropped_nothing: Option<bool> = None;
+    // What the document's earlier versions remember, read once before any chunk carries over, and what each chunk carried (RC-048)
+    let earlier = if pushed && !await_nod {
+        utopia_store::pushed_memo::earlier_facts(pool, document_id).await?
+    } else {
+        Vec::new()
+    };
+    let mut carried_by_chunk: Vec<HashMap<usize, Uuid>> = Vec::new();
 
     // The embedding client for name vectors (0041 decision 3, channel 2). If no embedding model is configured it is None: recall falls back to
     // literal equality, and extraction proceeds as usual
@@ -1403,20 +1408,19 @@ pub(crate) async fn run_open(
         }
         // On re-push, unchanged statements and names are carried over from the previous version (only on the push path, and when not waiting for a person's nod)
         let carried = if pushed && !await_nod {
-            let over = utopia_store::pushed_memo::carry_over_counted(
+            let statements = utopia_store::pushed_memo::carry_over(
                 pool,
                 document_id,
                 chunk.id,
                 &PushedRaw::parse(&chunk.text).statements,
             )
             .await?;
-            dropped_nothing = Some(dropped_nothing.unwrap_or(true) && over.dropped_nothing());
+            carried_by_chunk.push(statements.clone());
             Carried {
-                statements: over.statements,
+                statements,
                 entities: carried_entities,
             }
         } else {
-            dropped_nothing = Some(false);
             Carried::default()
         };
         carried_any |= !carried.statements.is_empty() || carried.entities.from.is_some();
@@ -1571,9 +1575,11 @@ pub(crate) async fn run_open(
         )
         .await?;
         // The entry is the contract (RC-006): the new version has read every chunk, and facts it no longer states are closed here.
-        // A re-push that carried over every live statement of its previous version dropped nothing, so it left nothing to close
+        // A re-push whose chunks carried over every fact its earlier versions remember dropped nothing, so it left nothing to close
         // (RC-048): the close reads the document's every evidence row to find that out, which is most of a re-push's extraction
-        if incomplete.is_none() && dropped_nothing != Some(true) {
+        if incomplete.is_none()
+            && !utopia_store::pushed_memo::dropped_nothing(&earlier, &carried_by_chunk)
+        {
             work.close_ran = true;
             let closing =
                 utopia_store::unconfirmed::close_of_document(pool, kb_id, document_id).await?;
