@@ -624,6 +624,56 @@ fn read_once(cell: &'static HeaderSetting, var: &str) -> Option<reqwest::header:
     .clone()
 }
 
+/// Name the one model endpoint host (`host` or `host:port`, e.g. `aiplatform.googleapis.com`) that is called as the pod's Google
+/// identity. Unset or blank: no endpoint is.
+///
+/// Only a client with no key of its own, for an endpoint on exactly that host, sends the metadata server's token, so the token never
+/// reaches an address typed into a workspace's settings. Process-wide rather than a workspace setting, because the identity belongs
+/// to the deployment. The metadata server is found through `GCE_METADATA_HOST`, as Google's own libraries do, and defaults to
+/// `metadata.google.internal`
+pub const GOOGLE_IDENTITY_FOR_ENV: &str = "UTOPIA_GOOGLE_IDENTITY_FOR";
+
+fn calls_as_google_identity(
+    base_url: &str,
+    api_key: Option<&str>,
+    named_host: Option<&str>,
+) -> bool {
+    let (Some(named_host), None) = (named_host, api_key) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    authority.eq_ignore_ascii_case(named_host)
+}
+
+/// The host [`GOOGLE_IDENTITY_FOR_ENV`] names and the one identity every client shares, read once per process
+fn deployment_google_identity() -> &'static (Option<String>, GoogleIdentity) {
+    static SETTING: std::sync::OnceLock<(Option<String>, GoogleIdentity)> =
+        std::sync::OnceLock::new();
+    SETTING.get_or_init(|| {
+        let set = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let metadata_host =
+            set("GCE_METADATA_HOST").unwrap_or_else(|| "metadata.google.internal".to_string());
+        (
+            set(GOOGLE_IDENTITY_FOR_ENV),
+            GoogleIdentity::at(&format!("http://{metadata_host}")),
+        )
+    })
+}
+
 /// The header [`CHAT_KEY_HEADER_ENV`] names, read once per process
 pub fn chat_key_header() -> Option<reqwest::header::HeaderName> {
     static HEADER: HeaderSetting = std::sync::OnceLock::new();
@@ -825,6 +875,19 @@ impl LlmClient {
         read: Duration,
     ) -> Self {
         Self::build(base_url, api_key, model, (connect, read), chat_key_header())
+            .with_deployment_google_identity()
+    }
+
+    fn with_deployment_google_identity(self) -> Self {
+        let (named_host, identity) = deployment_google_identity();
+        if !calls_as_google_identity(
+            &self.base_url,
+            self.api_key.as_deref(),
+            named_host.as_deref(),
+        ) {
+            return self;
+        }
+        self.with_google_identity(identity.clone())
     }
 
     /// An embedding client with the key header the deployment set for embedding models ([`EMBED_KEY_HEADER_ENV`])
@@ -836,6 +899,7 @@ impl LlmClient {
             (CONNECT_TIMEOUT, READ_TIMEOUT),
             embed_key_header(),
         )
+        .with_deployment_google_identity()
     }
 
     /// Builds the HTTP client once, already with the redirect policy the key header needs: the embedder builds a client per document
