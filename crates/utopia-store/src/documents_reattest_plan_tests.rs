@@ -295,3 +295,33 @@ async fn a_large_base_leaves_the_witness_index_to_an_admin() -> anyhow::Result<(
     assert_eq!(small, Some(true), "the witness index built on a small base");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_valid_witness_index_is_left_alone() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    if !copy_the_evidence_table(&mut tx).await? {
+        return Ok(());
+    }
+    // A good index on a small base: the migration must not drop and build it again on every start
+    sqlx::raw_sql(
+        "CREATE INDEX fact_evidence_witness_idx ON pg_temp.fact_evidence (fact_id, chunk_id)
+            INCLUDE (document_id, doc_version, attested_at)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let oid = "SELECT 'pg_temp.fact_evidence_witness_idx'::regclass::oid::bigint";
+    let before: i64 = sqlx::query_scalar(oid).fetch_one(&mut *tx).await?;
+    let index = run_9025(&mut tx, "SELECT 1").await?;
+    let after: i64 = sqlx::query_scalar(oid).fetch_one(&mut *tx).await?;
+    tx.rollback().await?;
+    assert_eq!(index, Some(true), "the witness index stays valid");
+    assert_eq!(before, after, "the same index, not one built again");
+    Ok(())
+}
