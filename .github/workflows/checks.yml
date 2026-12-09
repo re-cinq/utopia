@@ -231,6 +231,26 @@ jobs:
             echo "Expected CPU request 3, memory request and limit 16Gi, shared_buffers 4GB, effective_cache_size 12GB; got: ${got:-<missing>}"
             exit 1
           fi
+      - name: The internal cluster's pod runs as utopia@re-cinq-internal and reaches the metadata server; by default it has no Google identity
+        run: |
+          internal='["utopia@re-cinq-internal.iam.gserviceaccount.com", "utopia", ["169.254.169.252/32 TCP 988", "169.254.169.254/32 TCP 80"]]'
+          for values in "-f deploy/clusters/internal-cluster.values.yaml" ""; do
+            got=$(helm template utopia deploy/chart -n utopia $values | ruby -ryaml -e '
+              docs = YAML.load_stream(STDIN.read).compact
+              named = ->(kind, name) { docs.find { |d| d["kind"] == kind && d.dig("metadata", "name") == name } }
+              account = named.("ServiceAccount", "utopia")
+              pod = named.("Deployment", "utopia").dig("spec", "template", "spec")
+              metadata = named.("NetworkPolicy", "utopia-egress").dig("spec", "egress").flat_map do |rule|
+                cidrs = (rule["to"] || []).map { |peer| peer.dig("ipBlock", "cidr").to_s }.grep(/\A169\.254\.169\./)
+                cidrs.product(rule["ports"] || []).map { |cidr, port| "#{cidr} #{port["protocol"]} #{port["port"]}" }
+              end
+              p [account&.dig("metadata", "annotations", "iam.gke.io/gcp-service-account"), pod["serviceAccountName"], metadata.sort]')
+            expected=$([ -n "$values" ] && echo "$internal" || echo '[nil, nil, []]')
+            if [ "$got" != "$expected" ]; then
+              echo "Expected [identity, serviceAccountName, metadata egress] $expected with '${values:-the defaults}'; got: ${got:-<missing>}"
+              exit 1
+            fi
+          done
 
   web:
     runs-on: ubuntu-latest

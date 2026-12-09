@@ -15,6 +15,9 @@ spec:
         # One replica on one disk: the node autoscaler must not move it.
         cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     spec:
+      {{- if .Values.googleServiceAccount }}
+      serviceAccountName: utopia
+      {{- end }}
       {{- with .Values.image.pullSecret }}
       imagePullSecrets:
         - name: {{ . }}
@@ -134,3 +137,13 @@ spec:
     - name: http
       port: 80
       targetPort: http
+{{- with .Values.googleServiceAccount }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: utopia
+  labels: { app: utopia }
+  annotations:
+    iam.gke.io/gcp-service-account: {{ . }}
+{{- end }}
