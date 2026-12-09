@@ -581,31 +581,45 @@ pub struct ModelDefaults {
 }
 
 impl ModelDefaults {
-    /// The settings a workspace runs with: its own row where it has one, the defaults where it has none.
+    /// The settings a workspace runs with. Chat and embeddings each fall back to the defaults as a whole group,
+    /// so a key the workspace left behind is never sent to the deployment's endpoint.
     pub fn applied_to(&self, workspace_id: Uuid, own: Option<LlmSettings>) -> Option<LlmSettings> {
-        if own.is_some() {
-            return own;
+        let mut settings = own.unwrap_or_else(|| empty_settings(workspace_id));
+        if !settings.chat_ready() {
+            settings.chat_base_url = self.chat_base_url.clone();
+            settings.chat_model = self.chat_model.clone();
+            settings.chat_api_key = None;
         }
-        Some(LlmSettings {
-            workspace_id,
-            chat_base_url: self.chat_base_url.clone(),
-            chat_api_key: None,
-            chat_model: self.chat_model.clone(),
-            embed_base_url: self.embed_base_url.clone(),
-            embed_api_key: None,
-            embed_model: self.embed_model.clone(),
-            embed_dim: self.embed_dim,
-            updated_at: Utc::now(),
-            ocr_base_url: None,
-            ocr_api_key: None,
-            ocr_backend: None,
-            ocr_provider: "mineru".into(),
-            ocr_model: None,
-            transcribe_base_url: None,
-            transcribe_api_key: None,
-            transcribe_model: None,
-            chat_reasoning_effort: None,
-        })
+        if !settings.embed_ready() {
+            settings.embed_base_url = self.embed_base_url.clone();
+            settings.embed_model = self.embed_model.clone();
+            settings.embed_dim = self.embed_dim;
+            settings.embed_api_key = None;
+        }
+        Some(settings)
+    }
+}
+
+fn empty_settings(workspace_id: Uuid) -> LlmSettings {
+    LlmSettings {
+        workspace_id,
+        chat_base_url: None,
+        chat_api_key: None,
+        chat_model: None,
+        embed_base_url: None,
+        embed_api_key: None,
+        embed_model: None,
+        embed_dim: None,
+        updated_at: Utc::now(),
+        ocr_base_url: None,
+        ocr_api_key: None,
+        ocr_backend: None,
+        ocr_provider: "mineru".into(),
+        ocr_model: None,
+        transcribe_base_url: None,
+        transcribe_api_key: None,
+        transcribe_model: None,
+        chat_reasoning_effort: None,
     }
 }
 
@@ -1867,25 +1881,53 @@ pub struct TokenView {
 
 #[cfg(test)]
 mod model_defaults_tests {
-    use super::ModelDefaults;
+    use super::{LlmSettings, ModelDefaults};
+    use chrono::Utc;
     use uuid::Uuid;
+
+    const CHAT_URL: &str =
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
+    const EMBED_URL: &str = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
+
+    fn vertex_defaults() -> ModelDefaults {
+        ModelDefaults {
+            chat_base_url: Some(CHAT_URL.into()),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: Some(EMBED_URL.into()),
+            embed_model: Some("google/gemini-embedding-001".into()),
+            embed_dim: Some(3072),
+        }
+    }
+
+    fn empty_settings(workspace_id: Uuid) -> LlmSettings {
+        LlmSettings {
+            workspace_id,
+            chat_base_url: None,
+            chat_api_key: None,
+            chat_model: None,
+            embed_base_url: None,
+            embed_api_key: None,
+            embed_model: None,
+            embed_dim: None,
+            updated_at: Utc::now(),
+            ocr_base_url: None,
+            ocr_api_key: None,
+            ocr_backend: None,
+            ocr_provider: "mineru".into(),
+            ocr_model: None,
+            transcribe_base_url: None,
+            transcribe_api_key: None,
+            transcribe_model: None,
+            chat_reasoning_effort: None,
+        }
+    }
 
     #[test]
     fn a_workspace_with_no_settings_runs_with_the_default_gemini_3_flash_and_gemini_embedding_001()
     {
-        let chat_url =
-            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
-        let embed_url = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
-        let defaults = ModelDefaults {
-            chat_base_url: Some(chat_url.into()),
-            chat_model: Some("google/gemini-3-flash-preview".into()),
-            embed_base_url: Some(embed_url.into()),
-            embed_model: Some("google/gemini-embedding-001".into()),
-            embed_dim: Some(3072),
-        };
         let workspace_id = Uuid::new_v4();
 
-        let applied = defaults.applied_to(workspace_id, None).unwrap();
+        let applied = vertex_defaults().applied_to(workspace_id, None).unwrap();
 
         assert_eq!(
             (
@@ -1900,10 +1942,49 @@ mod model_defaults_tests {
             ),
             (
                 workspace_id,
-                Some(chat_url.into()),
+                Some(CHAT_URL.into()),
                 None,
                 Some("google/gemini-3-flash-preview".into()),
-                Some(embed_url.into()),
+                Some(EMBED_URL.into()),
+                None,
+                Some("google/gemini-embedding-001".into()),
+                Some(3072),
+            )
+        );
+    }
+
+    #[test]
+    fn a_workspace_on_its_own_deepseek_flash_keeps_its_key_and_embeds_with_the_default_gemini_embedding_001(
+    ) {
+        let workspace_id = Uuid::new_v4();
+        let own = LlmSettings {
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: Some("sk-own".into()),
+            chat_model: Some("deepseek-flash".into()),
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = vertex_defaults()
+            .applied_to(workspace_id, Some(own))
+            .unwrap();
+
+        assert_eq!(
+            (
+                applied.workspace_id,
+                applied.chat_base_url,
+                applied.chat_api_key,
+                applied.chat_model,
+                applied.embed_base_url,
+                applied.embed_api_key,
+                applied.embed_model,
+                applied.embed_dim,
+            ),
+            (
+                workspace_id,
+                Some("https://api.deepseek.com/v1".into()),
+                Some("sk-own".into()),
+                Some("deepseek-flash".into()),
+                Some(EMBED_URL.into()),
                 None,
                 Some("google/gemini-embedding-001".into()),
                 Some(3072),
