@@ -23,6 +23,18 @@ Not yet run against a real Entra tenant. What the code needs from it:
 
 A person whose token has no `email`, or no true `xms_edov`, is sent back to the login page and gets no account.
 
+## Gemini on Vertex AI without an API key
+
+On GKE the pod can call Vertex AI as a Google service account, so no key is pasted into Utopia ([RC-044](../docs/decisions/re-cinq/RC-044-a-workspace-without-model-settings-runs-on-the-deployments-own.md)). Three things make it work:
+
+- `googleServiceAccount` names the Google service account. The chart annotates the pod's ServiceAccount `utopia` with it and opens egress to the metadata server. The account needs `roles/aiplatform.user`, and the Kubernetes service account `<namespace>/utopia` needs `roles/iam.workloadIdentityUser` on it; for the internal cluster both are in re-cinq/infrastructure, `projects/internal/utopia.tf`.
+- `UTOPIA_GOOGLE_IDENTITY_FOR` under `env` names the one host that is sent the pod's token, `aiplatform.googleapis.com`. Only an endpoint on that host, in a workspace with no key of its own for it, is called this way.
+- `UTOPIA_DEFAULT_CHAT_BASE_URL`, `UTOPIA_DEFAULT_CHAT_MODEL`, `UTOPIA_DEFAULT_EMBED_BASE_URL`, `UTOPIA_DEFAULT_EMBED_MODEL` and `UTOPIA_DEFAULT_EMBED_DIM` under `env` are the models a workspace runs with when it has set none. The chat endpoint is Vertex's OpenAI-compatible one, `https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>/endpoints/openapi`; the embedding endpoint stops at `…/locations/<location>`, because Utopia calls Vertex's own embedding method. Both models are named `publisher/model`, for example `google/gemini-embedding-001`.
+
+A workspace that typed its own endpoint and model keeps them. To move such a workspace to the default, clear its chat and embedding settings on the settings page; the card then says it is using the deployment default. Clear the embedding settings only if the default embedding model and dimensions are the ones its documents were embedded with, or embed its documents again.
+
+To check the identity from the pod: `curl -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email` prints the Google service account.
+
 ## Backups and restore
 
 `database.backup.objectStore` (a barman ObjectStore `configuration`, here GCS) sends a nightly base backup and continuous WAL through the barman-cloud plugin. The cluster's Kubernetes service account `utopia-db` reaches the bucket through Workload Identity; the Google service account and the bucket are defined in re-cinq/infrastructure, `projects/internal/database-backups.tf`.

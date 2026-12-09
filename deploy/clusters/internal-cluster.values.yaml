@@ -53,6 +53,17 @@ env:
   OTEL_EXPORTER_OTLP_ENDPOINT: http://kube-prometheus-stack-prometheus.monitoring:9090/api/v1/otlp
   OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
   OTEL_TRACES_EXPORTER: none
+  # A workspace with no model settings of its own chats and embeds with Gemini on Vertex AI in this
+  # project, called as the pod's Google identity (googleServiceAccount above), so no API key is pasted
+  # into Utopia (RC-044). UTOPIA_GOOGLE_IDENTITY_FOR names the only host that is sent the pod's token;
+  # it must be the host of both endpoints. The embedding model and its 3072 dimensions must match the
+  # vectors a workspace already has before its own settings are cleared.
+  UTOPIA_DEFAULT_CHAT_BASE_URL: https://aiplatform.googleapis.com/v1/projects/re-cinq-internal/locations/global/endpoints/openapi
+  UTOPIA_DEFAULT_CHAT_MODEL: google/gemini-3-flash-preview
+  UTOPIA_DEFAULT_EMBED_BASE_URL: https://aiplatform.googleapis.com/v1/projects/re-cinq-internal/locations/global
+  UTOPIA_DEFAULT_EMBED_DIM: "3072"
+  UTOPIA_DEFAULT_EMBED_MODEL: google/gemini-embedding-001
+  UTOPIA_GOOGLE_IDENTITY_FOR: aiplatform.googleapis.com
 
 database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
