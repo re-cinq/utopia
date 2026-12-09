@@ -113,4 +113,4 @@ ignoring `deferred_since`, so a deferred job absorbs new ones. Nothing is added 
   stay until one runs or the base is deleted.
 - Evidence deleted from a typed row on purpose (a merge retraction deletes what the merge copied)
   is no longer copied back by the next walk; only a new mark brings a copy.
-- Migration 9026: two tables and five triggers.
+- Migration 9026: two tables and six triggers.
