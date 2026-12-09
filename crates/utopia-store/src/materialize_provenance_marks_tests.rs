@@ -1235,3 +1235,48 @@ async fn the_copy_after_a_recompute_copies_its_budget_before_it_yields() -> anyh
     drop_base(&pool, &base).await?;
     run
 }
+
+/// The copy right after a recompute, with its budget used, more rows left and no recompute queued,
+/// reports `More`, and the job's follow-up queues the copy-only continuation.
+#[tokio::test]
+async fn the_copy_after_a_recompute_reports_more_when_no_recompute_is_queued() -> anyhow::Result<()>
+{
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-after-recompute-more", 4).await?;
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        restart_the_walk_with_c1(&pool, &base).await?;
+
+        let copy = copy_rest(
+            &pool,
+            base.kb,
+            1,
+            std::time::Duration::ZERO,
+            CopyRun::AfterRecompute,
+        )
+        .await;
+        assert_eq!(copy, ProvenanceCopy::More);
+        assert_eq!(holding_c1(&pool, &base).await?, 1, "one batch, more left");
+
+        // What the job does with it: queue the copy-only continuation
+        assert_eq!(job_follow_up(copy), CopyFollowUp::QueueContinuation);
+        enqueue_provenance_copy(&pool, base.kb).await?;
+        let queued: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM jobs WHERE kind = 'materialize_typed' AND status = 'queued'
+                AND payload->>'kb_id' = $1",
+        )
+        .bind(base.kb.to_string())
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(queued.len(), 1);
+        assert!(is_provenance_only(&queued[0]));
+        anyhow::Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("the test timed out")));
+    drop_base(&pool, &base).await?;
+    run
+}

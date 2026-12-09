@@ -69,9 +69,9 @@ batch loses nothing: the next copy goes on after the stored `walked_to`.** ([val
 
 **The copy right after a recompute copies for its whole budget before it gives the base to a queued
 recompute; only once its budget is used does it stop for one (`Yielded`) instead of queuing a
-continuation.** A large base nearly always has its next recompute queued, so a copy that yielded at
+continuation. With nothing queued it reports `More`, and the job queues the continuation.** A large base nearly always has its next recompute queued, so a copy that yielded at
 once copied nothing in any round. Now every recompute round copies for about a minute, and a
-waiting recompute still gets the base after at most one budget. ([validated by the_copy_after_a_recompute_copies_its_budget_before_it_yields](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1189))
+waiting recompute still gets the base after at most one budget. ([validated by the_copy_after_a_recompute_copies_its_budget_before_it_yields](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1189), [the_copy_after_a_recompute_reports_more_when_no_recompute_is_queued](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L1242))
 
 RC-019 holds otherwise: the rows a run writes get their copy inside the run, every batch is its own
 transaction, tries the base's lock first and stops (`Busy`) instead of waiting.
