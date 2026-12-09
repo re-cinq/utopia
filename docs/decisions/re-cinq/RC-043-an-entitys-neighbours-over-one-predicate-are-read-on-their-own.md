@@ -19,7 +19,9 @@ What the detail means by those words is kept:
 
 **An entity the base does not hold, or one with no such fact, has no rows; it is not a 404. An id asked twice is answered once, and an empty list answers an empty list.** ([validated by an_unknown_id_has_no_rows_and_a_repeated_id_is_answered_once](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L316))
 
-**More than 200 ids is 400 with `code: too_many_entity_ids`.** ([validated by more_than_200_entity_ids_are_refused_with_400](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L359)) **The ids are counted as sent, so an id asked twice counts twice.** ([validated by an_id_asked_twice_counts_twice_towards_the_limit](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L391))
+**More than 200 ids is 400 with `code: too_many_entity_ids`.** ([validated by more_than_200_entity_ids_are_refused_with_400](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L359))
+
+**The ids are counted as sent, so an id asked twice counts twice.** ([validated by an_id_asked_twice_counts_twice_towards_the_limit](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L391))
 
 **A predicate with a NUL character answers no rows: Postgres text holds no NUL, so no predicate has one, and the query is not run.** ([validated by a_predicate_with_a_nul_character_answers_no_rows](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L420))
 
