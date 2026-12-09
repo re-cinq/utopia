@@ -184,3 +184,21 @@ async fn a_repush_with_a_new_time_word_queues_resolve_time() -> anyhow::Result<(
     );
     f.cleanup().await
 }
+
+#[tokio::test]
+async fn a_repush_whose_carried_time_word_was_not_resolved_queues_resolve_time(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    // The first version's time word is never read: its mention has no reading to carry over
+    let (doc, _) = push_and_extract(&f, &coverage(3, Some("2019-05-01")), "created").await?;
+
+    let (_, work) = push_and_extract(&f, &coverage(4, Some("2019-05-01")), "updated").await?;
+
+    assert_eq!(
+        (work.time_to_resolve, resolve_time_queued(&f, doc).await?),
+        (true, true)
+    );
+    f.cleanup().await
+}

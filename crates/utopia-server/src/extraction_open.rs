@@ -477,9 +477,15 @@ async fn apply_open_extraction(
             .iter()
             .map(|(id, name)| (*id, name.as_str()))
             .collect();
+        // Name evidence is best effort, as it is one at a time: when the bulk move fails (a timeout, a deadlock), it moved nothing,
+        // and every carried name goes the one-at-a-time way below
         let moved =
             utopia_store::names::carry_sources(pool, kb_id, from, chunk.id, &pairs, attested_at)
-                .await?;
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(%document_id, chunk = %chunk.id, error = %e, "moving the carried names in bulk failed, recording them one at a time");
+                    Default::default()
+                });
         // A name whose fact had no row on the previous chunk, or that another transaction held, goes one at a time as before
         for (id, name) in carried_names.iter().filter(|(id, _)| !moved.contains(id)) {
             work.names_recorded += 1;
