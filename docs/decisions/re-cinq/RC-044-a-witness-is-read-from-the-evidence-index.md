@@ -28,11 +28,15 @@ B-tree entry, included columns too, has a size limit, so a long name would fail 
 later insert. The open step picks its row from the index and then reads the name of that one row
 by its key.** (Codex review round 1)
 
-**The migration drops an invalid `fact_evidence_witness_idx`, left by a failed concurrent build,
-before it builds, since `IF NOT EXISTS` would skip it and the planner never uses it. A release that
-carries 9025 waits for an admin to build the index concurrently and check `indisvalid`, since the
-migration runs before Utopia opens its port and the internal cluster replaces its one pod (RE-CINQ.md,
-Releases).** (Codex review round 2)
+**On a base of more than 5 million evidence rows (the planner's count) the migration does not build
+the index: it warns, and an admin builds it concurrently (RE-CINQ.md, Releases). Utopia runs its
+migrations before it opens its port, as a role that cannot raise `temp_file_limit` (4GB), and the
+internal cluster replaces its one pod, so the build would keep Utopia down or fail on the sort.
+Until the admin builds it, the witness reads stay as slow as before.** ([validated by a_large_base_leaves_the_witness_index_to_an_admin](crates/utopia-store/src/documents_reattest_plan_tests.rs#L255))
+
+**An invalid `fact_evidence_witness_idx`, left by a failed concurrent build, is found through the
+table whatever the search path and dropped before the build, since `IF NOT EXISTS` would skip it
+and the planner never uses it.** ([validated by an_invalid_witness_index_is_built_again](crates/utopia-store/src/documents_reattest_plan_tests.rs#L225)) (Codex review rounds 2 and 3)
 
 Both statements are named constants (`OPEN_WITNESS_SQL`, `OWN_WITNESS_SQL`) so the plan test reads
 the statements the task runs. The last step's statement is unchanged; the open step's picks the same

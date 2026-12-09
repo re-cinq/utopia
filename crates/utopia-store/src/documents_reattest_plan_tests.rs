@@ -182,3 +182,101 @@ async fn a_recompute_reads_its_witnesses_without_fetching_evidence_rows() -> any
         .await?;
     Ok(())
 }
+
+/// Makes a temp `fact_evidence`, which the search path finds before the shared one, so its catalog rows can be changed within a
+/// transaction that rolls back. `false` when the test role cannot change the catalog.
+async fn copy_the_evidence_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> anyhow::Result<bool> {
+    let superuser: bool =
+        sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !superuser {
+        eprintln!("skipped: changing the catalog needs a superuser");
+        return Ok(false);
+    }
+    sqlx::raw_sql("CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING DEFAULTS)")
+        .execute(&mut **tx)
+        .await?;
+    Ok(true)
+}
+
+/// Runs migration 9025 after `setup`; whether the copy then has the witness index, and whether it is valid
+async fn run_9025(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    setup: &str,
+) -> anyhow::Result<Option<bool>> {
+    sqlx::raw_sql(setup).execute(&mut **tx).await?;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/9025_a_witness_is_read_from_the_evidence_index.sql"
+    ))
+    .execute(&mut **tx)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE i.indrelid = 'pg_temp.fact_evidence'::regclass AND c.relname = 'fact_evidence_witness_idx'",
+    )
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+#[tokio::test]
+async fn an_invalid_witness_index_is_built_again() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    if !copy_the_evidence_table(&mut tx).await? {
+        return Ok(());
+    }
+    // What a failed `CREATE INDEX CONCURRENTLY` leaves behind
+    let index = run_9025(
+        &mut tx,
+        "CREATE INDEX fact_evidence_witness_idx ON pg_temp.fact_evidence (fact_id, chunk_id)
+            INCLUDE (document_id, doc_version, attested_at);
+         UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'pg_temp.fact_evidence_witness_idx'::regclass",
+    )
+    .await?;
+    tx.rollback().await?;
+    assert_eq!(
+        index,
+        Some(true),
+        "a valid witness index after the migration"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_large_base_leaves_the_witness_index_to_an_admin() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    if !copy_the_evidence_table(&mut tx).await? {
+        return Ok(());
+    }
+    // The internal cluster's count on 2026-12-09
+    let large = run_9025(
+        &mut tx,
+        "UPDATE pg_class SET reltuples = 183000000 WHERE oid = 'pg_temp.fact_evidence'::regclass",
+    )
+    .await?;
+    let small = run_9025(
+        &mut tx,
+        "UPDATE pg_class SET reltuples = 20000 WHERE oid = 'pg_temp.fact_evidence'::regclass",
+    )
+    .await?;
+    tx.rollback().await?;
+    assert_eq!(large, None, "no witness index built on a large base");
+    assert_eq!(small, Some(true), "the witness index built on a small base");
+    Ok(())
+}

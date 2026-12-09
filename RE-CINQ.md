@@ -56,11 +56,18 @@ deploy is a Lore PR followed by `terraform apply`.
 
 Push one tag at a time: GitHub starts no workflow for a push that carries more than three tags.
 
-A release whose migrations build an index on a large table (`fact_evidence`, `facts`, …) waits for
-that index: Utopia runs its migrations before it opens its port, and the internal cluster replaces
-its one pod, so the build would keep Utopia down. Before tagging, an admin builds the index by hand
-with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the migration's definition, and checks that
-`pg_index.indisvalid` is true for it; the migration then changes nothing.
+A migration that indexes a large table (`fact_evidence`, `facts`, …) leaves the build to an admin
+on a large base: Utopia runs its migrations before it opens its port, as a role that cannot raise
+`temp_file_limit`, and the internal cluster replaces its one pod, so the build would keep Utopia down
+or fail. The migration warns and changes nothing (9025 does so above 5 million rows). Before or right
+after the release, an admin, in a superuser session on the database pod:
+
+1. checks free disk: the build needs room for the sort and the index, about twice the table's
+   primary key (`pg_relation_size('fact_evidence_pkey')`), and writes about as much WAL;
+2. runs `SET maintenance_work_mem = '1GB'; SET temp_file_limit = -1;` and then the migration's
+   `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` with the same definition;
+3. checks `SELECT indisvalid FROM pg_index WHERE indexrelid = '<index>'::regclass` is true; a failed
+   build leaves an invalid index: drop it and build again.
 
 ## Migrations
 

@@ -9,26 +9,40 @@
 -- index-only scan in key order. `attested_by` is left out: it is free text of any length, and a B-tree entry,
 -- included columns too, has a size limit; the open step reads it for the one row it picks.
 --
--- Not CONCURRENTLY: same reason as 9013. Utopia runs its migrations before it opens its port, and the
--- internal cluster replaces its one pod (`Recreate`), so on a large base this build would keep Utopia
--- down for its length. Build it by hand first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` (same
--- definition) and check `pg_index.indisvalid` before the release that carries this file; this file
--- then changes nothing (RE-CINQ.md, Releases).
+-- Not CONCURRENTLY: same reason as 9013. Utopia runs its migrations before it opens its port, as a role that cannot raise
+-- `temp_file_limit` (4GB), and the internal cluster replaces its one pod (`Recreate`). So on a large base (over 5 million
+-- evidence rows by the planner's count) this file does not build the index: the build would keep Utopia down, and sorting
+-- that many rows can pass the limit and fail. It warns instead, and an admin builds it by hand as RE-CINQ.md (Releases) says;
+-- until then the witness reads stay as slow as before. On a smaller base it builds the index here.
 --
--- A concurrent build that failed leaves an invalid index, which `IF NOT EXISTS` would skip and the
--- planner never uses: drop it, so the build below makes a usable one.
+-- A concurrent build that failed leaves an invalid index, which `IF NOT EXISTS` would skip and the planner never uses: it is
+-- found through the table, whatever the search path, and dropped first.
 DO $$
+DECLARE
+    tbl regclass := 'fact_evidence'::regclass;
+    stale regclass;
 BEGIN
+    SELECT i.indexrelid::regclass INTO stale
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+     WHERE i.indrelid = tbl AND c.relname = 'fact_evidence_witness_idx' AND NOT i.indisvalid;
+    IF stale IS NOT NULL THEN
+        EXECUTE format('DROP INDEX %s', stale);
+    END IF;
+
     IF EXISTS (SELECT 1 FROM pg_index i
                  JOIN pg_class c ON c.oid = i.indexrelid
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE c.relname = 'fact_evidence_witness_idx'
-                  AND n.nspname = current_schema()
-                  AND NOT i.indisvalid) THEN
-        DROP INDEX fact_evidence_witness_idx;
+                WHERE i.indrelid = tbl AND c.relname = 'fact_evidence_witness_idx') THEN
+        RETURN;
     END IF;
+
+    IF (SELECT reltuples FROM pg_class WHERE oid = tbl) > 5000000 THEN
+        RAISE WARNING 'fact_evidence_witness_idx is not built on a base this large: build it by hand with '
+                      'CREATE INDEX CONCURRENTLY (RE-CINQ.md, Releases)';
+        RETURN;
+    END IF;
+
+    EXECUTE format('CREATE INDEX fact_evidence_witness_idx ON %s (fact_id, chunk_id) '
+                   'INCLUDE (document_id, doc_version, attested_at)', tbl);
 END
 $$;
-
-CREATE INDEX IF NOT EXISTS fact_evidence_witness_idx
-    ON fact_evidence (fact_id, chunk_id) INCLUDE (document_id, doc_version, attested_at);

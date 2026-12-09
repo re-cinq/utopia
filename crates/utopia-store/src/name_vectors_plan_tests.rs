@@ -301,12 +301,27 @@ async fn the_evidence_of_a_chunk_is_found_by_an_index() -> anyhow::Result<()> {
     sqlx::query("SET LOCAL enable_seqscan = off")
         .execute(&mut *tx)
         .await?;
-    // `fact_evidence_witness_idx` (9025) holds `chunk_id` second and `fact_id` first: on a near-empty test table, reading all of it
-    // costs less than a lookup by chunk, which it never does on a real base. Dropped within this transaction, so the plan compares
-    // the indexes that lead with `chunk_id`; the rollback restores it
-    sqlx::query("DROP INDEX IF EXISTS fact_evidence_witness_idx")
+    // A temp copy of the table with the indexes the migrations made and its own rows: on the near-empty shared table, reading all
+    // of `fact_evidence_witness_idx` (9025, `chunk_id` second) costs less than a lookup by chunk, which it never does on a real base
+    sqlx::raw_sql("CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING DEFAULTS)")
         .execute(&mut *tx)
         .await?;
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT replace(indexdef, ' ON public.fact_evidence ', ' ON pg_temp.fact_evidence ')
+           FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'fact_evidence'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for index in &indexes {
+        sqlx::raw_sql(index).execute(&mut *tx).await?;
+    }
+    sqlx::raw_sql(
+        "INSERT INTO pg_temp.fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
+         SELECT gen_random_uuid(), gen_random_uuid(), 'q', gen_random_uuid(), 1 FROM generate_series(1, 20000);
+         ANALYZE pg_temp.fact_evidence",
+    )
+    .execute(&mut *tx)
+    .await?;
     let plan: Vec<String> =
         sqlx::query_scalar("EXPLAIN SELECT fact_id FROM fact_evidence WHERE chunk_id = $1")
             .bind(Uuid::now_v7())
