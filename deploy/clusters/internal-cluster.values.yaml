@@ -54,7 +54,13 @@ env:
 database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
   image: ghcr.io/cloudnative-pg/postgresql:16-bookworm
-  size: 160Gi
+  # 160Gi was 73% full on 2026-12-09 (114 GiB used, WAL on the same volume). The witness index of RC-044
+  # (migration 9025) is built by hand with CREATE INDEX CONCURRENTLY: about 20 GiB that stay, as much
+  # again in sort files while it builds, and its WAL. At 160Gi that build would pass the 80% and 95%
+  # alerts and come within a few GiB of a full volume, which stops the database (it filled on
+  # 2026-11-30). At 250Gi it peaks near 70% and leaves room for the evidence the uploads keep adding.
+  # standard-rwo grows in place and CNPG resizes the volume online (resizeInUseVolumes); a disk never shrinks.
+  size: 250Gi
   # On 2026-12-01 the chunk vector index (1.1 GB) was 77.5% cache hits next to a 12 GB chunks table,
   # and searches arriving together waited on the same page reads (BufferIO) for 4 to 29 s while the
   # container sat at 7.6 of its 8 GiB. Twice the memory, a quarter of it for shared buffers and the
