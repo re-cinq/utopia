@@ -281,3 +281,55 @@ async fn moving_evidence_with_nothing_on_the_previous_chunk_writes_one_plain_row
         .await?;
     run
 }
+
+#[tokio::test]
+async fn a_move_onto_a_chunk_that_already_has_the_row_keeps_the_witness() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, doc, old, new, ada, port, _) = a_pushed_document(&pool, "move-conflict").await?;
+    let [statement, name] = std::array::from_fn(|_| Uuid::now_v7());
+    let witnessed: DateTime<Utc> = "2026-12-01T10:00:00Z".parse()?;
+    let run = async {
+        // Both facts already have a row on the new chunk, with no witness (a materialization or an interrupted attempt wrote it first)
+        sqlx::raw_sql(&format!(
+            "INSERT INTO facts (id,kb_id,subject_id,object_id,layer,phrase,confidence) VALUES
+                  ('{statement}','{kb}','{ada}','{port}','open','is based in',1.0),
+                  ('{name}','{kb}','{ada}','{port}','open','is called',1.0);
+             INSERT INTO fact_evidence (fact_id,chunk_id,document_id,doc_version,attested_at,attested_by) VALUES
+                  ('{statement}','{old}','{doc}',1,'{witnessed}','the push'),
+                  ('{statement}','{new}','{doc}',2,NULL,NULL),
+                  ('{name}','{old}','{doc}',1,'{witnessed}','the push'),
+                  ('{name}','{new}','{doc}',2,NULL,NULL);
+             INSERT INTO pushed_statement_writes (chunk_id,ord,key,fact_id)
+                  VALUES ('{old}',0,'k','{statement}');"
+        ))
+        .execute(&pool)
+        .await?;
+
+        utopia_store::pushed_memo::carry_over(&pool, doc, new, &["k".to_string()]).await?;
+        utopia_store::graph::move_evidence(&pool, name, old, new, Some("Ada"), None).await?;
+
+        for fact in [statement, name] {
+            let rows: Vec<(Uuid, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+                "SELECT chunk_id, attested_at, attested_by FROM fact_evidence WHERE fact_id = $1",
+            )
+            .bind(fact)
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                rows,
+                vec![(new, Some(witnessed), Some("the push".into()))],
+                "one row, on the new chunk, with the witness of the row that moved"
+            );
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    run
+}

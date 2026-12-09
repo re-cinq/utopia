@@ -253,6 +253,16 @@ impl Fixture {
     }
 
     pub(super) async fn cleanup(self) -> anyhow::Result<()> {
+        // The jobs a push queued outlive the base they name: left queued, they sit in front of the job a later worker test
+        // waits for in the same database, and it runs out of time
+        sqlx::query(
+            "DELETE FROM jobs WHERE status = 'queued'
+                AND (payload->>'kb_id' = $1::text
+                     OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $1))",
+        )
+        .bind(self.kb)
+        .execute(&self.pool)
+        .await?;
         sqlx::query("DELETE FROM organizations WHERE id = $1")
             .bind(self.org)
             .execute(&self.pool)

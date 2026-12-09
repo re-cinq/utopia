@@ -145,7 +145,8 @@ pub async fn carry_over(
     for (raw_index, key, fact_id) in &reused {
         let reused_it: bool = sqlx::query_scalar(
             // A move is a delete on the previous chunk and an insert on the new one in one statement: an insert that finds the row already
-            // there (an interrupted attempt, or a materialization that copied it first) keeps that row, and the old one goes either way.
+            // there (an interrupted attempt, or a materialization that copied it first) keeps that row and takes the old one's witness if it has none,
+            // and the old one goes either way.
             // The rows of the typed rows that follow the statement are their copies of its rows ([`crate::materialize`]), so they move with them
             "WITH live AS (
                  SELECT id FROM facts WHERE id = $3 AND invalidated_at IS NULL FOR SHARE
@@ -166,7 +167,10 @@ pub async fn carry_over(
                  SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id,
                         c.doc_version, fe.quote_start, fe.quote_end, fe.attested_at, fe.attested_by
                    FROM old_evidence fe JOIN chunks c ON c.id = $1
-                 ON CONFLICT (fact_id, chunk_id) DO NOTHING
+                 ON CONFLICT (fact_id, chunk_id) DO UPDATE
+                   SET attested_by = CASE WHEN fact_evidence.attested_at IS NULL THEN EXCLUDED.attested_by
+                                          ELSE fact_evidence.attested_by END,
+                       attested_at = COALESCE(fact_evidence.attested_at, EXCLUDED.attested_at)
              ), old_roles AS (
                  DELETE FROM statement_qualifiers q USING following
                   WHERE q.fact_id = following.fact_id AND q.chunk_id = $2

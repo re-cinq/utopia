@@ -1350,7 +1350,8 @@ async fn write_evidence(
             None => break,
         }
     }
-    // A moved row leaves `moved_from` and lands here with the witness it had; with nothing to move (`$7` empty, or no row there) this is a plain write
+    // A moved row leaves `moved_from` and lands here with the witness it had, also when a row is here already and has none; with nothing to move
+    // (`$7` empty, or no row there) this is a plain write
     sqlx::query(
         "WITH moved AS (
              DELETE FROM fact_evidence WHERE fact_id = $1 AND chunk_id = $7
@@ -1364,7 +1365,10 @@ async fn write_evidence(
          ON CONFLICT (fact_id, chunk_id) DO UPDATE
            SET proposed_predicate = COALESCE(fact_evidence.proposed_predicate, EXCLUDED.proposed_predicate),
                quote_start = COALESCE(fact_evidence.quote_start, EXCLUDED.quote_start),
-               quote_end = COALESCE(fact_evidence.quote_end, EXCLUDED.quote_end)",
+               quote_end = COALESCE(fact_evidence.quote_end, EXCLUDED.quote_end),
+               attested_by = CASE WHEN fact_evidence.attested_at IS NULL THEN EXCLUDED.attested_by
+                                  ELSE fact_evidence.attested_by END,
+               attested_at = COALESCE(fact_evidence.attested_at, EXCLUDED.attested_at)",
     )
     .bind(target)
     .bind(chunk_id)
