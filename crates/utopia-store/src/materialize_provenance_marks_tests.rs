@@ -9,6 +9,7 @@ use uuid::Uuid;
 /// statement has a typed row that holds its evidence, and the base has had its full walk.
 struct Base {
     org: Uuid,
+    ws: Uuid,
     kb: Uuid,
     doc: Uuid,
     chunks: [Uuid; 3],
@@ -65,6 +66,7 @@ async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base>
     assert_eq!(pairs.len(), persons, "one typed row per statement");
     Ok(Base {
         org,
+        ws,
         kb,
         doc,
         chunks,
@@ -561,6 +563,64 @@ async fn a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches(
             before = copied;
         }
         assert_eq!(before, 5);
+        anyhow::Ok(())
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// Rows of the provenance marks and walk of a base.
+async fn provenance_rows(pool: &PgPool, kb: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM provenance_marks WHERE kb_id = $1)
+              + (SELECT count(*) FROM typed_provenance_walks WHERE kb_id = $1)",
+    )
+    .bind(kb)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// A base that goes with its workspace's cascade, not through `kbs::delete`, leaves no mark and
+/// no walk behind: the trigger on `knowledge_bases` deletes them for every deleted base.
+#[tokio::test]
+async fn a_base_deleted_with_its_workspace_leaves_no_marks_or_walk() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-workspace", 1).await?;
+    let run = async {
+        let [_, c1, _] = base.chunks;
+        let (says, _) = base.pairs[0];
+        add_evidence(&pool, &base, says, c1).await?;
+        assert!(
+            provenance_rows(&pool, base.kb).await? >= 2,
+            "a mark and a walk"
+        );
+
+        crate::workspaces::delete(&pool, base.ws).await?;
+        assert_eq!(provenance_rows(&pool, base.kb).await?, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// A copy for a base that was deleted (between two batches, or before a queued job started) writes
+/// no walk for it and copies nothing.
+#[tokio::test]
+async fn a_copy_for_a_deleted_base_writes_no_walk() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-gone", 1).await?;
+    let run = async {
+        crate::kbs::delete(&pool, base.kb).await?;
+        assert_eq!(copy_provenance(&pool, base.kb, 2_000).await?, Some(0));
+        assert_eq!(provenance_rows(&pool, base.kb).await?, 0);
         anyhow::Ok(())
     }
     .await;

@@ -213,23 +213,12 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
             "The default knowledge base cannot be deleted.",
         ));
     }
-    let mut tx = pool.begin().await?;
     let res = sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
-    // The provenance copy's marks and walk have no foreign key to the base (RC-045, migration 9026:
-    // one would lock the base row after the fact, the reverse of this delete's order), so they are
-    // deleted here, after the cascade has waited for every writer still holding one of its facts.
-    for sql in [
-        "DELETE FROM provenance_marks WHERE kb_id = $1",
-        "DELETE FROM typed_provenance_walks WHERE kb_id = $1",
-    ] {
-        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
     Ok(())
 }

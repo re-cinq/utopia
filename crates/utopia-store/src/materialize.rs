@@ -537,8 +537,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
 {
-    if let Some(copied) = walk_batch(tx, kb_id, batch).await? {
-        return Ok(Some(copied));
+    match walk_batch(tx, kb_id, batch).await? {
+        Walk::Batch(copied) => return Ok(Some(copied)),
+        Walk::BaseGone => return Ok(None),
+        Walk::Finished => {}
     }
     let marks: Vec<(i64, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT seq, statement_id, copied_to FROM provenance_marks
@@ -649,9 +651,20 @@ where
     Ok(Some(copied))
 }
 
+/// What one call of [`walk_batch`] did.
+enum Walk {
+    /// A batch of the walk ran (0 rows for the batch that recorded the walk as finished)
+    Batch(u64),
+    /// The base has finished its walk: the marks take over
+    Finished,
+    /// The base no longer exists: nothing to copy, and nothing written
+    BaseGone,
+}
+
 /// One batch of the base's full walk, while the base has not finished one since the marks exist
 /// (RC-045): the next `batch` live typed rows by id after where the last committed batch stopped.
-/// `None` once the walk is finished, so the marks take over.
+/// [`Walk::Finished`] once the walk is finished, so the marks take over, and [`Walk::BaseGone`]
+/// without writing anything when the base no longer exists.
 ///
 /// A base starts its walk with its first copy. Marks written before or during the walk stay: the
 /// copy reads them once the walk is finished, as any other marks, a batch per transaction (rows a
@@ -661,7 +674,7 @@ async fn walk_batch(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
     batch: i64,
-) -> AppResult<Option<u64>> {
+) -> AppResult<Walk> {
     let walk: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT walked_to, completed_at IS NOT NULL FROM typed_provenance_walks WHERE kb_id = $1",
     )
@@ -670,15 +683,24 @@ async fn walk_batch(
     .fetch_optional(&mut **tx)
     .await?;
     let after = match walk {
-        Some((_, true)) => return Ok(None),
+        Some((_, true)) => return Ok(Walk::Finished),
         Some((walked_to, false)) => walked_to,
         None => {
-            sqlx::query("INSERT INTO typed_provenance_walks (kb_id, walked_to) VALUES ($1, $2)")
-                .persistent(false)
-                .bind(kb_id)
-                .bind(Uuid::nil())
-                .execute(&mut **tx)
-                .await?;
+            // Only for a base that exists, holding its row until this batch commits, so a base deleted
+            // meanwhile (between two batches, or before a queued job started) gets no walk again
+            let started = sqlx::query(
+                "INSERT INTO typed_provenance_walks (kb_id, walked_to)
+                 SELECT id, $2 FROM knowledge_bases WHERE id = $1 FOR KEY SHARE",
+            )
+            .persistent(false)
+            .bind(kb_id)
+            .bind(Uuid::nil())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if started == 0 {
+                return Ok(Walk::BaseGone);
+            }
             Uuid::nil()
         }
     };
@@ -703,7 +725,7 @@ async fn walk_batch(
             .bind(kb_id)
             .execute(&mut **tx)
             .await?;
-        return Ok(Some(0));
+        return Ok(Walk::Batch(0));
     };
     let copied = copy_batch(tx, &rows).await?;
     sqlx::query("UPDATE typed_provenance_walks SET walked_to = $2 WHERE kb_id = $1")
@@ -712,7 +734,7 @@ async fn walk_batch(
         .bind(last)
         .execute(&mut **tx)
         .await?;
-    Ok(Some(copied))
+    Ok(Walk::Batch(copied))
 }
 
 /// One batch of [`copy_provenance`]: the given typed rows, each checked again to be live, and

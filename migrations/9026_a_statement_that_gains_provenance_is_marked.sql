@@ -26,7 +26,10 @@
 -- to `knowledge_bases`: a mark is written after the writer's insert has locked its fact, and the
 -- key-share lock that a foreign key would then take on the base row is the reverse of the order in
 -- which deleting a base locks them (the base row first, then the facts its cascade deletes), so the
--- two could deadlock. `kbs::delete` deletes both tables' rows of the base itself.
+-- two could deadlock. A statement-level trigger on `knowledge_bases` deletes both tables' rows of
+-- every deleted base instead, however the base goes (its own delete, or a workspace's or an
+-- organization's cascade): it runs after the delete's cascade has removed the base's facts, so no
+-- writer still holds one of them.
 CREATE TABLE IF NOT EXISTS provenance_marks (
     kb_id        UUID NOT NULL,
     seq          BIGINT GENERATED ALWAYS AS IDENTITY,
@@ -118,3 +121,19 @@ CREATE TRIGGER facts_revived_mark_their_sources
     FOR EACH ROW
     WHEN (OLD.invalidated_at IS NOT NULL AND NEW.invalidated_at IS NULL AND NEW.layer = 'typed')
     EXECUTE FUNCTION public.mark_sources_of_a_revived_row();
+
+-- A base was deleted: delete its marks and its walk (see above for why there is no foreign key).
+CREATE OR REPLACE FUNCTION public.forget_provenance_of_deleted_bases() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    DELETE FROM public.provenance_marks m USING old_rows o WHERE m.kb_id = o.id;
+    DELETE FROM public.typed_provenance_walks w USING old_rows o WHERE w.kb_id = o.id;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS knowledge_bases_forget_their_provenance ON public.knowledge_bases;
+CREATE TRIGGER knowledge_bases_forget_their_provenance
+    AFTER DELETE ON public.knowledge_bases
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION public.forget_provenance_of_deleted_bases();
