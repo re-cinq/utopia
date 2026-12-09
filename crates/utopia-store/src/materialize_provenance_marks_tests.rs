@@ -76,6 +76,8 @@ async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
     sqlx::raw_sql(&format!(
         "DELETE FROM jobs WHERE payload->>'kb_id' = '{kb}';
          DELETE FROM knowledge_bases WHERE id = '{kb}';
+         DELETE FROM provenance_marks WHERE kb_id = '{kb}';
+         DELETE FROM typed_provenance_walks WHERE kb_id = '{kb}';
          DELETE FROM organizations WHERE id = '{org}';",
         kb = base.kb,
         org = base.org
@@ -182,6 +184,11 @@ async fn an_untouched_typed_row_is_not_read_by_the_copy() -> anyhow::Result<()> 
         let [c0, c1, _] = base.chunks;
         let (says, typed) = base.pairs[0];
         add_evidence(&pool, &base, says, c1).await?;
+        // A fresh database has no statistics on these tables yet; without any, the planner joined
+        // the one followed row by reading all of `facts`
+        sqlx::query("ANALYZE facts, typed_fact_sources, implied_fact_sources, fact_evidence")
+            .execute(&pool)
+            .await?;
 
         let mut tx = pool.begin().await?;
         // The plan a large base gets: one key lookup per named row. On the small shared test
@@ -273,6 +280,8 @@ async fn a_mark_written_while_a_batch_runs_is_not_lost() -> anyhow::Result<()> {
 /// Rollout: marks exist only from migration 9026 on, so a base that has not finished a full walk
 /// since then walks every typed row once, and gets the evidence its rows lacked from before. A walk
 /// stopped by a busy base goes on from the last row a committed batch covered, not from the start.
+/// The walk leaves the marks written before it for the copy after it; its first batch does not
+/// delete the base's backlog under the base's lock.
 #[tokio::test]
 async fn a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped(
 ) -> anyhow::Result<()> {
@@ -282,9 +291,10 @@ async fn a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped(
     let pool = PgPool::connect(&url).await?;
     let base = seed(&pool, "provenance-marks-walk", 3).await?;
     let run = async {
-        let [c0, _, _] = base.chunks;
+        let [c0, c1, _] = base.chunks;
         let mut typed: Vec<Uuid> = base.pairs.iter().map(|(_, t)| *t).collect();
         typed.sort();
+        let says_second = base.pairs.iter().find(|(_, t)| *t == typed[1]).unwrap().0;
         // The base as it was before the deploy: no walk, no mark, and typed rows without the
         // evidence their statements hold
         sqlx::raw_sql(&format!(
@@ -298,6 +308,8 @@ async fn a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped(
         ))
         .execute(&pool)
         .await?;
+        // A mark written before the walk starts
+        add_evidence(&pool, &base, says_second, c1).await?;
 
         // After its first batch, another run takes the base: the walk stops
         let holder: std::sync::Arc<tokio::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>> =
@@ -307,6 +319,15 @@ async fn a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped(
             async move {
                 let mut guard = holder.lock().await;
                 if guard.is_none() {
+                    let kept: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM provenance_marks
+                                         WHERE kb_id = $1 AND statement_id = $2)",
+                    )
+                    .bind(kb)
+                    .bind(says_second)
+                    .fetch_one(&pool)
+                    .await?;
+                    assert!(kept, "the walk's first batch left the mark written before it");
                     let mut other = pool.begin().await?;
                     sqlx::query(
                         "SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
@@ -339,9 +360,9 @@ async fn a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped(
             .bind(typed[0])
             .execute(&pool)
             .await?;
-        assert_eq!(copy_provenance(&pool, base.kb, 1).await?, Some(2));
+        assert_eq!(copy_provenance(&pool, base.kb, 1).await?, Some(3));
         assert_eq!(evidence_chunks(&pool, typed[0]).await?, Vec::<Uuid>::new());
-        assert_eq!(evidence_chunks(&pool, typed[1]).await?, vec![c0]);
+        assert_eq!(evidence_chunks(&pool, typed[1]).await?, sorted(vec![c0, c1]));
         assert_eq!(evidence_chunks(&pool, typed[2]).await?, vec![c0]);
         let finished: bool = sqlx::query_scalar(
             "SELECT completed_at IS NOT NULL FROM typed_provenance_walks WHERE kb_id = $1",
@@ -350,6 +371,196 @@ async fn a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped(
         .fetch_one(&pool)
         .await?;
         assert!(finished);
+        anyhow::Ok(())
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// A typed row that a copy passed over while it was void (its document deleted after the
+/// recompute) gets the evidence its statement gained once it comes back to life: a document
+/// restore or a merge retraction sets `invalidated_at` back to NULL, and that marks the row's
+/// sources.
+#[tokio::test]
+async fn a_row_that_comes_back_to_life_gets_what_its_statement_gained_meanwhile(
+) -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-revive", 1).await?;
+    let run = async {
+        let [c0, c1, _] = base.chunks;
+        let (says, typed) = base.pairs[0];
+        add_evidence(&pool, &base, says, c1).await?;
+        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+            .bind(typed)
+            .execute(&pool)
+            .await?;
+        // The copy passes the void row over and consumes the statement's mark
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert_eq!(evidence_chunks(&pool, typed).await?, vec![c0]);
+
+        // The same statement as `documents::restore` and the merge retraction run
+        sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = ANY($1)")
+            .bind(vec![typed])
+            .execute(&pool)
+            .await?;
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert_eq!(evidence_chunks(&pool, typed).await?, sorted(vec![c0, c1]));
+        anyhow::Ok(())
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// Deleting a base while a writer adds evidence to one of its facts does not deadlock. The writer
+/// already holds its fact, chunk and document (as the foreign keys of its insert lock them) when
+/// the delete locks the base row and its cascade waits for the writer; the writer's insert then
+/// writes a mark, which must not wait for the base row.
+#[tokio::test]
+async fn deleting_a_base_while_evidence_is_added_does_not_deadlock() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-delete", 1).await?;
+    let run = async {
+        let [_, c1, _] = base.chunks;
+        let (says, _) = base.pairs[0];
+        let mut writer = pool.begin().await?;
+        sqlx::raw_sql(&format!(
+            "SELECT 1 FROM facts WHERE id = '{says}' FOR KEY SHARE;
+             SELECT 1 FROM chunks WHERE id = '{c1}' FOR KEY SHARE;
+             SELECT 1 FROM documents WHERE id = '{doc}' FOR KEY SHARE;",
+            doc = base.doc
+        ))
+        .execute(&mut *writer)
+        .await?;
+
+        let delete = tokio::spawn({
+            let (pool, kb) = (pool.clone(), base.kb);
+            async move { crate::kbs::delete(&pool, kb).await }
+        });
+        // Wait until the delete holds the base row and waits for the writer
+        let mut waiting = false;
+        for _ in 0..100 {
+            waiting = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                 WHERE query LIKE 'DELETE FROM knowledge_bases%'
+                                   AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(waiting, "the delete waits for the writer");
+
+        let written = add_evidence(&mut *writer, &base, says, c1).await;
+        let committed = match written {
+            Ok(()) => writer.commit().await.map_err(anyhow::Error::from),
+            Err(e) => {
+                writer.rollback().await.ok();
+                Err(e)
+            }
+        };
+        let deleted = delete.await?;
+        assert!(committed.is_ok(), "the writer: {committed:?}");
+        assert!(deleted.is_ok(), "the delete: {deleted:?}");
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM provenance_marks WHERE kb_id = $1)
+                  + (SELECT count(*) FROM typed_provenance_walks WHERE kb_id = $1)",
+        )
+        .bind(base.kb)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(left, 0, "the base's marks and walk went with it");
+        anyhow::Ok(())
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// A batch holds at most `batch` typed rows, also when one statement has more followers than that:
+/// its mark is worked off over several transactions and deleted only once every follower was
+/// copied.
+#[tokio::test]
+async fn a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches(
+) -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-bounded", 1).await?;
+    let run = async {
+        let [_, c1, _] = base.chunks;
+        let (says, _) = base.pairs[0];
+        // Four more typed rows follow the same statement
+        sqlx::raw_sql(&format!(
+            "WITH town AS (SELECT type_id FROM entities WHERE kb_id = '{kb}' AND canonical_name = 'Port Ellen'),
+                  places AS (
+                      INSERT INTO entities(id,kb_id,type_id,canonical_name)
+                      SELECT gen_random_uuid(), '{kb}', town.type_id, 'place ' || g
+                        FROM town, generate_series(1, 4) g
+                      RETURNING id),
+                  added AS (
+                      INSERT INTO facts(id,kb_id,subject_id,object_id,predicate_id,layer)
+                      SELECT gen_random_uuid(), '{kb}', s.subject_id, p.id, r.id, 'typed'
+                        FROM places p, facts s, relation_types r
+                       WHERE s.id = '{says}' AND r.kb_id = '{kb}' AND r.key = 'based_in'
+                      RETURNING id)
+             INSERT INTO typed_fact_sources(fact_id, statement_id) SELECT id, '{says}' FROM added;",
+            kb = base.kb
+        ))
+        .execute(&pool)
+        .await?;
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        let followers: Vec<Uuid> =
+            sqlx::query_scalar("SELECT fact_id FROM typed_fact_sources WHERE statement_id = $1")
+                .bind(says)
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(followers.len(), 5);
+
+        add_evidence(&pool, &base, says, c1).await?;
+        // After each committed batch: how many followers hold the new evidence, and whether the
+        // statement's mark is still there
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, bool)>::new()));
+        copy_provenance_between(&pool, base.kb, 2, || {
+            let (pool, seen, followers, kb) =
+                (pool.clone(), seen.clone(), followers.clone(), base.kb);
+            async move {
+                let (copied, marked): (i64, bool) = sqlx::query_as(
+                    "SELECT (SELECT count(*) FROM fact_evidence
+                              WHERE fact_id = ANY($1) AND chunk_id = $2),
+                            EXISTS (SELECT 1 FROM provenance_marks
+                                     WHERE kb_id = $3 AND statement_id = $4)",
+                )
+                .bind(&followers)
+                .bind(c1)
+                .bind(kb)
+                .bind(says)
+                .fetch_one(&pool)
+                .await?;
+                seen.lock().unwrap().push((copied, marked));
+                Ok(())
+            }
+        })
+        .await?;
+        let seen = seen.lock().unwrap().clone();
+        let mut before = 0;
+        for &(copied, marked) in &seen {
+            assert!(copied - before <= 2, "one batch copied {} rows: {seen:?}", copied - before);
+            assert_eq!(marked, copied < 5, "the mark stays until every row is copied: {seen:?}");
+            before = copied;
+        }
+        assert_eq!(before, 5);
         anyhow::Ok(())
     }
     .await;

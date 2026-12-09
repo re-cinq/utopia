@@ -9,25 +9,34 @@
 -- lacks: one row per insert statement and fact, written by the triggers below whenever a fact gains an
 -- evidence row (`fact_evidence`) or a role word (`statement_qualifiers`), and whenever a typed row gains
 -- a source (`typed_fact_sources`, `implied_fact_sources`: the row may lack what that source already
--- had). Every fact is marked, typed rows too: a typed row is the source of the rows a rule implied from
--- it, so a copy onto it marks it and the copy goes on to those rows. The copy reads the oldest marks of
--- a base, copies onto the rows that follow those statements and deletes exactly the marks it read
--- (by `seq`), in one transaction. A mark committed meanwhile is not one it read, so it stays.
+-- had), and whenever a typed row comes back to life (`invalidated_at` set back to NULL by a document
+-- restore or a merge retraction: a copy may have passed it over while it was void). Every fact is
+-- marked, typed rows too: a typed row is the source of the rows a rule implied from it, so a copy
+-- onto it marks it and the copy goes on to those rows. The copy reads the oldest marks of a base,
+-- copies onto the rows that follow those statements and deletes exactly the marks it read (by
+-- `seq`). A mark committed meanwhile is not one it read, so it stays. A mark whose statement has
+-- more followers than one batch takes is worked off over several transactions; `copied_to` is the
+-- last follower id a committed batch covered.
 --
 -- `typed_provenance_walks` says, per base, how far the one full walk has got (`walked_to`, the last
 -- typed row id a committed batch covered) and when it finished. Marks exist only from this migration
 -- on, so a base copies by marks only after one full walk has covered what was missing before.
 --
--- Operational records, not part of the semantic ledger: not exported. Both go with their base.
+-- Operational records, not part of the semantic ledger: not exported. Neither table has a foreign key
+-- to `knowledge_bases`: a mark is written after the writer's insert has locked its fact, and the
+-- key-share lock that a foreign key would then take on the base row is the reverse of the order in
+-- which deleting a base locks them (the base row first, then the facts its cascade deletes), so the
+-- two could deadlock. `kbs::delete` deletes both tables' rows of the base itself.
 CREATE TABLE IF NOT EXISTS provenance_marks (
-    kb_id        UUID NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    kb_id        UUID NOT NULL,
     seq          BIGINT GENERATED ALWAYS AS IDENTITY,
     statement_id UUID NOT NULL,
+    copied_to    UUID,
     PRIMARY KEY (kb_id, seq)
 );
 
 CREATE TABLE IF NOT EXISTS typed_provenance_walks (
-    kb_id        UUID PRIMARY KEY REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+    kb_id        UUID PRIMARY KEY,
     walked_to    UUID NOT NULL,
     completed_at TIMESTAMPTZ
 );
@@ -86,3 +95,26 @@ CREATE TRIGGER implied_fact_sources_mark_their_source
     AFTER INSERT ON public.implied_fact_sources
     REFERENCING NEW TABLE AS new_rows
     FOR EACH STATEMENT EXECUTE FUNCTION public.mark_sources_of_new_links();
+
+-- A typed row came back to life: mark its sources, so the copy reaches it through them. Row-level,
+-- and only for a typed row whose `invalidated_at` goes from a value back to NULL: every other update
+-- of `facts` is filtered out by the `WHEN` clause without calling the function.
+CREATE OR REPLACE FUNCTION public.mark_sources_of_a_revived_row() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    INSERT INTO public.provenance_marks (kb_id, statement_id)
+    SELECT NEW.kb_id, s.statement_id
+      FROM (SELECT statement_id FROM public.typed_fact_sources WHERE fact_id = NEW.id
+             UNION
+            SELECT statement_id FROM public.implied_fact_sources
+             WHERE fact_id = NEW.id AND statement_id IS NOT NULL) s;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS facts_revived_mark_their_sources ON public.facts;
+CREATE TRIGGER facts_revived_mark_their_sources
+    AFTER UPDATE OF invalidated_at ON public.facts
+    FOR EACH ROW
+    WHEN (OLD.invalidated_at IS NOT NULL AND NEW.invalidated_at IS NULL AND NEW.layer = 'typed')
+    EXECUTE FUNCTION public.mark_sources_of_a_revived_row();

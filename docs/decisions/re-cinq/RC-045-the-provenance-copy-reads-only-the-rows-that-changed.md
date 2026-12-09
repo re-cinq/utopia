@@ -16,8 +16,8 @@ The reads land on `fact_evidence` (183 million rows, 21 GB heap), on the same di
 and context search wait on.
 
 A row only needs a copy when one of its source statements gained an evidence row or a role word
-after the row's last copy, or when the row gained a source. Both are inserts, and inserts can be
-recorded as they happen.
+after the row's last copy, when the row gained a source, or when the row comes back to life after a
+copy passed it over while it was void. Each is one write, and can be recorded as it happens.
 
 ## Decision
 
@@ -25,19 +25,33 @@ recorded as they happen.
 source, is marked in `provenance_marks` (migration 9026) by a statement-level trigger, in the
 writer's transaction. After a recompute, the copy reads the oldest marks of the base, a batch at a
 time, and copies only onto the live typed rows that follow the marked statements, through their
-`typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L124), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146))
+`typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L126), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146))
+
+**A typed row whose `invalidated_at` goes back to NULL (a document restore, a merge retraction)
+marks its sources, by a row trigger on `facts` that fires only for that change.** A copy batch passes
+a void row over and still consumes the mark that pointed at it, so without this the row would come
+back without what its statements gained meanwhile. ([validated by a_row_that_comes_back_to_life_gets_what_its_statement_gained_meanwhile](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L386))
 
 **A batch of the copy reads the typed rows that follow its marks and none of the base's other typed
-rows.** ([validated by an_untouched_typed_row_is_not_read_by_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L174))
+rows.** ([validated by an_untouched_typed_row_is_not_read_by_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L176))
 
-**A batch deletes exactly the marks it read, by their sequence value, in the transaction that
+**A batch copies onto at most 2,000 typed rows (RC-019's lock bound): it takes the oldest marks in
+order while the rows that follow their statements fit. When the oldest mark alone has more rows, it
+is worked off over several transactions, 2,000 rows each by id after the mark's `copied_to`, and
+deleted only once every row was copied.** ([validated by a_statement_with_more_rows_than_a_batch_is_copied_over_several_batches](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L494))
+
+**A batch deletes exactly the marks it worked off, by their sequence value, in the transaction that
 copied for them. A mark it did not read stays for the next copy, even one with a lower sequence
-value that commits while the batch runs.** ([validated by a_mark_written_while_a_batch_runs_is_not_lost](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L227))
+value that commits while the batch runs.** ([validated by a_mark_written_while_a_batch_runs_is_not_lost](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L234))
 
 **Marks exist only from migration 9026 on, so a base walks every live typed row once, as RC-019 did,
 before it copies by marks. The walk stores the last row a committed batch covered
 (`typed_provenance_walks`), so a walk stopped by a busy base goes on from there; the batch that finds
-no row left records that the walk is finished.** ([validated by a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L277), [a_typed_row_copies_its_statements_evidence_in_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L8))
+no row left records that the walk is finished. Marks written before or during the walk stay; the
+copy works them off after it, a batch per transaction.** ([validated by a_base_without_a_finished_walk_walks_once_and_goes_on_where_it_stopped](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L286), [a_typed_row_copies_its_statements_evidence_in_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L8))
+
+**Neither table has a foreign key to `knowledge_bases`; `kbs::delete` deletes the base's marks and
+walk in its own transaction, after the cascade.** ([validated by deleting_a_base_while_evidence_is_added_does_not_deadlock](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L424))
 
 RC-019 holds otherwise: the rows a run writes get their copy inside the run, every batch is its own
 transaction, tries the base's lock first and stops (`Busy`) instead of waiting.
@@ -63,8 +77,18 @@ Why these choices:
   statement once per connection, with the size of the first call's transition table; written as
   `IN (SELECT … FROM new_rows)` it was planned as a hash join over all of `facts` and kept that plan
   for every later insert on the connection (seen in the read test).
-- *A walk's first batch deletes the base's marks.* Their evidence was committed before the walk
-  started, so every batch of the walk sees it.
+- *No foreign key to the base.* A writer's evidence insert locks its fact (key share, through
+  `fact_evidence`'s foreign key) before its statement trigger writes the mark. A foreign key on the
+  mark would then take a key-share lock on the base row. Deleting a base locks the base row first and
+  then waits for the facts its cascade deletes: the two orders deadlock. Without the foreign key the
+  mark waits for nothing; `kbs::delete` removes the rows itself after the cascade, which has waited
+  for every writer still holding one of the base's facts. A cascade through another table would
+  still lock the base row from the mark's insert. Rows of a base deleted by hand stay until removed;
+  they match nothing.
+- *A revived row marks its sources* rather than the copy keeping marks whose rows it passed over as
+  void. A row retired for good would keep such a mark forever, and every copy would read it again.
+- *The walk keeps the marks.* Deleting a base's backlog at the walk's start would be one unbounded
+  transaction under the base's lock; the marks are worked off after the walk in bounded batches.
 
 Queued jobs of one base are already one: every caller queues `materialize_typed` through
 `enqueue_unless_queued` or `enqueue_queued_once_tx`, which find a queued twin by payload
@@ -78,10 +102,10 @@ ignoring `deferred_since`, so a deferred job absorbs new ones. Nothing is added 
   interruptions.
 - Every insert statement on `fact_evidence`, `statement_qualifiers`, `typed_fact_sources` and
   `implied_fact_sources` runs one more trigger statement: one key lookup on `facts` per distinct
-  fact inserted and one row in `provenance_marks` (with its key-share check on the base's
-  `knowledge_bases` row). No model call.
+  fact inserted and one row in `provenance_marks`. Updates of `facts` pay only the trigger's `WHEN`
+  test, except a typed row's revival, which marks its sources. No model call.
 - Marks of a base whose recompute never runs (a base without bindings and without pushed documents)
-  stay until one runs or the base is deleted (the marks go with it).
+  stay until one runs or the base is deleted.
 - Evidence deleted from a typed row on purpose (a merge retraction deletes what the merge copied)
   is no longer copied back by the next walk; only a new mark brings a copy.
-- Migration 9026: two tables and four triggers.
+- Migration 9026: two tables and five triggers.
