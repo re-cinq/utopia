@@ -451,3 +451,24 @@ async fn a_failing_copy_insert_reports_its_own_error() -> anyhow::Result<()> {
     })
     .await
 }
+
+/// The recompute runs a copy batch inside its own transaction. A write after the batch in that
+/// transaction is not the copy's own: the batch turned the flag off again, so evidence on a typed
+/// row nothing follows still writes a mark.
+#[tokio::test]
+async fn a_write_after_a_copy_batch_in_the_same_transaction_still_writes_a_mark(
+) -> anyhow::Result<()> {
+    with_base("provenance-followers-after", 1, |pool, base| async move {
+        let [_, c1, c2] = base.chunks;
+        let (says, typed) = base.pairs[0];
+        add_evidence(&pool, &base, says, c2).await?;
+        let mut tx = pool.begin().await?;
+        let copied = copy_batch(&mut tx, &[typed]).await?;
+        add_evidence(&mut *tx, &base, typed, c1).await?;
+        tx.commit().await?;
+        assert!(copied > 0, "the batch copied");
+        assert_eq!(marks_of(&pool, &base, typed).await?, 1);
+        Ok(())
+    })
+    .await
+}
