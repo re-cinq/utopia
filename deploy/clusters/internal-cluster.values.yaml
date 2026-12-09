@@ -7,8 +7,8 @@ hostname: utopia.gcp.re-cinq.com
 
 image:
   repository: ghcr.io/re-cinq/utopia
-  tag: 0.1.0-re.84
-  digest: sha256:dc7b6c816fcd85426e5794d9e53bcf0bea9c7a8bead2d00f3a8526c647bde98f
+  tag: 0.1.0-re.85
+  digest: sha256:1bf8948435f1a0efc6c9bf81fb019ea9255af9ac3d6648e819e5a6e1f7fbedfc
   pullSecret: ghcr-pull-secret
 
 googleDrive:
@@ -54,15 +54,24 @@ env:
 database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
   image: ghcr.io/cloudnative-pg/postgresql:16-bookworm
-  size: 160Gi
+  # 160Gi was 73% full on 2026-12-09 (114 GiB used, WAL on the same volume). The witness index of RC-044
+  # (migration 9025) is built by hand with CREATE INDEX CONCURRENTLY: about 20 GiB that stay, as much
+  # again in sort files while it builds, and its WAL. At 160Gi that build would pass the 80% and 95%
+  # alerts and come within a few GiB of a full volume, which stops the database (it filled on
+  # 2026-11-30). At 250Gi it peaks near 70% and leaves room for the evidence the uploads keep adding.
+  # standard-rwo grows in place and CNPG resizes the volume online (resizeInUseVolumes); a disk never shrinks.
+  size: 250Gi
   # On 2026-12-01 the chunk vector index (1.1 GB) was 77.5% cache hits next to a 12 GB chunks table,
   # and searches arriving together waited on the same page reads (BufferIO) for 4 to 29 s while the
   # container sat at 7.6 of its 8 GiB. Twice the memory, a quarter of it for shared buffers and the
   # rest left to the page cache. Changing either restarts the single instance (about a minute).
-  # Autopilot needs at least 1 vCPU per 6.5 GiB and raises a lower CPU request on its own, so 3 is set here.
+  # Autopilot needs at least 1 vCPU per 6.5 GiB and raises a lower CPU request on its own.
+  # On 2026-12-09 the container sat at 4.1 of its 4 CPUs while a coverage upload's re-pushed documents
+  # waited for hours: the job workers were bound by database CPU. 7 requested and 8 as the limit fit an
+  # ek-standard-8 node (7.91 allocatable); a CPU change also restarts the single instance (about a minute).
   resources:
-    requests: { cpu: "3", memory: 16Gi }
-    limits: { cpu: "4", memory: 16Gi }
+    requests: { cpu: "7", memory: 16Gi }
+    limits: { cpu: "8", memory: 16Gi }
   # On 2026-11-30 one bulk insert into fact_evidence wrote 64 GB of WAL in 40 minutes and filled the
   # volume: 97% of it was full-page images, because a checkpoint came about every 30 seconds
   # (max_wal_size 1GB) and each one makes the next write to a page log the whole page. Fewer
