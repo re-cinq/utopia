@@ -187,3 +187,43 @@ async fn the_cleanup_forgets_only_marks_nothing_follows_a_window_at_a_time() -> 
     })
     .await
 }
+
+/// A typed row that only an implied row follows: its new evidence writes a mark, the cleanup keeps
+/// that mark, and the copy works it off and gives the implied row the evidence.
+#[tokio::test]
+async fn a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied(
+) -> anyhow::Result<()> {
+    with_base("provenance-followers-implied", 1, |pool, base| async move {
+        let [_, c1, _] = base.chunks;
+        let (_, typed) = base.pairs[0];
+        let implied = link_a_new_row(&pool, &base, typed, true).await?;
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert_eq!(
+            marks_of(&pool, &base, typed).await?,
+            0,
+            "the link's mark was worked off"
+        );
+
+        add_evidence(&pool, &base, typed, c1).await?;
+        assert_eq!(
+            marks_of(&pool, &base, typed).await?,
+            1,
+            "an implied follower counts"
+        );
+
+        let mut tx = pool.begin().await?;
+        forget_marks_without_followers(&mut tx, base.kb, 10_000).await?;
+        tx.commit().await?;
+        assert_eq!(
+            marks_of(&pool, &base, typed).await?,
+            1,
+            "the cleanup keeps it"
+        );
+
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert_eq!(marks_of(&pool, &base, typed).await?, 0);
+        assert!(evidence_chunks(&pool, implied).await?.contains(&c1));
+        Ok(())
+    })
+    .await
+}
