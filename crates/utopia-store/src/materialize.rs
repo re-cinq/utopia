@@ -544,6 +544,21 @@ const PROVENANCE_BATCH: i64 = 2_000;
 /// follows (RC-045).
 const MARK_CLEANUP_WINDOW: i64 = 10_000;
 
+/// The statement of [`forget_marks_without_followers`]. Each follower check is a sublink with
+/// `OFFSET 0`, which the planner does not pull up into an anti-join (it drops a constant `LIMIT 1`
+/// from an `EXISTS` and pulls that up): it stays one key lookup per mark on
+/// `typed_fact_sources_statement_idx` / `implied_fact_sources_statement_idx`, and never a hash or
+/// merge join over every base's links.
+pub(crate) const FORGET_MARKS_SQL: &str = "WITH oldest AS (
+         SELECT seq, statement_id FROM provenance_marks
+          WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2)
+     DELETE FROM provenance_marks m USING oldest o
+      WHERE m.kb_id = $1 AND m.seq = o.seq
+        AND NOT EXISTS (SELECT 1 FROM typed_fact_sources s
+                         WHERE s.statement_id = o.statement_id OFFSET 0)
+        AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
+                         WHERE s.statement_id = o.statement_id OFFSET 0)";
+
 /// Deletes, among the base's `window` oldest marks, those whose fact nothing follows (no
 /// `typed_fact_sources` or `implied_fact_sources` row names it): they would be read and deleted
 /// without copying anything. Nothing is lost: the evidence or role word behind such a mark is
@@ -555,22 +570,13 @@ pub(crate) async fn forget_marks_without_followers(
     kb_id: Uuid,
     window: i64,
 ) -> AppResult<u64> {
-    Ok(sqlx::query(
-        "WITH oldest AS (
-             SELECT seq, statement_id FROM provenance_marks
-              WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2)
-         DELETE FROM provenance_marks m USING oldest o
-          WHERE m.kb_id = $1 AND m.seq = o.seq
-            AND NOT EXISTS (SELECT 1 FROM typed_fact_sources s WHERE s.statement_id = o.statement_id)
-            AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
-                             WHERE s.statement_id = o.statement_id)",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .bind(window)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected())
+    Ok(sqlx::query(FORGET_MARKS_SQL)
+        .persistent(false)
+        .bind(kb_id)
+        .bind(window)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
 }
 
 /// Copies the evidence and role words onto the rows this run wrote, inside the recompute's
@@ -756,7 +762,39 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
 {
+    copy_step_paused(tx, kb_id, batch, || async { Ok(()) }, before_consume).await
+}
+
+/// [`copy_step`], calling `after_cleanup` once the batch holds the base row and its cleanup ran (a
+/// test deletes the base there).
+pub(crate) async fn copy_step_paused<G, GFut, F, Fut>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    batch: i64,
+    after_cleanup: G,
+    before_consume: F,
+) -> AppResult<Option<u64>>
+where
+    G: FnOnce() -> GFut,
+    GFut: std::future::Future<Output = AppResult<()>>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    // The base row first, before any mark: a base's delete holds its row and then waits for its
+    // marks (the forget trigger), so a batch that locked marks first and then asked for the base
+    // row or one of its facts would deadlock with it. Holding the row, the batch either runs
+    // before the delete or, once the delete committed, finds no row and ends without writing.
+    let base: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM knowledge_bases WHERE id = $1 FOR KEY SHARE")
+            .persistent(false)
+            .bind(kb_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if base.is_none() {
+        return Ok(None);
+    }
     forget_marks_without_followers(tx, kb_id, MARK_CLEANUP_WINDOW).await?;
+    after_cleanup().await?;
     match walk_batch(tx, kb_id, batch).await? {
         Walk::Batch(copied) => return Ok(Some(copied)),
         Walk::BaseGone => return Ok(None),

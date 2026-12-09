@@ -35,8 +35,14 @@ typed rows, which nothing follows: on a large base 82% of 2.78M marks pointed at
 follows. ([validated by evidence_on_a_typed_row_nothing_follows_writes_no_mark](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L46), [a_role_word_on_a_typed_row_nothing_follows_writes_no_mark](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L59), [evidence_on_a_typed_row_something_follows_writes_a_mark](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L78), [a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L194), [a_row_that_gains_its_first_follower_later_gets_marked_by_the_link](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L136), [a_statement_nothing_follows_is_still_marked_and_the_copy_forgets_it](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L104))
 
 **Every copy batch first deletes, among the base's 10,000 oldest marks, those whose fact nothing
-follows, and leaves the others.** It looks at no more than 10,000 marks, so a batch stays short
-however many marks the base holds, and the backlog of such marks goes a window at a time. ([validated by the_cleanup_forgets_only_marks_nothing_follows_a_window_at_a_time](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L161), [a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L194), [a_statement_nothing_follows_is_still_marked_and_the_copy_forgets_it](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L104))
+follows, and leaves the others. Each follower check is one key lookup (a sublink with `OFFSET 0`,
+which the planner does not turn into an anti-join over every base's links; a `LIMIT 1` it drops
+and pulls up). Before the cleanup the
+batch takes the base row `FOR KEY SHARE`, so a base's delete, which holds that row and then waits
+for the base's marks, waits for the batch instead of deadlocking with it; once the delete
+committed, the batch finds no row and ends without writing.** It looks at no more than 10,000
+marks, so a batch stays short however many marks the base holds, and the backlog of such marks goes
+a window at a time. ([validated by the_cleanup_forgets_only_marks_nothing_follows_a_window_at_a_time](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L161), [deleting_a_base_while_a_copy_batch_cleans_up_does_not_deadlock](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L236), [the_cleanup_checks_followers_by_key_lookups_not_a_join](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L324), [a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L194), [a_statement_nothing_follows_is_still_marked_and_the_copy_forgets_it](crates/utopia-store/src/materialize_provenance_followers_tests.rs#L104))
 
 **A typed row whose `invalidated_at` goes back to NULL (a document restore, a merge retraction)
 marks its sources, by a row trigger on `facts` that fires only for that change.** A copy batch passes

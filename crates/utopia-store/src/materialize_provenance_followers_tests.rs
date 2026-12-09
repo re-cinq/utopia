@@ -5,7 +5,7 @@
 use super::provenance_marks_tests::{
     add_evidence, drop_base, evidence_chunks, link_a_new_row, seed, Base,
 };
-use super::{copy_provenance, forget_marks_without_followers};
+use super::{copy_provenance, copy_step_paused, forget_marks_without_followers, FORGET_MARKS_SQL};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -226,4 +226,126 @@ async fn a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied
         Ok(())
     })
     .await
+}
+
+/// A base deleted while a copy batch with a cleanup runs: the batch holds the base row before it
+/// touches a mark, so the delete waits for the batch instead of the two waiting for each other. The
+/// delete is started once the batch's cleanup has deleted a mark, and goes on once it waits on the
+/// batch.
+#[tokio::test]
+async fn deleting_a_base_while_a_copy_batch_cleans_up_does_not_deadlock() -> anyhow::Result<()> {
+    with_base("provenance-followers-delete", 1, |pool, base| async move {
+        let [_, c1, _] = base.chunks;
+        let (says, _) = base.pairs[0];
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        // A mark nothing follows, for the cleanup, and a statement's mark, for the copy
+        sqlx::query("INSERT INTO provenance_marks (kb_id, statement_id) VALUES ($1, $2)")
+            .bind(base.kb)
+            .bind(Uuid::now_v7())
+            .execute(&pool)
+            .await?;
+        add_evidence(&pool, &base, says, c1).await?;
+
+        let mut tx = pool.begin().await?;
+        let batch_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let delete = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let copied = copy_step_paused(
+            &mut tx,
+            base.kb,
+            2_000,
+            || {
+                let (pool, delete, kb) = (pool.clone(), delete.clone(), base.kb);
+                async move {
+                    let running = tokio::spawn({
+                        let pool = pool.clone();
+                        async move { crate::kbs::delete(&pool, kb).await }
+                    });
+                    *delete.lock().unwrap() = Some(running);
+                    // Until the delete waits on this batch
+                    for _ in 0..200 {
+                        let waits: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                             WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                        )
+                        .bind(batch_pid)
+                        .fetch_one(&pool)
+                        .await?;
+                        if waits {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(utopia_core::AppError::Validation(
+                        "the delete never waited".into(),
+                    ))
+                }
+            },
+            || async { Ok(()) },
+        )
+        .await;
+        let copied = match copied {
+            Ok(copied) => {
+                tx.commit().await?;
+                copied
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(anyhow::anyhow!("the copy batch failed: {e}"));
+            }
+        };
+        assert!(copied.is_some(), "the batch ran before the delete");
+        let running = delete
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the delete was started");
+        running
+            .await?
+            .map_err(|e| anyhow::anyhow!("the delete failed: {e}"))?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM knowledge_bases WHERE id = $1)
+                  + (SELECT count(*) FROM provenance_marks WHERE kb_id = $1)",
+        )
+        .bind(base.kb)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(left, 0);
+        Ok(())
+    })
+    .await
+}
+
+/// The cleanup checks each mark's followers by a key lookup, never by an anti-join over every
+/// base's links: with nested loops off, an `EXISTS` the planner may pull up becomes a hash or
+/// merge anti-join. Sequential scans are off too, so the tiny test tables do not hide the plan.
+#[tokio::test]
+async fn the_cleanup_checks_followers_by_key_lookups_not_a_join() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql("SET LOCAL enable_nestloop = off; SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await?;
+        let sql = FORGET_MARKS_SQL
+            .replace("$1", &format!("'{}'", Uuid::nil()))
+            .replace("$2", "10000");
+        let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {sql}"))
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        let plan = plan.join("\n");
+        assert!(!plan.contains("Anti Join"), "{plan}");
+        for table in ["typed_fact_sources", "implied_fact_sources"] {
+            assert!(!plan.contains(&format!("Seq Scan on {table}")), "{plan}");
+        }
+        assert!(plan.contains("SubPlan"), "{plan}");
+        anyhow::Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("the test timed out")))
 }
