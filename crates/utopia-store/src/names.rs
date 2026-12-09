@@ -132,6 +132,70 @@ pub async fn record_carried(
     Ok(Some(fact_id))
 }
 
+/// [`record_carried`] for every name a re-push carried over, in one statement (RC-047): `(entity, name)` pairs whose name fact is live and
+/// has an evidence row on chunk `from`. Those rows move onto `to`, witness included, and the name facts are not written again. A name fact
+/// another transaction holds right now is skipped (`SKIP LOCKED`), and so is one `attested_at` would move earlier, which only [`record`] does. Returns the entities whose name moved; the caller records the rest one
+/// at a time with [`record_carried`], as before.
+pub async fn carry_sources(
+    pool: &PgPool,
+    kb_id: Uuid,
+    from: Uuid,
+    to: Uuid,
+    names: &[(Uuid, &str)],
+    attested_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> AppResult<std::collections::HashSet<Uuid>> {
+    let (entities, values): (Vec<Uuid>, Vec<String>) = names
+        .iter()
+        .map(|(entity, name)| {
+            let name = normalize_name(name);
+            (*entity, fold_markdown_markers(&name).to_string())
+        })
+        .filter(|(_, name)| !name.is_empty())
+        .unzip();
+    if entities.is_empty() {
+        return Ok(Default::default());
+    }
+    let moved: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "WITH wanted AS (
+             SELECT * FROM unnest($2::uuid[], $3::text[]) AS w(entity_id, name)
+         ), named AS (
+             SELECT f.id, f.subject_id FROM facts f
+               JOIN wanted w ON w.entity_id = f.subject_id
+               JOIN relation_types r ON r.id = f.predicate_id
+              WHERE f.kb_id = $1 AND r.kb_id = $1 AND r.builtin AND r.key = '{KNOWN_AS}'
+                AND f.invalidated_at IS NULL AND f.object_value IS NOT NULL
+                AND f.object_value = jsonb_build_object('value', w.name)
+                AND ($6::timestamptz IS NULL OR f.attested_from <= $6)
+              ORDER BY f.id
+                FOR SHARE OF f SKIP LOCKED
+         ), old AS (
+             DELETE FROM fact_evidence fe USING named
+              WHERE fe.fact_id = named.id AND fe.chunk_id = $4
+             RETURNING fe.*
+         ), moved AS (
+             INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
+                                        quote_start, quote_end, attested_at, attested_by)
+             SELECT o.fact_id, $5, o.quote, o.proposed_predicate, c.document_id, c.doc_version,
+                    o.quote_start, o.quote_end, o.attested_at, o.attested_by
+               FROM old o JOIN chunks c ON c.id = $5
+             ON CONFLICT (fact_id, chunk_id) DO UPDATE
+                   SET attested_by = CASE WHEN fact_evidence.attested_at IS NULL THEN EXCLUDED.attested_by
+                                          ELSE fact_evidence.attested_by END,
+                       attested_at = COALESCE(fact_evidence.attested_at, EXCLUDED.attested_at)
+         )
+         SELECT DISTINCT n.subject_id FROM named n JOIN old o ON o.fact_id = n.id"
+    ))
+    .bind(kb_id)
+    .bind(&entities)
+    .bind(&values)
+    .bind(from)
+    .bind(to)
+    .bind(attested_at)
+    .fetch_all(pool)
+    .await?;
+    Ok(moved.into_iter().collect())
+}
+
 /// For recall: entity `{entity}` has a current name fact, with the store id in parameter `${kb}`,
 /// and the lowercase value in parameter `${names}` (text[]).
 ///

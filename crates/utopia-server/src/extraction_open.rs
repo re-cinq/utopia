@@ -112,6 +112,7 @@ async fn call_and_parse_one_chunk(
     opening: Option<&str>,
     known: &[KnownEntity],
     pushed: bool,
+    carried_entities: &HashMap<String, Uuid>,
     unextracted: &mut Vec<(i32, String)>,
 ) -> anyhow::Result<Option<ChunkParsed>> {
     // Pushed statements: the chunk is the contract, so parse it rather than asking the model (0054). From the parse onward, the steps below are unchanged
@@ -251,9 +252,16 @@ async fn call_and_parse_one_chunk(
         (Some(settings), Some(client)) => {
             let mut wanted: Vec<(String, String)> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
+            // A thing a re-push carries over is not resolved again, so its name needs no vector (RC-047)
+            let raw =
+                (pushed && !carried_entities.is_empty()).then(|| PushedRaw::parse(&chunk.text));
             for e in &extraction.entities {
                 let n = e.name.trim();
-                if e.named && !n.is_empty() && seen.insert(name_key(n)) {
+                let carried = raw
+                    .as_ref()
+                    .and_then(|raw| raw.entities.get(e.raw_index))
+                    .is_some_and(|key| carried_entities.contains_key(key));
+                if e.named && !carried && !n.is_empty() && seen.insert(name_key(n)) {
                     wanted.push((name_key(n), n.to_string()));
                 }
             }
@@ -297,6 +305,20 @@ struct Carried {
     entities: utopia_store::pushed_memo::CarriedEntities,
 }
 
+/// What one extraction did item by item, and whether it left time words to resolve (RC-047). The work of a re-push should follow what
+/// its new version changed, not its size: the statements and names it carries over are moved in bulk and counted in neither number
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenWork {
+    /// Statements written one at a time: resolved, their fact and evidence written
+    pub statements_written: usize,
+    /// Names recorded one at a time (`names::record` / `names::record_carried`)
+    pub names_recorded: usize,
+    /// Time words this round recorded that are not resolved yet, so `resolve_time` has something to do
+    pub time_to_resolve: bool,
+    /// Whether `resolve_time` was queued
+    pub resolve_time_queued: bool,
+}
+
 /// The second half-step for a chunk: write the parsed reply as statements, names and evidence (#588 cut 1).
 ///
 /// **Must run in chunk order**: the entities earlier chunks recognized (`doc_entities`, `known_by_name`), the things described
@@ -320,6 +342,7 @@ async fn apply_open_extraction(
     await_nod: bool,
     carried: &Carried,
     proposer: Proposer,
+    work: &mut OpenWork,
     pending_count: &mut usize,
     statement_count: &mut usize,
     needs_adjudication: &mut bool,
@@ -343,6 +366,9 @@ async fn apply_open_extraction(
     let mut deferred: HashMap<String, (String, String)> = HashMap::new();
     let pushed_raw = pushed.then(|| PushedRaw::parse(&chunk.text));
     let carried_from = carried.entities.from;
+    // Named things carried over from the previous version: their memo rows and name evidence are written in bulk after the loop (RC-047)
+    let mut carried_handles: Vec<(String, Uuid)> = Vec::new();
+    let mut carried_names: Vec<(Uuid, String)> = Vec::new();
     for e in &extraction.entities {
         let name = e.name.trim();
         if name.is_empty() {
@@ -404,42 +430,35 @@ async fn apply_open_extraction(
             // When the name is literally in this chunk's source text, back-fill the name fact's provenance (0041). Memory logs do not get this:
             // whether that sentence counts as provenance waits for a person's nod (0018)
             if !await_nod && span_in_quote(name, &chunk.text) {
-                let source = utopia_store::names::NameSource {
-                    chunk_id: chunk.id,
-                    quote: name,
-                };
-                // A name a re-push carried over moves its evidence from the previous version (RC-046)
-                let _ = match carried.and(carried_from) {
-                    Some(from) => {
-                        utopia_store::names::record_carried(
-                            pool,
-                            kb_id,
-                            id,
-                            name,
-                            source,
-                            from,
-                            attested_at,
-                        )
-                        .await
-                    }
+                match carried.and(carried_from) {
+                    // A name a re-push carried over moves its evidence from the previous version, with the others after the loop
+                    Some(_) => carried_names.push((id, name.to_string())),
                     None => {
-                        utopia_store::names::record(
+                        work.names_recorded += 1;
+                        let _ = utopia_store::names::record(
                             pool,
                             kb_id,
                             id,
                             name,
-                            Some(source),
+                            Some(utopia_store::names::NameSource {
+                                chunk_id: chunk.id,
+                                quote: name,
+                            }),
                             attested_at,
                         )
-                        .await
+                        .await;
                     }
-                };
+                }
             }
             if let Some(key) = pushed_raw
                 .as_ref()
                 .and_then(|raw| raw.entities.get(e.raw_index))
             {
-                utopia_store::pushed_memo::remember_entity(pool, chunk.id, key, id).await?;
+                if carried.is_some() {
+                    carried_handles.push((key.clone(), id));
+                } else {
+                    utopia_store::pushed_memo::remember_entity(pool, chunk.id, key, id).await?;
+                }
             }
             if !doc_entities.iter().any(|(x, _, _)| *x == id) {
                 doc_entities.push((id, kind.to_string(), name.to_string()));
@@ -452,6 +471,39 @@ async fn apply_open_extraction(
         };
         local.insert(key, id);
     }
+    utopia_store::pushed_memo::remember_entities(pool, chunk.id, &carried_handles).await?;
+    if let Some(from) = carried_from.filter(|_| !carried_names.is_empty()) {
+        let pairs: Vec<(Uuid, &str)> = carried_names
+            .iter()
+            .map(|(id, name)| (*id, name.as_str()))
+            .collect();
+        // Name evidence is best effort, as it is one at a time: when the bulk move fails (a timeout, a deadlock), it moved nothing,
+        // and every carried name goes the one-at-a-time way below
+        let moved =
+            utopia_store::names::carry_sources(pool, kb_id, from, chunk.id, &pairs, attested_at)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(%document_id, chunk = %chunk.id, error = %e, "moving the carried names in bulk failed, recording them one at a time");
+                    Default::default()
+                });
+        // A name whose fact had no row on the previous chunk, or that another transaction held, goes one at a time as before
+        for (id, name) in carried_names.iter().filter(|(id, _)| !moved.contains(id)) {
+            work.names_recorded += 1;
+            let _ = utopia_store::names::record_carried(
+                pool,
+                kb_id,
+                *id,
+                name,
+                utopia_store::names::NameSource {
+                    chunk_id: chunk.id,
+                    quote: name,
+                },
+                from,
+                attested_at,
+            )
+            .await;
+        }
+    }
 
     // ---- Statements ----
     // Pushed statements record the facts they wrote by original position: on re-push, an unchanged statement can reuse the old fact directly
@@ -460,10 +512,24 @@ async fn apply_open_extraction(
             let time_words =
                 locate_time_words(state, kb_id, document_id, chunk, None, pushed, s).await;
             for (words, start, role) in &time_words {
-                utopia_store::time_mentions::record(
-                    pool, kb_id, fact_id, chunk.id, words, *start, role,
-                )
-                .await?;
+                // The mention moves with its reading when the previous version had one that needs no anchor (RC-047); otherwise
+                // it is recorded again and left to `resolve_time`
+                let read = match carried.entities.from {
+                    Some(from) => {
+                        utopia_store::time_mentions::carry(
+                            pool, fact_id, from, chunk.id, words, *start, role,
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
+                if !read {
+                    utopia_store::time_mentions::record(
+                        pool, kb_id, fact_id, chunk.id, words, *start, role,
+                    )
+                    .await?;
+                    work.time_to_resolve = true;
+                }
             }
             continue;
         }
@@ -749,7 +815,9 @@ async fn apply_open_extraction(
                 pool, kb_id, fact_id, chunk.id, words, *start, role,
             )
             .await?;
+            work.time_to_resolve = true;
         }
+        work.statements_written += 1;
         *statement_count += 1;
     }
 
@@ -818,6 +886,7 @@ async fn apply_open_extraction(
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .unwrap_or(&chunk.text);
+        work.names_recorded += 1;
         let _ = utopia_store::names::record(
             pool,
             kb_id,
@@ -1167,7 +1236,7 @@ pub(crate) async fn run_open(
     pushed: bool,
     // 0071: the source's names are identities, so they get no name vectors
     identity: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<OpenWork> {
     let pool = &state.pool;
     let document_id = doc.id;
     let kb_id = kb.id;
@@ -1223,6 +1292,9 @@ pub(crate) async fn run_open(
     let mut needs_adjudication = false;
     let mut human_reviews_found = false;
     let mut statement_count = 0usize;
+    let mut work = OpenWork::default();
+    // Whether this round carried anything over from a previous version: only a re-push may leave `resolve_time` out (RC-047)
+    let mut carried_any = false;
 
     // The embedding client for name vectors (0041 decision 3, channel 2). If no embedding model is configured it is None: recall falls back to
     // literal equality, and extraction proceeds as usual
@@ -1238,7 +1310,7 @@ pub(crate) async fn run_open(
         // If taken over, exit quietly (re-extraction bumps the epoch): the check comes before calling the model
         if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
             tracing::info!(%document_id, "extraction task was taken over by a newer round, exiting");
-            return Ok(());
+            return Ok(work);
         }
         let ctx: Option<&[f32]> = chunk.embedding.as_ref().map(|v| v.as_slice());
         let known: Vec<utopia_extract::KnownEntity> = doc_entities
@@ -1260,6 +1332,12 @@ pub(crate) async fn run_open(
         } else {
             &[]
         };
+        // On re-push, the named things the previous version recorded (only on the push path, and when not waiting for a person's nod)
+        let carried_entities = if pushed && !await_nod {
+            utopia_store::pushed_memo::carried_entities(pool, document_id, chunk.id).await?
+        } else {
+            Default::default()
+        };
         let parsed = match call_and_parse_one_chunk(
             state,
             settings,
@@ -1272,6 +1350,7 @@ pub(crate) async fn run_open(
             opening,
             shown,
             pushed,
+            &carried_entities.by_key,
             &mut unextracted,
         )
         .await?
@@ -1282,7 +1361,7 @@ pub(crate) async fn run_open(
         // During the model's reply a rebuild may have deleted the entities in the cache (#1361); the old reply must not write facts or mark the chunk complete
         if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
             tracing::info!(%document_id, "extraction task was taken over by a newer round, exiting before persisting");
-            return Ok(());
+            return Ok(work);
         }
         let ChunkParsed {
             extraction,
@@ -1328,12 +1407,12 @@ pub(crate) async fn run_open(
                     &PushedRaw::parse(&chunk.text).statements,
                 )
                 .await?,
-                entities: utopia_store::pushed_memo::carried_entities(pool, document_id, chunk.id)
-                    .await?,
+                entities: carried_entities,
             }
         } else {
             Carried::default()
         };
+        carried_any |= !carried.statements.is_empty() || carried.entities.from.is_some();
         apply_open_extraction(
             state,
             pool,
@@ -1350,6 +1429,7 @@ pub(crate) async fn run_open(
             await_nod,
             &carried,
             proposer,
+            &mut work,
             &mut pending_count,
             &mut statement_count,
             &mut needs_adjudication,
@@ -1379,7 +1459,7 @@ pub(crate) async fn run_open(
     }
     if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
         tracing::info!(%document_id, "extraction task was taken over by a newer round, exiting during wrap-up");
-        return Ok(());
+        return Ok(work);
     }
     // A chunk that was not extracted must not be marked done (the same rule as the typed path). **But those that were extracted finish as usual**:
     // previously it returned right here, so the later time resolution and the pending-confirmation notification were both skipped: in a memory log, one
@@ -1420,13 +1500,27 @@ pub(crate) async fn run_open(
         )
         .await?;
     }
-    // Time-word resolution is a later task (0045): document time context + each mention's reading + computing the intervals
-    utopia_store::jobs::enqueue_unless_queued(
-        pool,
-        "resolve_time",
-        serde_json::json!({ "document_id": document_id }),
-    )
-    .await?;
+    // Time-word resolution is a later task (0045): document time context + each mention's reading + computing the intervals.
+    // A re-push of a pushed item leaves it out when it has nothing to do (RC-047): the document states no date of its own, so
+    // `resolve_time` would only clear witnesses its run on the previous version already cleared, and every time word of the new
+    // version moved over with the reading it already had. A pushed item reports no dates of its own, so this holds for every re-push
+    // whose statements' `when` / `ended` did not change
+    let time_unchanged = pushed
+        && !await_nod
+        && carried_any
+        && incomplete.is_none()
+        && !work.time_to_resolve
+        && context.entries.is_empty()
+        && context.date.is_none();
+    if !time_unchanged {
+        utopia_store::jobs::enqueue_unless_queued(
+            pool,
+            "resolve_time",
+            serde_json::json!({ "document_id": document_id }),
+        )
+        .await?;
+        work.resolve_time_queued = true;
+    }
     // Category words not yet bound when this extraction began, but bound midway: their class is applied to the entities built later in this document
     // (`bound_types` is a copy read at the start of extraction; the projection at the moment of writing cannot see entities built afterwards)
     let caught_up = if alignment_rounds_run(settings) {
@@ -1529,8 +1623,9 @@ pub(crate) async fn run_open(
     if let Some(msg) = incomplete {
         return Err(anyhow::anyhow!(msg));
     }
-    tracing::info!(%document_id, statements = statement_count, "open graph extraction complete");
-    Ok(())
+    tracing::info!(%document_id, statements = statement_count, statements_written = work.statements_written,
+        names_recorded = work.names_recorded, resolve_time = work.resolve_time_queued, "open graph extraction complete");
+    Ok(work)
 }
 
 #[cfg(test)]

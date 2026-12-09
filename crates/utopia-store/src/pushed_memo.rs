@@ -31,6 +31,28 @@ pub async fn remember(
     Ok(())
 }
 
+/// [`remember_entity`] for many named entities at once, `(key, entity_id)` each: the ones a re-push carried over (RC-047).
+pub async fn remember_entities(
+    pool: &PgPool,
+    chunk_id: Uuid,
+    entities: &[(String, Uuid)],
+) -> AppResult<()> {
+    if entities.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO pushed_entity_handles (chunk_id, key, entity_id)
+         SELECT $1, e.key, e.entity_id FROM unnest($2::text[], $3::uuid[]) AS e(key, entity_id)
+         ON CONFLICT (chunk_id, key) DO NOTHING",
+    )
+    .bind(chunk_id)
+    .bind(entities.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>())
+    .bind(entities.iter().map(|(_, e)| *e).collect::<Vec<_>>())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Records the entity_id corresponding to the named entity with canonical key `key`.
 pub async fn remember_entity(
     pool: &PgPool,
@@ -92,6 +114,40 @@ pub async fn carried_entities(
     })
 }
 
+/// The moves of a carry-over, after a `live` CTE that holds the statements being carried and with `$1` the new chunk and `$2` the
+/// previous one (RC-046): a move is a delete on the previous chunk and an insert on the new one in one statement. An insert that finds
+/// the row already there (an interrupted attempt, or a materialization that copied it first) keeps that row, and the old one goes either
+/// way. The rows of the typed rows that follow a statement are their copies of its rows ([`crate::materialize`]), so they move with them
+const MOVE_CTES: &str = "following AS (
+                 SELECT live.id AS fact_id FROM live
+                 UNION
+                 SELECT s.fact_id FROM live JOIN typed_fact_sources s ON s.statement_id = live.id
+                 UNION
+                 SELECT s.fact_id FROM live JOIN implied_fact_sources s ON s.statement_id = live.id
+             ), old_evidence AS (
+                 DELETE FROM fact_evidence fe USING following
+                  WHERE fe.fact_id = following.fact_id AND fe.chunk_id = $2
+                 RETURNING fe.*
+             ), evidence AS (
+                 INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate,
+                                            document_id, doc_version, quote_start, quote_end,
+                                            attested_at, attested_by)
+                 SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id,
+                        c.doc_version, fe.quote_start, fe.quote_end, fe.attested_at, fe.attested_by
+                   FROM old_evidence fe JOIN chunks c ON c.id = $1
+                 ON CONFLICT (fact_id, chunk_id) DO UPDATE
+                   SET attested_by = CASE WHEN fact_evidence.attested_at IS NULL THEN EXCLUDED.attested_by
+                                          ELSE fact_evidence.attested_by END,
+                       attested_at = COALESCE(fact_evidence.attested_at, EXCLUDED.attested_at)
+             ), old_roles AS (
+                 DELETE FROM statement_qualifiers q USING following
+                  WHERE q.fact_id = following.fact_id AND q.chunk_id = $2
+                 RETURNING q.*
+             ), roles AS (
+                 INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
+                 SELECT q.fact_id, q.role, q.value, q.entity_id, $1 FROM old_roles q
+                 ON CONFLICT (fact_id, role, chunk_id) DO NOTHING";
+
 /// Carries over facts from the previous version: the most recent superseded chunk in the same document that was extracted and had statements recorded is paired by canonical key (identical keys are paired
 /// one by one in their original order), and statements that are paired and whose facts are still alive move their facts, evidence and role words onto the new chunk, and record for the new chunk
 /// the same fact. Returns the original positions of the carried-over statements in the chunk and their facts; with no previous version this is an empty table
@@ -135,57 +191,60 @@ pub async fn carry_over(
     if reused.is_empty() {
         return Ok(HashMap::new());
     }
-    // One statement at a time, locked `FOR SHARE` before anything is copied onto it: a close in
+    // First all of them in one statement (RC-047): the statements nobody holds right now are locked, moved and remembered
+    // together, so an item that changed a few lines out of a few hundred costs one round trip here instead of one per statement.
+    // `SKIP LOCKED` leaves a statement a close or a merge holds to the one-at-a-time step below, which waits for it as before
+    let mut carried: HashMap<usize, Uuid> = HashMap::new();
+    let in_bulk: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "WITH pairs AS (
+             SELECT * FROM unnest($3::int[], $4::text[], $5::uuid[]) AS p(ord, key, fact_id)
+         ), live AS (
+             SELECT f.id FROM facts f
+              WHERE f.id IN (SELECT fact_id FROM pairs) AND f.invalidated_at IS NULL
+              ORDER BY f.id
+                FOR SHARE SKIP LOCKED
+         ), {MOVE_CTES}
+         ), memo AS (
+             INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
+             SELECT $1, p.ord, p.key, p.fact_id FROM pairs p JOIN live ON live.id = p.fact_id
+             ON CONFLICT (chunk_id, ord) DO NOTHING
+         )
+         SELECT id FROM live"
+    ))
+    .bind(chunk_id)
+    .bind(previous)
+    .bind(reused.iter().map(|(i, _, _)| *i as i32).collect::<Vec<_>>())
+    .bind(reused.iter().map(|(_, k, _)| *k).collect::<Vec<_>>())
+    .bind(reused.iter().map(|(_, _, f)| *f).collect::<Vec<_>>())
+    .fetch_all(pool)
+    .await?;
+    let in_bulk: std::collections::HashSet<Uuid> = in_bulk.into_iter().collect();
+    reused.retain(|(raw_index, _, fact_id)| {
+        if in_bulk.contains(fact_id) {
+            carried.insert(*raw_index, *fact_id);
+            false
+        } else {
+            true
+        }
+    });
+    // The rest one statement at a time, locked `FOR SHARE` before anything is copied onto it: a close in
     // progress locks a statement `FOR NO KEY UPDATE` and no longer waits for the foreign key checks
     // of the copy (RC-018), so the lock is what makes this wait for it; a statement the close
     // voided is not reused and is written anew by the extraction. One SQL statement per statement
     // to reuse, holding one statement's lock at a time, so it never waits for a second one and
     // cannot deadlock with an entity merge, which moves statements in its own order.
-    let mut carried = HashMap::new();
     for (raw_index, key, fact_id) in &reused {
-        let reused_it: bool = sqlx::query_scalar(
-            // A move is a delete on the previous chunk and an insert on the new one in one statement: an insert that finds the row already
-            // there (an interrupted attempt, or a materialization that copied it first) keeps that row and takes the old one's witness if it has none,
-            // and the old one goes either way.
-            // The rows of the typed rows that follow the statement are their copies of its rows ([`crate::materialize`]), so they move with them
+        let reused_it: bool = sqlx::query_scalar(&format!(
             "WITH live AS (
                  SELECT id FROM facts WHERE id = $3 AND invalidated_at IS NULL FOR SHARE
-             ), following AS (
-                 SELECT live.id AS fact_id FROM live
-                 UNION
-                 SELECT s.fact_id FROM live JOIN typed_fact_sources s ON s.statement_id = live.id
-                 UNION
-                 SELECT s.fact_id FROM live JOIN implied_fact_sources s ON s.statement_id = live.id
-             ), old_evidence AS (
-                 DELETE FROM fact_evidence fe USING following
-                  WHERE fe.fact_id = following.fact_id AND fe.chunk_id = $2
-                 RETURNING fe.*
-             ), evidence AS (
-                 INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate,
-                                            document_id, doc_version, quote_start, quote_end,
-                                            attested_at, attested_by)
-                 SELECT fe.fact_id, $1, fe.quote, fe.proposed_predicate, c.document_id,
-                        c.doc_version, fe.quote_start, fe.quote_end, fe.attested_at, fe.attested_by
-                   FROM old_evidence fe JOIN chunks c ON c.id = $1
-                 ON CONFLICT (fact_id, chunk_id) DO UPDATE
-                   SET attested_by = CASE WHEN fact_evidence.attested_at IS NULL THEN EXCLUDED.attested_by
-                                          ELSE fact_evidence.attested_by END,
-                       attested_at = COALESCE(fact_evidence.attested_at, EXCLUDED.attested_at)
-             ), old_roles AS (
-                 DELETE FROM statement_qualifiers q USING following
-                  WHERE q.fact_id = following.fact_id AND q.chunk_id = $2
-                 RETURNING q.*
-             ), roles AS (
-                 INSERT INTO statement_qualifiers (fact_id, role, value, entity_id, chunk_id)
-                 SELECT q.fact_id, q.role, q.value, q.entity_id, $1 FROM old_roles q
-                 ON CONFLICT (fact_id, role, chunk_id) DO NOTHING
+             ), {MOVE_CTES}
              ), memo AS (
                  INSERT INTO pushed_statement_writes (chunk_id, ord, key, fact_id)
                  SELECT $1, $4, $5, live.id FROM live
                  ON CONFLICT (chunk_id, ord) DO NOTHING
              )
-             SELECT EXISTS (SELECT 1 FROM live)",
-        )
+             SELECT EXISTS (SELECT 1 FROM live)"
+        ))
         .bind(chunk_id)
         .bind(previous)
         .bind(fact_id)

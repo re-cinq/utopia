@@ -179,8 +179,19 @@ pub async fn extract_document(
     document_id: Uuid,
     proposer: Proposer,
 ) -> anyhow::Result<()> {
+    extract_document_work(state, document_id, proposer)
+        .await
+        .map(|_| ())
+}
+
+/// [`extract_document`], answering what the extraction did item by item (RC-047)
+pub(crate) async fn extract_document_work(
+    state: &AppState,
+    document_id: Uuid,
+    proposer: Proposer,
+) -> anyhow::Result<crate::extraction_open::OpenWork> {
     match run(state, document_id, proposer).await {
-        Ok(()) => Ok(()),
+        Ok(work) => Ok(work),
         Err(e) => {
             // The reason is stored with the status: an error that only goes to the log is no error at all
             let _ = utopia_store::documents::set_graph_failed(
@@ -347,12 +358,16 @@ pub(crate) async fn resolve_handle(
 
 /// Every document goes through the open graph (0044 decision 2): it writes only the document's own words, and the ontology does not enter the prompt.
 /// Memory logs also enter here; only their statements first go to the pending-confirmation table to wait for a person's nod (0015), and become open statements only when approved
-async fn run(state: &AppState, document_id: Uuid, proposer: Proposer) -> anyhow::Result<()> {
+async fn run(
+    state: &AppState,
+    document_id: Uuid,
+    proposer: Proposer,
+) -> anyhow::Result<crate::extraction_open::OpenWork> {
     let doc = utopia_store::documents::get(&state.pool, document_id).await?;
     // Deleted after being queued (#268): tombstones are not extracted, since the extracted facts would live on a deleted source
     if doc.deleted_at.is_some() {
         tracing::info!(document = %document_id, "skipping a deleted document");
-        return Ok(());
+        return Ok(Default::default());
     }
     let kb = utopia_store::kbs::get(&state.pool, doc.kb_id).await?;
     // Pushed statements (0054): the chunk is the contract, extraction resolves against the contract and does not ask the model, so it runs even without a chat model configured
@@ -405,7 +420,7 @@ async fn run(state: &AppState, document_id: Uuid, proposer: Proposer) -> anyhow:
             .is_ok_and(|epoch| epoch != my_epoch)
     {
         tracing::info!(document = %document_id, "discarding an extraction error after its job was superseded");
-        return Ok(());
+        return Ok(Default::default());
     }
     result
 }

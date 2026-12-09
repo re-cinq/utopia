@@ -1143,6 +1143,10 @@ mod repush_tests;
 mod repush_evidence_tests;
 
 #[cfg(test)]
+#[path = "sources_repush_work_tests.rs"]
+mod repush_work_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{keep_secrets, validate_rss_config, UpdateBody};
     use serde_json::json;
