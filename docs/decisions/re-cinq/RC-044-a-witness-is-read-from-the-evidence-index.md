@@ -1,0 +1,38 @@
+# RC-044 · A witness is read from the evidence index
+
+> re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+
+## Context
+
+A `reattest_facts` task recomputes the witnesses (`attested_from`, `attested_by`) of a few hundred
+facts (RC-010, RC-026, RC-033). Its two witness `UPDATE`s read every evidence row of those facts:
+the open step for `document_id`, `doc_version`, `attested_at`, `attested_by` and `chunk_id`, the
+last step for `document_id`. `fact_evidence_pkey (fact_id, chunk_id)` finds the rows but holds none
+of those columns, so every row was fetched from the table.
+
+On the internal cluster on 2026-12-09 `fact_evidence` held 183 million rows in a 21 GB table, 97.6%
+of its pages all-visible. One task's own-witness read was planned at about 414,000 rows; single
+statements waited 4 to 6 minutes on `DataFileRead`, and tasks ran up to 22 minutes. With four
+running at a time (RC-040), 410 tasks waited, the oldest for 33 minutes, after one morning of
+coverage uploads.
+
+## Decision
+
+**`fact_evidence_witness_idx (fact_id, chunk_id) INCLUDE (document_id, doc_version, attested_at,
+attested_by)` (migration 9025) holds every column both witness statements read, so both read a
+fact's evidence as an index-only scan in key order, once, and fetch no row from the table.**
+([validated by a_recompute_reads_its_witnesses_without_fetching_evidence_rows](crates/utopia-store/src/documents_reattest_plan_tests.rs#L67))
+
+The statements are unchanged; they are named constants (`OPEN_WITNESS_SQL`, `OWN_WITNESS_SQL`) so
+the plan test reads the statements the task runs.
+
+## Consequences
+
+- The index is about as large as `fact_evidence_pkey` (12 GB on the internal cluster), and every
+  evidence insert writes one more index entry.
+- The migration builds the index inside the migration transaction (not `CONCURRENTLY`, as 9013),
+  which blocks writes to `fact_evidence` while it builds. On a large base an admin builds it by hand
+  first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the same definition; the migration then
+  changes nothing.
+- An index-only scan reads the table for pages not yet marked all-visible, so freshly written
+  evidence still costs table reads until autovacuum passes.

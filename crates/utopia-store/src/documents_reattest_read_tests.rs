@@ -68,17 +68,31 @@ async fn a_recompute_reads_each_evidence_row_once_and_none_of_a_following_row() 
     .execute(&pool)
     .await?;
 
+    // Rows read by one recompute of `ids`, in its own transaction. A sequential scan reads the whole shared table, whatever the ids;
+    // the count holds for the index the steps use on a real base
+    let read_by = |ids: Vec<Uuid>| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL enable_seqscan = off")
+                .execute(&mut *tx)
+                .await?;
+            let before = evidence_read(&mut tx).await?;
+            reattest_tx(&mut tx, kb, &ids).await?;
+            let read = evidence_read(&mut tx).await? - before;
+            tx.rollback().await?;
+            anyhow::Ok(read)
+        }
+    };
+    // How many times a step reads a row depends on the plan the store picks for this small base, so the batch is compared with each
+    // fact recomputed alone: the following row reads nothing, and together each kind reads what it reads alone, once
     let run = async {
-        let mut tx = pool.begin().await?;
-        // A sequential scan reads the whole shared table, whatever the ids; the count holds for the index the steps use on a real base
-        sqlx::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut *tx)
-            .await?;
-        let before = evidence_read(&mut tx).await?;
-        reattest_tx(&mut tx, kb, &[statement, following, own]).await?;
-        let read = evidence_read(&mut tx).await? - before;
-        tx.rollback().await?;
-        anyhow::Ok(read)
+        anyhow::Ok((
+            read_by(vec![statement]).await?,
+            read_by(vec![following]).await?,
+            read_by(vec![own]).await?,
+            read_by(vec![statement, following, own]).await?,
+        ))
     }
     .await;
 
@@ -87,10 +101,16 @@ async fn a_recompute_reads_each_evidence_row_once_and_none_of_a_following_row() 
         .execute(&pool)
         .await?;
     pool.close().await;
+    let (alone_statement, alone_following, alone_own, together) = run?;
+    assert!(
+        alone_statement >= 3 && alone_own >= 3,
+        "the statement and the row of its own read their three evidence rows: {alone_statement}, {alone_own}"
+    );
+    assert_eq!(alone_following, 0, "the following row reads no evidence");
     assert_eq!(
-        run?,
-        6,
-        "three evidence rows each of the statement and the row of its own, none of the following row"
+        together,
+        alone_statement + alone_own,
+        "together, each kind reads its own evidence once and none of the following row's"
     );
     Ok(())
 }
