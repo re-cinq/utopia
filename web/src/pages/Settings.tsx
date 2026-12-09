@@ -1206,6 +1206,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   <label className={label}>{S.settings.baseUrl}</label>
                   <Input
                     className="w-full"
+                    autoComplete="off"
                     placeholder="https://api.deepseek.com/v1"
                     value={form.chat_base_url}
                     onChange={set("chat", "chat_base_url")}
@@ -1216,6 +1217,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <label className={label}>{S.settings.model}</label>
                     <Input
                       className="w-full"
+                      autoComplete="off"
                       placeholder="deepseek-chat"
                       value={form.chat_model}
                       onChange={set("chat", "chat_model")}
@@ -1250,6 +1252,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     </label>
                     <Input
                       className="w-full"
+                      autoComplete="new-password"
                       type="password"
                       placeholder="sk-…"
                       value={form.chat_api_key}
@@ -1287,6 +1290,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   <label className={label}>{S.settings.baseUrl}</label>
                   <Input
                     className="w-full"
+                    autoComplete="off"
                     placeholder="http://localhost:11434/v1"
                     value={form.embed_base_url}
                     onChange={set("embed", "embed_base_url")}
@@ -1297,6 +1301,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <label className={label}>{S.settings.model}</label>
                     <Input
                       className="w-full"
+                      autoComplete="off"
                       placeholder="bge-m3"
                       value={form.embed_model}
                       onChange={set("embed", "embed_model")}
@@ -1311,6 +1316,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     </label>
                     <Input
                       className="w-full"
+                      autoComplete="new-password"
                       type="password"
                       value={form.embed_api_key}
                       onChange={set("embed", "embed_api_key")}
@@ -1373,6 +1379,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   <label className={label}>{S.settings.serviceUrl}</label>
                   <Input
                     className="w-full"
+                    autoComplete="off"
                     placeholder={form.ocr_provider === "ark" ? "https://ark.cn-beijing.volces.com/api/plan/v3" : "http://localhost:8000"}
                     value={form.ocr_base_url}
                     onChange={set("ocr", "ocr_base_url")}
@@ -1384,6 +1391,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                       <label className={label}>{S.settings.model}</label>
                       <Input
                         className="w-full"
+                        autoComplete="off"
                         placeholder="doubao-seed-2.1-pro"
                         value={form.ocr_model}
                         onChange={set("ocr", "ocr_model")}
@@ -1394,6 +1402,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                       <label className={label}>{S.settings.backend}</label>
                       <Input
                         className="w-full"
+                        autoComplete="off"
                         placeholder="vlm-auto-engine"
                         value={form.ocr_backend}
                         onChange={set("ocr", "ocr_backend")}
@@ -1409,6 +1418,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     </label>
                     <Input
                       className="w-full"
+                      autoComplete="new-password"
                       type="password"
                       value={form.ocr_api_key}
                       onChange={set("ocr", "ocr_api_key")}
@@ -1446,6 +1456,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   <label className={label}>{S.settings.baseUrl}</label>
                   <Input
                     className="w-full"
+                    autoComplete="off"
                     placeholder="https://api.openai.com/v1"
                     value={form.transcribe_base_url}
                     onChange={set("transcribe", "transcribe_base_url")}
@@ -1456,6 +1467,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <label className={label}>{S.settings.model}</label>
                     <Input
                       className="w-full"
+                      autoComplete="off"
                       placeholder="gpt-4o-transcribe-diarize"
                       value={form.transcribe_model}
                       onChange={set("transcribe", "transcribe_model")}
@@ -1470,6 +1482,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     </label>
                     <Input
                       className="w-full"
+                      autoComplete="new-password"
                       type="password"
                       placeholder="sk-…"
                       value={form.transcribe_api_key}
