@@ -6,6 +6,12 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// `(org, kb, doc, old, new, ada, port, based_in)` of [`a_pushed_document`]
+type PushedDocument = (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid);
+
+/// `(chunk, document version, quote, witness date)` of one evidence row
+type PlainRow = (Uuid, Option<i32>, Option<String>, Option<DateTime<Utc>>);
+
 /// `(fact, chunk, document version, witness date, witness name)` of one evidence row
 type EvidenceRow = (
     Uuid,
@@ -105,10 +111,7 @@ async fn carrying_a_statement_over_moves_its_evidence_and_its_typed_rows_copies(
 
 /// One knowledge base with a pushed document whose version 1 (`old`, superseded) and version 2 (`new`) share chunk position 0, and
 /// the entities Ada and Port Ellen with the relation `based_in`. Returns `(org, kb, doc, old, new, ada, port, based_in)`
-async fn a_pushed_document(
-    pool: &PgPool,
-    name: &str,
-) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Uuid)> {
+async fn a_pushed_document(pool: &PgPool, name: &str) -> anyhow::Result<PushedDocument> {
     let [org, ws, kb, source, doc, old, new, ada, port, based_in] =
         std::array::from_fn(|_| Uuid::now_v7());
     sqlx::raw_sql(&format!(
@@ -258,7 +261,7 @@ async fn moving_evidence_with_nothing_on_the_previous_chunk_writes_one_plain_row
         utopia_store::graph::move_evidence(&pool, fact, old, new, Some("Ada is based in Port Ellen"), None)
             .await?;
 
-        let rows: Vec<(Uuid, Option<i32>, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        let rows: Vec<PlainRow> = sqlx::query_as(
             "SELECT chunk_id, doc_version, quote, attested_at FROM fact_evidence WHERE fact_id = $1",
         )
         .bind(fact)

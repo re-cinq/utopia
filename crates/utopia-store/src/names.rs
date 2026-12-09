@@ -124,7 +124,11 @@ pub async fn record_carried(
         Some(source.quote),
         Some(KNOWN_AS),
     )
-    .await?;
+    .await
+    .inspect_err(|error| {
+        // The name fact is written; only its evidence row stays on the previous chunk, as with a failed `add_evidence` in `record`
+        tracing::warn!(%fact_id, %from, chunk = %source.chunk_id, %error, "the evidence of a carried-over name did not move");
+    })?;
     Ok(Some(fact_id))
 }
 
