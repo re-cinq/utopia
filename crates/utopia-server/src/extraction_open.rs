@@ -317,6 +317,8 @@ pub(crate) struct OpenWork {
     pub time_to_resolve: bool,
     /// Whether `resolve_time` was queued
     pub resolve_time_queued: bool,
+    /// Whether the close of what the new version no longer states (RC-006) ran
+    pub close_ran: bool,
 }
 
 /// The second half-step for a chunk: write the parsed reply as statements, names and evidence (#588 cut 1).
@@ -1295,6 +1297,13 @@ pub(crate) async fn run_open(
     let mut work = OpenWork::default();
     // Whether this round carried anything over from a previous version: only a re-push may leave `resolve_time` out (RC-047)
     let mut carried_any = false;
+    // What the document's earlier versions remember, read once before any chunk carries over, and what each chunk carried (RC-048)
+    let earlier = if pushed && !await_nod {
+        utopia_store::pushed_memo::earlier_facts(pool, document_id).await?
+    } else {
+        Vec::new()
+    };
+    let mut carried_by_chunk: Vec<HashMap<usize, Uuid>> = Vec::new();
 
     // The embedding client for name vectors (0041 decision 3, channel 2). If no embedding model is configured it is None: recall falls back to
     // literal equality, and extraction proceeds as usual
@@ -1399,14 +1408,16 @@ pub(crate) async fn run_open(
         }
         // On re-push, unchanged statements and names are carried over from the previous version (only on the push path, and when not waiting for a person's nod)
         let carried = if pushed && !await_nod {
+            let statements = utopia_store::pushed_memo::carry_over(
+                pool,
+                document_id,
+                chunk.id,
+                &PushedRaw::parse(&chunk.text).statements,
+            )
+            .await?;
+            carried_by_chunk.push(statements.clone());
             Carried {
-                statements: utopia_store::pushed_memo::carry_over(
-                    pool,
-                    document_id,
-                    chunk.id,
-                    &PushedRaw::parse(&chunk.text).statements,
-                )
-                .await?,
+                statements,
                 entities: carried_entities,
             }
         } else {
@@ -1563,8 +1574,13 @@ pub(crate) async fn run_open(
             serde_json::json!({ "kb_id": kb_id }),
         )
         .await?;
-        // The entry is the contract (RC-006): the new version has read every chunk, and facts it no longer states are closed here
-        if incomplete.is_none() {
+        // The entry is the contract (RC-006): the new version has read every chunk, and facts it no longer states are closed here.
+        // A re-push whose chunks carried over every fact its earlier versions remember dropped nothing, so it left nothing to close
+        // (RC-048): the close reads the document's every evidence row to find that out, which is most of a re-push's extraction
+        if incomplete.is_none()
+            && !utopia_store::pushed_memo::dropped_nothing(&earlier, &carried_by_chunk)
+        {
+            work.close_ran = true;
             let closing =
                 utopia_store::unconfirmed::close_of_document(pool, kb_id, document_id).await?;
             if closing.closed > 0 {
@@ -1624,7 +1640,7 @@ pub(crate) async fn run_open(
         return Err(anyhow::anyhow!(msg));
     }
     tracing::info!(%document_id, statements = statement_count, statements_written = work.statements_written,
-        names_recorded = work.names_recorded, resolve_time = work.resolve_time_queued, "open graph extraction complete");
+        names_recorded = work.names_recorded, resolve_time = work.resolve_time_queued, close = work.close_ran, "open graph extraction complete");
     Ok(work)
 }
 

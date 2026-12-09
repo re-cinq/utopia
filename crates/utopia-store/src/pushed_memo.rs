@@ -3,7 +3,7 @@
 //! A re-push reads the memo of one chunk only, the previous version ([`PREVIOUS_CHUNK_SQL`]). The memos of
 //! the versions before it are never read again, so [`forget_older`] drops them (RC-016).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -72,11 +72,13 @@ pub async fn remember_entity(
     Ok(())
 }
 
-/// The most recent chunk in the same document (`$1`, other than chunk `$2`) that was superseded,
-/// extracted, and had statements recorded: the previous version carried over. The callers read it and
+/// The most recent chunk in the same document (`$1`, other than chunk `$2`) at chunk `$2`'s position (`seq`) that was superseded,
+/// extracted, and had statements recorded: the previous version carried over. A pushed item is one chunk at position 0
+/// (`pipeline`); pairing by position keeps a document of several chunks from carrying one chunk's memo into every other (RC-048). The callers read it and
 /// its memo in one statement, so a [`forget_older`] committing in between cannot empty what they read.
 const PREVIOUS_CHUNK_SQL: &str = "SELECT c.id FROM chunks c
      WHERE c.document_id = $1 AND c.id <> $2
+       AND c.seq = (SELECT n.seq FROM chunks n WHERE n.id = $2)
        AND c.superseded_at IS NOT NULL AND c.extracted_at IS NOT NULL
        AND EXISTS (SELECT 1 FROM pushed_statement_writes w WHERE w.chunk_id = c.id)
      ORDER BY c.superseded_at DESC LIMIT 1";
@@ -218,7 +220,7 @@ pub async fn carry_over(
     .bind(reused.iter().map(|(_, _, f)| *f).collect::<Vec<_>>())
     .fetch_all(pool)
     .await?;
-    let in_bulk: std::collections::HashSet<Uuid> = in_bulk.into_iter().collect();
+    let in_bulk: HashSet<Uuid> = in_bulk.into_iter().collect();
     reused.retain(|(raw_index, _, fact_id)| {
         if in_bulk.contains(fact_id) {
             carried.insert(*raw_index, *fact_id);
@@ -257,6 +259,35 @@ pub async fn carry_over(
         }
     }
     Ok(carried)
+}
+
+/// The distinct facts the memos of document `$1`'s superseded chunks hold, live or not. Read through the
+/// document's chunks (`chunks_document_idx`) and each chunk's memo (its primary key); only the versions [`forget_older`]
+/// has not reached yet still have one, so this is the previous version's statements and, until the re-push after it,
+/// the version before. The chunks are read first, on their own: joined in one step, the planner may weigh a memo of a
+/// few hundred rows per chunk against a parallel scan of every chunk of the base, and pick the scan
+const EARLIER_FACTS_SQL: &str = "WITH older AS MATERIALIZED (
+         SELECT c.id FROM chunks c
+          WHERE c.document_id = $1 AND c.superseded_at IS NOT NULL)
+     SELECT DISTINCT w.fact_id FROM older JOIN pushed_statement_writes w ON w.chunk_id = older.id";
+
+/// The facts the memos of the document's earlier versions still hold (RC-048), read once per extraction, before its first carry-over:
+/// that round's own [`forget_older`] runs after each chunk's carry-over and would take the version before the previous one with it
+pub async fn earlier_facts(pool: &PgPool, document_id: Uuid) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(EARLIER_FACTS_SQL)
+        .bind(document_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Whether a re-push dropped nothing (RC-048): every fact its document's earlier versions remember (`earlier`, from [`earlier_facts`])
+/// was carried over by one of the chunks it wrote (`carried`, what [`carry_over`] returned for each). Then no statement of those versions
+/// can be resting only on a superseded chunk: each moved onto a new chunk. A remembered fact that is no longer live (a person rejected
+/// it, a close or a merge voided and rewrote it) is never carried, so the answer is no, and so it is with no earlier version at all.
+/// The chunks are taken together: a statement that moved to another position is carried there or not at all
+pub fn dropped_nothing(earlier: &[Uuid], carried: &[HashMap<usize, Uuid>]) -> bool {
+    let carried: HashSet<&Uuid> = carried.iter().flat_map(HashMap::values).collect();
+    !earlier.is_empty() && earlier.iter().all(|f| carried.contains(f))
 }
 
 /// Whether a later version of chunk `c`'s document is one [`PREVIOUS_CHUNK_SQL`] can return: superseded

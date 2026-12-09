@@ -72,7 +72,7 @@ async fn closing_a_statement_does_not_wait_for_its_foreign_key_checks() -> anyho
            VALUES ('{old_chunk}', '{kb}', '{doc}', 0, 'old', now(), now());
          INSERT INTO chunks (id, kb_id, document_id, seq, text)
            VALUES ('{new_chunk}', '{kb}', '{doc}', 0, 'new'), ('{other_chunk}', '{kb}', '{doc}', 1, 'y'),
-                  ('{later_chunk}', '{kb}', '{doc}', 2, 'later');
+                  ('{later_chunk}', '{kb}', '{doc}', 0, 'later');
          INSERT INTO entities (id, kb_id, canonical_name) VALUES ('{ent}', '{kb}', 'e');
          INSERT INTO facts (id, kb_id, subject_id, object_id, confidence, valid_from, valid_from_precision, layer, phrase)
            VALUES ('{statement}', '{kb}', '{ent}', '{ent}', 0.9, '2023-01-01', 'day', 'open', 'meets'),
