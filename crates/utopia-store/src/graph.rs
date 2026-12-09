@@ -1291,6 +1291,31 @@ pub async fn add_evidence_located(
     proposed: Option<&str>,
     span: Option<(i32, i32)>,
 ) -> AppResult<()> {
+    write_evidence(pool, fact_id, chunk_id, quote, proposed, span, None).await
+}
+
+/// [`add_evidence`] for a passage a re-push carried over unchanged (RC-046): the fact's evidence row on chunk `from` (the previous version)
+/// moves onto `chunk_id` instead of a second row being written beside it, keeping its witness. Without a row on `from` it is [`add_evidence`]
+pub async fn move_evidence(
+    pool: &PgPool,
+    fact_id: Uuid,
+    from: Uuid,
+    chunk_id: Uuid,
+    quote: Option<&str>,
+    proposed: Option<&str>,
+) -> AppResult<()> {
+    write_evidence(pool, fact_id, chunk_id, quote, proposed, None, Some(from)).await
+}
+
+async fn write_evidence(
+    pool: &PgPool,
+    fact_id: Uuid,
+    chunk_id: Uuid,
+    quote: Option<&str>,
+    proposed: Option<&str>,
+    span: Option<(i32, i32)>,
+    moved_from: Option<Uuid>,
+) -> AppResult<()> {
     // Evidence records its version when written: which version of which document it came from (the basis for S3 version reconciliation and the "evidence stale" check)
     // On conflict, the surface predicate is filled in rather than skipping the whole row: a re-extraction mostly hits existing (fact, chunk) pairs,
     // and DO NOTHING would leave this column forever empty for stored evidence. It is filled only when the original is empty, never overwritten —
@@ -1325,11 +1350,17 @@ pub async fn add_evidence_located(
             None => break,
         }
     }
+    // A moved row leaves `moved_from` and lands here with the witness it had; with nothing to move (`$7` empty, or no row there) this is a plain write
     sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
-                                    quote_start, quote_end)
-         SELECT $1, $2, $3, left($4, 120), c.document_id, c.doc_version, $5, $6
-         FROM chunks c WHERE c.id = $2
+        "WITH moved AS (
+             DELETE FROM fact_evidence WHERE fact_id = $1 AND chunk_id = $7
+             RETURNING attested_at, attested_by
+         )
+         INSERT INTO fact_evidence (fact_id, chunk_id, quote, proposed_predicate, document_id, doc_version,
+                                    quote_start, quote_end, attested_at, attested_by)
+         SELECT $1, $2, $3, left($4, 120), c.document_id, c.doc_version, $5, $6,
+                m.attested_at, m.attested_by
+         FROM chunks c LEFT JOIN moved m ON true WHERE c.id = $2
          ON CONFLICT (fact_id, chunk_id) DO UPDATE
            SET proposed_predicate = COALESCE(fact_evidence.proposed_predicate, EXCLUDED.proposed_predicate),
                quote_start = COALESCE(fact_evidence.quote_start, EXCLUDED.quote_start),
@@ -1341,6 +1372,7 @@ pub async fn add_evidence_located(
     .bind(proposed)
     .bind(span.map(|(s, _)| s))
     .bind(span.map(|(_, e)| e))
+    .bind(moved_from)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

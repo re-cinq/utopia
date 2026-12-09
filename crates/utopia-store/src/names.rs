@@ -12,7 +12,7 @@
 //! - Listing facts: `not_a_name` — in the entity panel, review cards, degree counts, and rules, a name does not count
 //!   as a "fact": it cannot pass as evidence, and it cannot inflate the count.
 
-use crate::graph::{add_evidence, insert_value_fact, Validity};
+use crate::graph::{add_evidence, insert_value_fact, move_evidence, Validity};
 use crate::resolution::{fold_markdown_markers, normalize_name};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -99,6 +99,32 @@ pub async fn record(
     if let Some(s) = source {
         add_evidence(pool, fact_id, s.chunk_id, Some(s.quote), Some(KNOWN_AS)).await?;
     }
+    Ok(Some(fact_id))
+}
+
+/// [`record`] for a name a re-push carried over unchanged from chunk `from`, its previous version (RC-046): the name's evidence row there
+/// moves onto the new chunk instead of a second row being written beside it. Without a row on `from` it is [`record`]
+pub async fn record_carried(
+    pool: &PgPool,
+    kb_id: Uuid,
+    entity_id: Uuid,
+    name: &str,
+    source: NameSource<'_>,
+    from: Uuid,
+    attested_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> AppResult<Option<Uuid>> {
+    let Some(fact_id) = record(pool, kb_id, entity_id, name, None, attested_at).await? else {
+        return Ok(None);
+    };
+    move_evidence(
+        pool,
+        fact_id,
+        from,
+        source.chunk_id,
+        Some(source.quote),
+        Some(KNOWN_AS),
+    )
+    .await?;
     Ok(Some(fact_id))
 }
 

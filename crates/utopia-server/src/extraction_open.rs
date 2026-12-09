@@ -294,7 +294,7 @@ impl PushedRaw {
 #[derive(Default)]
 struct Carried {
     statements: HashMap<usize, Uuid>,
-    entities: HashMap<String, Uuid>,
+    entities: utopia_store::pushed_memo::CarriedEntities,
 }
 
 /// The second half-step for a chunk: write the parsed reply as statements, names and evidence (#588 cut 1).
@@ -342,6 +342,7 @@ async fn apply_open_extraction(
     // Described things: first record their name and category word, and build them only once a statement points to them (see `place`)
     let mut deferred: HashMap<String, (String, String)> = HashMap::new();
     let pushed_raw = pushed.then(|| PushedRaw::parse(&chunk.text));
+    let carried_from = carried.entities.from;
     for e in &extraction.entities {
         let name = e.name.trim();
         if name.is_empty() {
@@ -355,7 +356,7 @@ async fn apply_open_extraction(
         let carried = pushed_raw
             .as_ref()
             .and_then(|raw| raw.entities.get(e.raw_index))
-            .and_then(|key| carried.entities.get(key).copied());
+            .and_then(|key| carried.entities.by_key.get(key).copied());
         let id = if e.named {
             let id = match carried {
                 Some(id) => id,
@@ -403,18 +404,36 @@ async fn apply_open_extraction(
             // When the name is literally in this chunk's source text, back-fill the name fact's provenance (0041). Memory logs do not get this:
             // whether that sentence counts as provenance waits for a person's nod (0018)
             if !await_nod && span_in_quote(name, &chunk.text) {
-                let _ = utopia_store::names::record(
-                    pool,
-                    kb_id,
-                    id,
-                    name,
-                    Some(utopia_store::names::NameSource {
-                        chunk_id: chunk.id,
-                        quote: name,
-                    }),
-                    attested_at,
-                )
-                .await;
+                let source = utopia_store::names::NameSource {
+                    chunk_id: chunk.id,
+                    quote: name,
+                };
+                // A name a re-push carried over moves its evidence from the previous version (RC-046)
+                let _ = match carried.and(carried_from) {
+                    Some(from) => {
+                        utopia_store::names::record_carried(
+                            pool,
+                            kb_id,
+                            id,
+                            name,
+                            source,
+                            from,
+                            attested_at,
+                        )
+                        .await
+                    }
+                    None => {
+                        utopia_store::names::record(
+                            pool,
+                            kb_id,
+                            id,
+                            name,
+                            Some(source),
+                            attested_at,
+                        )
+                        .await
+                    }
+                };
             }
             if let Some(key) = pushed_raw
                 .as_ref()
