@@ -494,16 +494,29 @@ fn report(
 #[derive(Clone)]
 pub struct GoogleIdentity {
     metadata_base: String,
+    held_token: std::sync::Arc<futures_util::lock::Mutex<Option<String>>>,
 }
 
 impl GoogleIdentity {
     pub fn at(base_url: &str) -> Self {
         Self {
             metadata_base: base_url.trim_end_matches('/').to_string(),
+            held_token: Default::default(),
         }
     }
 
+    /// Clones share one held token, so concurrent callers fetch it once
     async fn token(&self, http: &reqwest::Client) -> anyhow::Result<String> {
+        let mut held = self.held_token.lock().await;
+        if let Some(token) = held.as_ref() {
+            return Ok(token.clone());
+        }
+        let fetched = self.fetch_token(http).await?;
+        *held = Some(fetched.clone());
+        Ok(fetched)
+    }
+
+    async fn fetch_token(&self, http: &reqwest::Client) -> anyhow::Result<String> {
         let url = format!(
             "{}/computeMetadata/v1/instance/service-accounts/default/token",
             self.metadata_base
@@ -2458,6 +2471,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply, "hello");
+    }
+
+    #[tokio::test]
+    async fn two_clients_sharing_a_google_identity_fetch_its_3599_second_token_once() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path(
+                "/computeMetadata/v1/instance/service-accounts/default/token",
+            ))
+            .and(header("Metadata-Flavor", "Google"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.shared", "expires_in": 3599, "token_type": "Bearer" })))
+            .expect(1)
+            .mount(&metadata_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer ya29.shared"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "hello" } }] })))
+            .expect(2)
+            .mount(&model_server)
+            .await;
+        let identity = GoogleIdentity::at(&metadata_server.uri());
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        for _ in 0..2 {
+            let client =
+                LlmClient::for_chat(&model_server.uri(), None, "google/gemini-3-flash-preview")
+                    .with_google_identity(identity.clone());
+            assert_eq!(client.chat(&messages).await.unwrap(), "hello");
+        }
     }
 
     #[test]
