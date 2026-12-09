@@ -2,7 +2,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
-use utopia_core::models::{LlmSettings, Role};
+use utopia_core::models::{LlmSettings, ModelDefaults, Role};
 use utopia_llm::ChatMessage;
 use uuid::Uuid;
 
@@ -18,8 +18,16 @@ pub async fn get(
     Path(workspace_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::workspaces::require_role(&state.pool, user.id, workspace_id, Role::Admin).await?;
-    let s = utopia_store::settings::get(&state.pool, workspace_id).await?;
-    Ok(Json(match s {
+    let own = utopia_store::settings::own(&state.pool, workspace_id).await?;
+    Ok(Json(settings_view(
+        own.as_ref(),
+        utopia_store::settings::model_defaults(),
+    )))
+}
+
+/// The workspace's own fields, plus the deployment's defaults when it has any.
+fn settings_view(own: Option<&LlmSettings>, defaults: &ModelDefaults) -> serde_json::Value {
+    let mut view = match own {
         None => json!({}),
         Some(s) => json!({
             "chat_base_url": s.chat_base_url,
@@ -39,7 +47,21 @@ pub async fn get(
             "transcribe_model": s.transcribe_model,
             "has_transcribe_key": s.transcribe_api_key.as_deref().is_some_and(|k| !k.is_empty()),
         }),
-    }))
+    };
+    let mut default_fields = serde_json::Map::new();
+    if defaults.has_chat() {
+        default_fields.insert("chat_base_url".into(), json!(defaults.chat_base_url));
+        default_fields.insert("chat_model".into(), json!(defaults.chat_model));
+    }
+    if defaults.has_embeddings() {
+        default_fields.insert("embed_base_url".into(), json!(defaults.embed_base_url));
+        default_fields.insert("embed_model".into(), json!(defaults.embed_model));
+        default_fields.insert("embed_dim".into(), json!(defaults.embed_dim));
+    }
+    if !default_fields.is_empty() {
+        view["defaults"] = default_fields.into();
+    }
+    view
 }
 
 #[derive(Deserialize)]
@@ -578,5 +600,36 @@ mod tests {
         let cards: Vec<_> = all.as_object().unwrap().keys().collect();
         assert_eq!(cards, ["chat", "embed", "ocr", "transcribe"], "{all}");
         assert_eq!(bodies(&chat).await.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod settings_view_tests {
+    use serde_json::json;
+    use utopia_core::models::ModelDefaults;
+
+    #[test]
+    fn a_workspace_with_no_settings_is_shown_only_the_default_gemini_models() {
+        let chat_base_url =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
+        let embed_base_url = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
+        let defaults = ModelDefaults {
+            chat_base_url: Some(chat_base_url.into()),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: Some(embed_base_url.into()),
+            embed_model: Some("google/gemini-embedding-001".into()),
+            embed_dim: Some(3072),
+        };
+
+        assert_eq!(
+            super::settings_view(None, &defaults),
+            json!({ "defaults": {
+                "chat_base_url": chat_base_url,
+                "chat_model": "google/gemini-3-flash-preview",
+                "embed_base_url": embed_base_url,
+                "embed_model": "google/gemini-embedding-001",
+                "embed_dim": 3072,
+            } })
+        );
     }
 }

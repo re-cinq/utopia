@@ -29,14 +29,19 @@ fn opened(mut s: LlmSettings) -> AppResult<LlmSettings> {
     Ok(s)
 }
 
-pub async fn get(pool: &PgPool, workspace_id: Uuid) -> AppResult<Option<LlmSettings>> {
+/// What the workspace typed, without the deployment's defaults: for the settings page.
+pub async fn own(pool: &PgPool, workspace_id: Uuid) -> AppResult<Option<LlmSettings>> {
     let row: Option<LlmSettings> =
         sqlx::query_as("SELECT * FROM llm_settings WHERE workspace_id = $1")
             .bind(workspace_id)
             .fetch_optional(pool)
             .await?;
-    let own = row.map(opened).transpose()?;
-    Ok(model_defaults().applied_to(workspace_id, own))
+    row.map(opened).transpose()
+}
+
+/// What the workspace runs with: its own settings completed by the deployment's defaults.
+pub async fn get(pool: &PgPool, workspace_id: Uuid) -> AppResult<Option<LlmSettings>> {
+    Ok(model_defaults().applied_to(workspace_id, own(pool, workspace_id).await?))
 }
 
 /// Upsert; passing None for api_key keeps the old value (the frontend does not send keys back).
