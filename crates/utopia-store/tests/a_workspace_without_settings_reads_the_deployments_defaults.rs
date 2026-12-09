@@ -5,8 +5,56 @@
 
 use sqlx::PgPool;
 use utopia_core::models::ModelDefaults;
-use utopia_store::{kbs, settings};
+use utopia_store::{kbs, model_limits, settings};
 use uuid::Uuid;
+
+const CHAT_URL: &str =
+    "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
+const EMBED_URL: &str = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
+
+fn install_gemini_defaults() {
+    settings::install_model_defaults(ModelDefaults {
+        chat_base_url: Some(CHAT_URL.into()),
+        chat_model: Some("google/gemini-3-flash-preview".into()),
+        embed_base_url: Some(EMBED_URL.into()),
+        embed_model: Some("google/gemini-embedding-001".into()),
+        embed_dim: Some(3072),
+    });
+}
+
+#[tokio::test]
+async fn the_default_gemini_3_flash_and_gemini_embedding_001_are_listed_as_models_in_use(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    install_gemini_defaults();
+
+    let mut defaults_in_use: Vec<_> = model_limits::models_in_use(&pool)
+        .await?
+        .into_iter()
+        .filter(|(base_url, _, _)| base_url == CHAT_URL || base_url == EMBED_URL)
+        .collect();
+    defaults_in_use.sort();
+
+    pool.close().await;
+    let mut expected = vec![
+        (
+            CHAT_URL.to_string(),
+            "google/gemini-3-flash-preview".to_string(),
+            "chat".to_string(),
+        ),
+        (
+            EMBED_URL.to_string(),
+            "google/gemini-embedding-001".to_string(),
+            "embed".to_string(),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(defaults_in_use, expected);
+    Ok(())
+}
 
 #[tokio::test]
 async fn a_workspace_with_no_settings_row_reads_the_default_gemini_models_and_its_base_is_ready_to_chat(
@@ -15,18 +63,7 @@ async fn a_workspace_with_no_settings_row_reads_the_default_gemini_models_and_it
         return Ok(());
     };
     let pool = PgPool::connect(&url).await?;
-    settings::install_model_defaults(ModelDefaults {
-        chat_base_url: Some(
-            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
-                .into(),
-        ),
-        chat_model: Some("google/gemini-3-flash-preview".into()),
-        embed_base_url: Some(
-            "https://aiplatform.googleapis.com/v1/projects/p/locations/global".into(),
-        ),
-        embed_model: Some("google/gemini-embedding-001".into()),
-        embed_dim: Some(3072),
-    });
+    install_gemini_defaults();
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::raw_sql(&format!(
         "INSERT INTO organizations(id,name) VALUES ('{org}','model-defaults');

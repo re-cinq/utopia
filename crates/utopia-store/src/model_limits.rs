@@ -102,9 +102,9 @@ pub async fn set_default(pool: &PgPool, value: i32) -> AppResult<()> {
     Ok(())
 }
 
-/// Models actually in use in the deployment (those that appeared in any workspace setting), for the admin page to list as configurable.
+/// Models in any workspace's settings and the deployment's default models, for the admin page to list as configurable.
 pub async fn models_in_use(pool: &PgPool) -> AppResult<Vec<(String, String, String)>> {
-    Ok(sqlx::query_as(
+    let mut models: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT DISTINCT chat_base_url, chat_model, 'chat' FROM llm_settings
           WHERE chat_base_url IS NOT NULL AND chat_model IS NOT NULL
          UNION
@@ -112,5 +112,24 @@ pub async fn models_in_use(pool: &PgPool) -> AppResult<Vec<(String, String, Stri
           WHERE embed_base_url IS NOT NULL AND embed_model IS NOT NULL",
     )
     .fetch_all(pool)
-    .await?)
+    .await?;
+    let defaults = crate::settings::model_defaults();
+    let default_models = [
+        defaults
+            .chat_base_url
+            .clone()
+            .zip(defaults.chat_model.clone())
+            .map(|(base_url, model)| (base_url, model, "chat".to_string())),
+        defaults
+            .embed_base_url
+            .clone()
+            .zip(defaults.embed_model.clone())
+            .map(|(base_url, model)| (base_url, model, "embed".to_string())),
+    ];
+    for default_model in default_models.into_iter().flatten() {
+        if !models.contains(&default_model) {
+            models.push(default_model);
+        }
+    }
+    Ok(models)
 }
