@@ -36,7 +36,7 @@ On GKE the pod can call Vertex AI as a Google service account, so no key is past
 
 A workspace that typed its own endpoint and model keeps them. To move such a workspace to the default, clear its chat and embedding settings on the settings page; the card then says it is using the deployment default. Clear the embedding settings only if the default embedding model and dimensions are the ones its documents were embedded with, or embed its documents again.
 
-To check the identity from the pod: `curl -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email` prints the Google service account.
+The pod's image has no `curl`, so check the identity from a debug container in the pod, which shares its network and identity: `kubectl debug -n <namespace> <pod> -it --image=curlimages/curl -- curl -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email` prints the Google service account.
 
 ## Backups and restore
 

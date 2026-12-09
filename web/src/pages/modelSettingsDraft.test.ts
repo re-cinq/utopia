@@ -63,6 +63,21 @@ describe("deployment default", () => {
     });
   });
 
+  it("returns the Gemini 3 Flash default for a chat card with only its own deepseek-flash model saved", () => {
+    const saved: LlmSettingsView = {
+      chat_model: "deepseek-flash",
+      defaults: {
+        chat_base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+        chat_model: "google/gemini-3-flash-preview",
+      },
+    };
+
+    expect(deploymentDefault(saved, "chat")).toEqual({
+      base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+      model: "google/gemini-3-flash-preview",
+    });
+  });
+
   it("returns gemini-embedding-001 for the embed card and null for a chat card without a default", () => {
     const saved: LlmSettingsView = {
       defaults: {
@@ -77,5 +92,28 @@ describe("deployment default", () => {
       model: "google/gemini-embedding-001",
     });
     expect(deploymentDefault(saved, "chat")).toBeNull();
+  });
+});
+
+describe("saved model fields", () => {
+  it("leaves the chat and embedding inputs empty for a view holding only deployment defaults", () => {
+    const saved: LlmSettingsView = {
+      defaults: {
+        chat_base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+        chat_model: "google/gemini-3-flash-preview",
+        embed_base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global",
+        embed_model: "google/gemini-embedding-001",
+        embed_dim: 3072,
+      },
+    };
+
+    const fields = savedModelFields(saved);
+
+    expect([fields.chat_base_url, fields.chat_model, fields.embed_base_url, fields.embed_model]).toEqual([
+      "",
+      "",
+      "",
+      "",
+    ]);
   });
 });

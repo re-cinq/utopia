@@ -20,19 +20,25 @@ Measured against Vertex in `re-cinq-internal` on 9 Dec 2026:
 ## Decision
 
 **A model client may call as the pod's Google identity.** It asks the metadata server for an access token and sends it as
-the Bearer value. ([validated by a_client_with_a_google_identity_sends_the_metadata_servers_token_as_bearer](crates/utopia-llm/src/lib.rs#L2602))
+the Bearer value. ([validated by a_client_with_a_google_identity_sends_the_metadata_servers_token_as_bearer](crates/utopia-llm/src/lib.rs#L2620))
 The token is held for the process and shared by every client, since the embedder builds a client per document,
-([validated by two_clients_sharing_a_google_identity_fetch_its_3599_second_token_once](crates/utopia-llm/src/lib.rs#L2636))
-and it is fetched again one minute before it expires. ([validated by a_google_identity_token_with_30_seconds_left_is_fetched_again_for_the_next_request](crates/utopia-llm/src/lib.rs#L2673))
-The metadata server gets three seconds to answer, because every client waits on the same token; when it stalls or answers
-without a token, the call fails and nothing is sent to the model.
-([validated by a_google_identity_chat_fails_within_6_seconds_when_the_metadata_server_stalls_30](crates/utopia-llm/src/lib.rs#L2750),
-[validated by a_google_identity_chat_fails_without_calling_the_model_when_the_metadata_reply_has_no_access_token](crates/utopia-llm/src/lib.rs#L2795))
+([validated by two_clients_sharing_a_google_identity_fetch_its_3599_second_token_once](crates/utopia-llm/src/lib.rs#L2654))
+and it is fetched again one minute before it expires. ([validated by a_google_identity_token_with_30_seconds_left_is_fetched_again_for_the_next_request](crates/utopia-llm/src/lib.rs#L2691))
+The metadata server gets three seconds to answer; when it stalls or answers without a token, the call fails and nothing is
+sent to the model.
+([validated by a_google_identity_chat_fails_within_6_seconds_when_the_metadata_server_stalls_30](crates/utopia-llm/src/lib.rs#L2768),
+[validated by a_google_identity_chat_fails_without_calling_the_model_when_the_metadata_reply_has_no_access_token](crates/utopia-llm/src/lib.rs#L2813))
+No caller waits for another's fetch, so calls made together all fail within those three seconds instead of one after another.
+([validated by two_chats_sharing_a_google_identity_both_fail_within_5_seconds_when_the_metadata_server_stalls_30](crates/utopia-llm/src/lib.rs#L2918))
 
 **Such a client embeds through Vertex's own `:predict` method.** The model is named as Vertex's chat names it,
-`publisher/model`. ([validated by a_google_identity_client_embeds_hello_and_world_through_vertex_predict_in_order](crates/utopia-llm/src/lib.rs#L2709))
-A model named without its publisher is refused.
-([validated by a_google_identity_embedding_of_gemini_embedding_001_without_publisher_is_refused](crates/utopia-llm/src/lib.rs#L2832))
+`publisher/model`. ([validated by a_google_identity_client_embeds_hello_and_world_through_vertex_predict_in_order](crates/utopia-llm/src/lib.rs#L2727))
+A model named without its publisher is refused, and so is a name that could change the request path, since the token goes
+wherever that path leads.
+([validated by a_google_identity_embedding_of_gemini_embedding_001_without_publisher_is_refused](crates/utopia-llm/src/lib.rs#L2850),
+[validated by a_google_identity_embedding_of_a_model_climbing_out_of_the_path_is_refused_unsent](crates/utopia-llm/src/lib.rs#L2878))
+A reply with fewer vectors than texts is refused.
+([validated by a_google_identity_embedding_of_hello_and_world_is_refused_when_vertex_predicts_one](crates/utopia-llm/src/lib.rs#L2960))
 
 **The deployment names the one base URL that is called this way, in `UTOPIA_GOOGLE_IDENTITY_FOR`.** Only a client with no key of
 its own, for an endpoint at that URL or on a path under it, carries the token. A keyless endpoint anywhere else stays keyless,
@@ -54,11 +60,14 @@ workspace left behind for that group is not sent.
 The same holds the other way round: a workspace's own embedding endpoint, key, model and dimension are kept.
 ([validated by a_workspace_with_its_own_embedding_endpoint_keeps_it_and_chats_with_the_default_gemini_3_flash](crates/utopia-core/src/models.rs#L2038))
 A group the workspace typed only half of, a base URL without a model, is replaced by the default whole.
-([validated by a_half_typed_chat_base_url_and_key_are_replaced_by_the_default_chat_model_and_lose_the_key](crates/utopia-core/src/models.rs#L2009))
+([validated by a_half_typed_chat_base_url_and_key_are_replaced_by_the_default_chat_model_and_lose_the_key](crates/utopia-core/src/models.rs#L2009),
+[validated by a_half_typed_embedding_base_url_and_key_without_a_model_are_replaced_by_the_default_gemini_embedding_001_and_lose_the_key](crates/utopia-core/src/models.rs#L2076))
+A deployment may set the chat default alone; a workspace then has no embedding model until it sets one.
+([validated by with_only_chat_defaults_a_workspace_with_no_settings_chats_with_gemini_3_flash_and_has_no_embeddings](crates/utopia-core/src/models.rs#L2108))
 
 **A deployment that sets no defaults behaves as before.** A workspace with no settings has none,
-([validated by without_defaults_a_workspace_with_no_settings_has_none](crates/utopia-core/src/models.rs#L2076))
-and a half-typed endpoint is returned as typed. ([validated by without_defaults_a_half_typed_deepseek_endpoint_keeps_its_url_and_key](crates/utopia-core/src/models.rs#L2083))
+([validated by without_defaults_a_workspace_with_no_settings_has_none](crates/utopia-core/src/models.rs#L2136))
+and a half-typed endpoint is returned as typed. ([validated by without_defaults_a_half_typed_deepseek_endpoint_keeps_its_url_and_key](crates/utopia-core/src/models.rs#L2143))
 
 **The defaults are applied where a workspace's settings are read, not copied into its row.** Every caller of
 `settings::get` gets them, a base of such a workspace counts as ready to chat,
@@ -70,8 +79,10 @@ and changing a default later reaches every workspace that has none of its own.
 Only a complete default group is shown.
 ([validated by a_workspace_on_its_own_chat_is_shown_its_fields_and_only_the_chat_defaults_when_the_embedding_default_has_no_model](crates/utopia-server/src/api/settings_routes.rs#L639))
 A card the workspace has not filled says it is using the deployment default and names the model; its inputs stay empty, so
-saving it writes nothing. A card with only a base URL or only a model saved says so too, since it runs on the default.
-([validated by returns the Gemini 3 Flash default for a chat card with only its own base URL saved](web/src/pages/modelSettingsDraft.test.ts#L51)) ([validated by returns the Gemini 3 Flash default for a chat card with no settings of its own](web/src/pages/modelSettingsDraft.test.ts#L24))
+saving it stores no model for that card.
+([validated by leaves the chat and embedding inputs empty for a view holding only deployment defaults](web/src/pages/modelSettingsDraft.test.ts#L99)) A card with only a base URL or only a model saved says so too, since it runs on the default.
+([validated by returns the Gemini 3 Flash default for a chat card with only its own base URL saved](web/src/pages/modelSettingsDraft.test.ts#L51),
+[validated by returns the Gemini 3 Flash default for a chat card with only its own deepseek-flash model saved](web/src/pages/modelSettingsDraft.test.ts#L66)) ([validated by returns the Gemini 3 Flash default for a chat card with no settings of its own](web/src/pages/modelSettingsDraft.test.ts#L24))
 
 **The chart gives the pod the identity and the way to it.** `googleServiceAccount` annotates a ServiceAccount the pod runs
 as, and opens egress to the metadata server, which the policy otherwise fences off with the rest of `169.254.0.0/16`.

@@ -63,7 +63,17 @@ async fn only_a_keyless_client_under_the_named_base_url_carries_the_metadata_ser
             .await
             .unwrap();
     }
-    let authorizations = |requests: Vec<wiremock::Request>| -> Vec<Option<String>> {
+    utopia_llm::LlmClient::for_embeddings(
+        &format!("{}/v1/projects/ours/locations/global", vertex.uri()),
+        None,
+        "google/gemini-embedding-001",
+    )
+    .embed(&["hello".to_string()])
+    .await
+    .ok();
+    let received = vertex.received_requests().await.unwrap();
+    let (chats, embedding) = received.split_at(received.len() - 1);
+    let authorizations = |requests: &[wiremock::Request]| -> Vec<Option<String>> {
         requests
             .iter()
             .map(|r| {
@@ -75,8 +85,10 @@ async fn only_a_keyless_client_under_the_named_base_url_carries_the_metadata_ser
     };
     assert_eq!(
         (
-            authorizations(vertex.received_requests().await.unwrap()),
-            authorizations(elsewhere.received_requests().await.unwrap()),
+            authorizations(chats),
+            authorizations(&elsewhere.received_requests().await.unwrap()),
+            embedding[0].url.path().to_string(),
+            authorizations(embedding),
         ),
         (
             vec![
@@ -86,6 +98,9 @@ async fn only_a_keyless_client_under_the_named_base_url_carries_the_metadata_ser
                 Some("Bearer k3y".to_string())
             ],
             vec![None],
+            "/v1/projects/ours/locations/global/publishers/google/models/gemini-embedding-001:predict"
+                .to_string(),
+            vec![Some("Bearer ya29.from-metadata".to_string())],
         )
     );
 }

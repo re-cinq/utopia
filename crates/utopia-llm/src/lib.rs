@@ -493,8 +493,17 @@ fn report(
 /// A request sent with a token about to expire is refused mid-flight.
 const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
-/// The token lock is held while waiting, so a stalled metadata server must not stall every model call
+/// A stalled metadata server must not stall a model call for long; the token lock is not held while waiting
 const METADATA_SERVER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// A publisher or model name that cannot change the request path it is written into
+fn is_vertex_name_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('.')
+        && part
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@'))
+}
 
 struct HeldToken {
     token: String,
@@ -516,18 +525,21 @@ impl GoogleIdentity {
         }
     }
 
-    /// Clones share one held token, so concurrent callers fetch it once
+    /// Clones share one held token; the lock is never held while fetching, so on a cold start a few callers may fetch at once
     async fn token(&self, http: &reqwest::Client) -> anyhow::Result<String> {
-        let mut held = self.held_token.lock().await;
-        let still_usable = held
+        let still_usable = self
+            .held_token
+            .lock()
+            .await
             .as_ref()
-            .filter(|current| current.usable_until > Instant::now());
-        if let Some(current) = still_usable {
-            return Ok(current.token.clone());
+            .filter(|current| current.usable_until > Instant::now())
+            .map(|current| current.token.clone());
+        if let Some(token) = still_usable {
+            return Ok(token);
         }
         let (token, lifetime) = self.fetch_token(http).await?;
         let usable_until = Instant::now() + lifetime.saturating_sub(TOKEN_EXPIRY_MARGIN);
-        *held = Some(HeldToken {
+        *self.held_token.lock().await = Some(HeldToken {
             token: token.clone(),
             usable_until,
         });
@@ -1733,12 +1745,18 @@ impl LlmClient {
         &self,
         texts: &[String],
     ) -> anyhow::Result<(Vec<Vec<f32>>, Option<Usage>)> {
-        let (publisher, model) = self.model.split_once('/').ok_or_else(|| {
-            anyhow::anyhow!(
-                "Vertex embedding model '{}' must be named publisher/model",
-                self.model
-            )
-        })?;
+        let (publisher, model) = self
+            .model
+            .split_once('/')
+            .filter(|(publisher, model)| {
+                is_vertex_name_part(publisher) && is_vertex_name_part(model)
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Vertex embedding model '{}' must be named publisher/model",
+                    self.model
+                )
+            })?;
         let instances: Vec<_> = texts
             .iter()
             .map(|text| json!({ "content": text }))
@@ -2852,6 +2870,122 @@ mod tests {
                 model_requests
             ),
             (true, 0),
+            "failure was: {failure:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_google_identity_embedding_of_a_model_climbing_out_of_the_path_is_refused_unsent() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path_regex(".*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.from-metadata", "expires_in": 3599, "token_type": "Bearer" })))
+            .mount(&metadata_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "predictions": [
+                    { "embeddings": { "statistics": { "token_count": 1, "truncated": false }, "values": [0.1, 0.2] } }
+                ] })))
+            .mount(&model_server)
+            .await;
+        let client = LlmClient::for_embeddings(
+            &model_server.uri(),
+            None,
+            "google/../../../../theirs/models/m",
+        )
+        .with_google_identity(GoogleIdentity::at(&metadata_server.uri()));
+        let outcome = client.embed(&["hello".to_string()]).await;
+        let model_requests = model_server.received_requests().await.unwrap().len();
+        assert_eq!(
+            (
+                outcome
+                    .as_ref()
+                    .err()
+                    .map(|failure| format!("{failure:#}").contains("must be named publisher/model")),
+                model_requests
+            ),
+            (Some(true), 0),
+            "outcome was: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_chats_sharing_a_google_identity_both_fail_within_5_seconds_when_the_metadata_server_stalls_30(
+    ) {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path(
+                "/computeMetadata/v1/instance/service-accounts/default/token",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "access_token": "ya29.late", "expires_in": 3599, "token_type": "Bearer" }))
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&metadata_server)
+            .await;
+        let identity = GoogleIdentity::at(&metadata_server.uri());
+        let first = LlmClient::for_chat(&model_server.uri(), None, "google/gemini-3-flash-preview")
+            .with_google_identity(identity.clone());
+        let second =
+            LlmClient::for_chat(&model_server.uri(), None, "google/gemini-3-flash-preview")
+                .with_google_identity(identity);
+        let ask = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let (first_reply, second_reply) = tokio::join!(first.chat(&ask), second.chat(&ask));
+            (first_reply.is_err(), second_reply.is_err())
+        })
+        .await;
+        assert_eq!(
+            outcome.ok(),
+            Some((true, true)),
+            "expected Some((first chat failed, second chat failed)); None means the 5 s timeout elapsed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_google_identity_embedding_of_hello_and_world_is_refused_when_vertex_predicts_one() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path(
+                "/computeMetadata/v1/instance/service-accounts/default/token",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.from-metadata", "expires_in": 3599, "token_type": "Bearer" })))
+            .mount(&metadata_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "predictions": [
+                    { "embeddings": { "statistics": { "token_count": 1, "truncated": false }, "values": [0.1, 0.2] } }
+                ] })))
+            .mount(&model_server)
+            .await;
+        let client =
+            LlmClient::for_embeddings(&model_server.uri(), None, "google/gemini-embedding-001")
+                .with_google_identity(GoogleIdentity::at(&metadata_server.uri()));
+        let failure = client
+            .embed(&["hello".to_string(), "world".to_string()])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{failure:#}").contains("Embedding response has 1 items for 2 inputs"),
             "failure was: {failure:#}"
         );
     }

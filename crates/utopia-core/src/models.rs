@@ -2073,6 +2073,66 @@ mod model_defaults_tests {
     }
 
     #[test]
+    fn a_half_typed_embedding_base_url_and_key_without_a_model_are_replaced_by_the_default_gemini_embedding_001_and_lose_the_key(
+    ) {
+        let workspace_id = Uuid::new_v4();
+        let own_half_typed = LlmSettings {
+            embed_base_url: Some("https://api.openai.com/v1".into()),
+            embed_api_key: Some("sk-own".into()),
+            embed_model: None,
+            embed_dim: Some(1536),
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = vertex_defaults()
+            .applied_to(workspace_id, Some(own_half_typed))
+            .unwrap();
+
+        assert_eq!(
+            (
+                applied.embed_base_url,
+                applied.embed_api_key,
+                applied.embed_model,
+                applied.embed_dim
+            ),
+            (
+                Some(EMBED_URL.into()),
+                None,
+                Some("google/gemini-embedding-001".into()),
+                Some(3072)
+            )
+        );
+    }
+
+    #[test]
+    fn with_only_chat_defaults_a_workspace_with_no_settings_chats_with_gemini_3_flash_and_has_no_embeddings(
+    ) {
+        let workspace_id = Uuid::new_v4();
+        let chat_only_defaults = ModelDefaults {
+            chat_base_url: Some(CHAT_URL.into()),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            ..ModelDefaults::default()
+        };
+
+        let applied = chat_only_defaults.applied_to(workspace_id, None).unwrap();
+
+        assert_eq!(
+            (
+                applied.chat_model,
+                applied.embed_base_url,
+                applied.embed_model,
+                applied.embed_dim
+            ),
+            (
+                Some("google/gemini-3-flash-preview".into()),
+                None,
+                None,
+                None
+            )
+        );
+    }
+
+    #[test]
     fn without_defaults_a_workspace_with_no_settings_has_none() {
         let applied = ModelDefaults::default().applied_to(Uuid::new_v4(), None);
 
