@@ -1,6 +1,8 @@
 # RC-006 · A pushed item closes what its new version stopped stating
 
 > re:cinq fork only. Status: accepted 2026-11-05. Upstream: deeplethe/utopia#1478, pairs with deeplethe/utopia#1477.
+>
+> *Revised 2026-12-09 by [RC-048](RC-048-a-re-push-that-drops-nothing-runs-no-close.md): a re-push that carried over every statement of its previous version runs no close.*
 
 ## Context
 

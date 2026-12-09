@@ -162,6 +162,35 @@ pub async fn carry_over(
     chunk_id: Uuid,
     keys: &[String],
 ) -> AppResult<HashMap<usize, Uuid>> {
+    Ok(carry_over_counted(pool, document_id, chunk_id, keys)
+        .await?
+        .statements)
+}
+
+/// What [`carry_over_counted`] carried over, and how many live statements the previous version had remembered
+#[derive(Debug, Default)]
+pub struct CarriedOver {
+    /// Original position in the new chunk → the fact carried onto it
+    pub statements: HashMap<usize, Uuid>,
+    /// The previous version's remembered statements whose facts were live when it was read; 0 without a previous version
+    pub remembered: usize,
+}
+
+impl CarriedOver {
+    /// Whether this is a re-push that carried over every live statement its previous version had (RC-048): nothing of that
+    /// version was dropped, so no statement can have been left resting only on superseded chunks by it
+    pub fn dropped_nothing(&self) -> bool {
+        self.remembered > 0 && self.statements.len() >= self.remembered
+    }
+}
+
+/// [`carry_over`], also answering how many statements the previous version had remembered (RC-048)
+pub async fn carry_over_counted(
+    pool: &PgPool,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    keys: &[String],
+) -> AppResult<CarriedOver> {
     let remembered: Vec<(Uuid, String, Uuid)> = sqlx::query_as(&format!(
         "SELECT w.chunk_id, w.key, w.fact_id FROM pushed_statement_writes w
          JOIN facts f ON f.id = w.fact_id
@@ -173,7 +202,11 @@ pub async fn carry_over(
     .fetch_all(pool)
     .await?;
     let Some(&(previous, _, _)) = remembered.first() else {
-        return Ok(HashMap::new());
+        return Ok(CarriedOver::default());
+    };
+    let counted = |statements| CarriedOver {
+        statements,
+        remembered: remembered.len(),
     };
     let mut available: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
     for (_, key, fact_id) in &remembered {
@@ -189,7 +222,7 @@ pub async fn carry_over(
         }
     }
     if reused.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(counted(HashMap::new()));
     }
     // First all of them in one statement (RC-047): the statements nobody holds right now are locked, moved and remembered
     // together, so an item that changed a few lines out of a few hundred costs one round trip here instead of one per statement.
@@ -256,7 +289,7 @@ pub async fn carry_over(
             carried.insert(*raw_index, *fact_id);
         }
     }
-    Ok(carried)
+    Ok(counted(carried))
 }
 
 /// Whether a later version of chunk `c`'s document is one [`PREVIOUS_CHUNK_SQL`] can return: superseded

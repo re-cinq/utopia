@@ -93,6 +93,7 @@ async fn a_repush_of_113_statements_with_3_new_handles_only_the_3() -> anyhow::R
             names_recorded: 3,
             time_to_resolve: false,
             resolve_time_queued: false,
+            close_ran: false,
         }
     );
     f.cleanup().await
@@ -199,6 +200,56 @@ async fn a_repush_whose_carried_time_word_was_not_resolved_queues_resolve_time(
     assert_eq!(
         (work.time_to_resolve, resolve_time_queued(&f, doc).await?),
         (true, true)
+    );
+    f.cleanup().await
+}
+
+/// The live `covers` statements of the base that have no end
+async fn stated_without_an_end(f: &Fixture) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM facts
+          WHERE kb_id = $1 AND layer = 'open' AND phrase = 'covers'
+            AND invalidated_at IS NULL AND valid_to IS NULL",
+    )
+    .bind(f.kb)
+    .fetch_one(&f.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_repush_that_only_adds_statements_runs_no_close() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let (_, first) = push_and_extract(&f, &coverage(3, None), "created").await?;
+
+    let (_, second) = push_and_extract(&f, &coverage(4, None), "updated").await?;
+
+    assert_eq!(
+        (
+            first.close_ran,
+            second.close_ran,
+            stated_without_an_end(&f).await?
+        ),
+        (true, false, 4),
+        "a first push closes as before; a version that drops nothing has nothing to close"
+    );
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_repush_that_drops_a_statement_closes_it() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    push_and_extract(&f, &coverage(3, None), "created").await?;
+
+    let (_, second) = push_and_extract(&f, &coverage(2, None), "updated").await?;
+
+    assert_eq!(
+        (second.close_ran, stated_without_an_end(&f).await?),
+        (true, 2),
+        "the statement the new version no longer states is closed"
     );
     f.cleanup().await
 }
