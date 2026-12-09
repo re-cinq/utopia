@@ -121,9 +121,11 @@ database:
     autovacuum_vacuum_scale_factor: "0.02"
     autovacuum_analyze_scale_factor: "0.01"
     # The ranking above was counted from log lines, which only hold statements over a second. With
-    # these set, CNPG loads pg_stat_statements and creates its extension, and the database counts
-    # every statement's time, rows, block reads and temporary files itself. Loading the library
-    # restarts the single instance (about a minute).
+    # these set, CNPG loads pg_stat_statements, and the database counts every statement's time,
+    # rows, block reads and temporary files itself. CNPG 1.30 does not create the extension:
+    # `CREATE EXTENSION pg_stat_statements` was run once in the utopia database, as postgres, on
+    # 2026-12-09. Loading the library restarted the single instance, which took three and a half
+    # minutes.
     pg_stat_statements.max: "10000"
     pg_stat_statements.track: top
   backup:
