@@ -739,7 +739,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     }
                     // The queue card shows status by binding; only once the recompute is done is this decision "landed"
                     st.emit_review(kb_id);
-                    // The recompute committed and was reported above; when the copy for the rest of the base did not walk it all, the job comes back for it (RC-019):
+                    // The recompute committed and was reported above; when the copy for the rest of the base did not finish, the job comes back for it (RC-019, RC-045):
                     // a busy base parks it like a busy recompute, a failed batch is retried within the job's budget
                     match typed.provenance {
                         utopia_store::materialize::ProvenanceCopy::Done => Ok(()),

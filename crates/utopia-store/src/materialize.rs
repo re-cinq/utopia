@@ -66,7 +66,7 @@ pub struct Outcome {
 /// committed (RC-019).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProvenanceCopy {
-    /// Every live typed row of the base was walked
+    /// Nothing was left to copy: no mark of the base, and its full walk finished (RC-045)
     #[default]
     Done,
     /// Another run held the base, so the copy stopped and gave its connection back: run it again later
@@ -170,7 +170,7 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
 /// The copy for the whole base once the recompute and its reconciliation committed. Neither a busy
 /// base nor a failure undoes the recompute: its rows, their evidence and its outcome are committed
 /// and a copied batch stays copied. The caller reports how it ended
-/// ([`Outcome::provenance`]) and the copy is run again until it walks the whole base (RC-019).
+/// ([`Outcome::provenance`]) and the copy is run again until it finds nothing left (RC-019, RC-045).
 async fn copy_provenance_after(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
     match copy_provenance(pool, kb_id, PROVENANCE_BATCH).await {
         Ok(Some(_)) => ProvenanceCopy::Done,
@@ -404,8 +404,8 @@ async fn materialize_in_tx(
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
     record_unreadable(tx, kb_id, &unreadable).await?;
     // Evidence and role words of the rows written this run (newly created, merged, implied) are copied here, after 3a, so they commit and are reconciled
-    // together with the rows (0070 decision 4). Every other live row of the base gets what it lacks after commit, a batch per transaction
-    // ([`copy_provenance`], RC-019): that part used to run here for the whole base and held this transaction, and its row locks, for an hour.
+    // together with the rows (0070 decision 4). Every other live row of the base whose statements were marked gets what it lacks after commit, a batch per
+    // transaction ([`copy_provenance`], RC-019, RC-045): that part used to run here for the whole base and held this transaction, and its row locks, for an hour.
     copy_written(tx, &written).await?;
     // 3b. Witnesses follow the source statement (0064 decisions 3, 5): typed rows have no provenance of their own. The write entry used by materialization and implied-row
     //     computation fills in the current moment when a statement has no witness (the default for facts written by humans); here it is switched back to the statement's.
@@ -426,7 +426,8 @@ async fn materialize_in_tx(
     ))
 }
 
-/// How many live typed rows one batch of [`copy_provenance`] covers.
+/// How many live typed rows one batch of [`copy_provenance`] covers, in the walk and after it
+/// (RC-045).
 const PROVENANCE_BATCH: i64 = 2_000;
 
 /// Copies the evidence and role words onto the rows this run wrote, inside the recompute's
@@ -446,9 +447,10 @@ async fn copy_written(
     Ok(copied)
 }
 
-/// Copies onto every live typed row of the base the evidence and role words of its source
-/// statements that it does not have yet (0070 decision 4), after the recompute committed, **one
-/// transaction per batch** (RC-019).
+/// Copies onto the live typed rows of the base the evidence and role words of their source
+/// statements that they do not have yet (0070 decision 4), after the recompute committed, **one
+/// transaction per batch** (RC-019), reading only the rows that follow statements marked since the
+/// last copy (RC-045).
 ///
 /// Inside the recompute's transaction (RC-015) the copy held that transaction open for an hour on
 /// `re-cinq/lore-security`, and with it the key-share locks its inserts take on every typed row,
@@ -456,11 +458,20 @@ async fn copy_written(
 /// re-pushing a document) waited for the whole run, the pool filled up and the queue stopped
 /// (2026-12-01, twice). A batch now commits on its own, so a lock is held for one batch.
 ///
+/// A batch reads the oldest marks of the base (`provenance_marks`, migration 9026: a fact gained an
+/// evidence row or a role word, a typed row gained a source, or a typed row came back to life),
+/// copies onto at most `batch` live typed rows that follow those statements, and deletes exactly
+/// the marks whose rows it has all copied ([`copy_step`]). Walking every typed row
+/// took 4–10 hours on that base (2026-12-09) when few statements had changed. Until the base has
+/// had one full walk since the marks exist ([`walk_batch`]), the batches walk the base instead,
+/// from where the last committed batch stopped.
+///
 /// Each batch first tries the base's `typed_materialize` lock, before it touches a row, so no
 /// recompute runs during a batch. When another run holds the base, the copy stops at once and
-/// returns `None`, giving its connection back instead of waiting with it (0051): a row it walked
-/// past may still gain evidence, so a stopped copy is run again until one walks the whole base and
-/// returns the number copied. A copied row stays copied, and the next run skips what is there.
+/// returns `None`, giving its connection back instead of waiting with it (0051): the marks it did
+/// not read stay, and a walk resumes where it stopped, so a stopped copy is run again until one
+/// finds no mark left and returns the number copied. A copied row stays copied, and the next run
+/// skips what is there.
 pub(crate) async fn copy_provenance(
     pool: &PgPool,
     kb_id: Uuid,
@@ -482,7 +493,6 @@ where
     Fut: std::future::Future<Output = AppResult<()>>,
 {
     let mut copied = 0;
-    let mut after = Uuid::nil();
     loop {
         let mut tx = pool.begin().await?;
         let acquired: bool = sqlx::query_scalar(
@@ -495,30 +505,236 @@ where
             tx.rollback().await?;
             return Ok(None);
         }
-        let rows: Vec<Uuid> = sqlx::query_scalar(
-            // Keyed as `(kb_id, id)` so the scan stays on `facts_kb_id_key`: written as `id > $2`
-            // Postgres walked `facts_pkey` through every other base's rows first (over a minute
-            // for one batch of a late base on our cluster; this way 0.2 s).
-            "SELECT id FROM facts
-              WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL
-                AND (kb_id, id) > ($1, $2)
-              ORDER BY kb_id, id LIMIT $3",
-        )
-        .persistent(false)
-        .bind(kb_id)
-        .bind(after)
-        .bind(batch)
-        .fetch_all(&mut *tx)
-        .await?;
-        let Some(&last) = rows.last() else {
-            tx.commit().await?;
+        let step = copy_step(&mut tx, kb_id, batch, || async { Ok(()) }).await?;
+        tx.commit().await?;
+        let Some(n) = step else {
             return Ok(Some(copied));
         };
-        after = last;
-        copied += copy_batch(&mut tx, &rows).await?;
-        tx.commit().await?;
+        copied += n;
         between().await?;
     }
+}
+
+/// One batch of [`copy_provenance`] in the caller's transaction, which holds the base's
+/// `typed_materialize` lock: a batch of the full walk while the base has not finished one, else
+/// at most `batch` typed rows that follow the oldest marks. `None` when there is nothing left to
+/// copy. `before_consume` runs after the batch copied and before it deletes or advances the marks
+/// it worked on (a test commits a mark there).
+///
+/// The batch takes the oldest marks, in order, as long as the rows that follow their statements
+/// stay within `batch`, so a lock is held for at most `batch` rows (RC-019), and deletes exactly
+/// those marks. When the oldest mark alone has more rows than that, the batch copies the next
+/// `batch` of them by id after its `copied_to`, and advances `copied_to` instead; the batch that
+/// finds fewer than `batch` left deletes the mark. A mark is only deleted once every row that
+/// follows its statement was copied.
+pub(crate) async fn copy_step<F, Fut>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    batch: i64,
+    before_consume: F,
+) -> AppResult<Option<u64>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    match walk_batch(tx, kb_id, batch).await? {
+        Walk::Batch(copied) => return Ok(Some(copied)),
+        Walk::BaseGone => return Ok(None),
+        Walk::Finished => {}
+    }
+    let marks: Vec<(i64, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT seq, statement_id, copied_to FROM provenance_marks
+          WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .bind(batch)
+    .fetch_all(&mut **tx)
+    .await?;
+    let Some(&(first_seq, first_statement, first_copied_to)) = marks.first() else {
+        return Ok(None);
+    };
+    let mut statements: Vec<Uuid> = marks.iter().map(|(_, s, _)| *s).collect();
+    statements.sort_unstable();
+    statements.dedup();
+    // Both lookups go by the statement: `typed_fact_sources_statement_idx` (0068) and
+    // `implied_fact_sources_statement_idx` (0073)
+    let counts: std::collections::HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT statement_id, count(*) FROM (
+             SELECT statement_id, fact_id FROM typed_fact_sources WHERE statement_id = ANY($1)
+             UNION
+             SELECT statement_id, fact_id FROM implied_fact_sources WHERE statement_id = ANY($1)) s
+          GROUP BY statement_id",
+    )
+    .persistent(false)
+    .bind(&statements)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+    let rows_of = |statement: &Uuid| counts.get(statement).copied().unwrap_or(0);
+
+    if rows_of(&first_statement) > batch {
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT fact_id FROM (
+                 SELECT fact_id FROM typed_fact_sources WHERE statement_id = $1
+                 UNION
+                 SELECT fact_id FROM implied_fact_sources WHERE statement_id = $1) s
+              WHERE fact_id > $2 ORDER BY fact_id LIMIT $3",
+        )
+        .persistent(false)
+        .bind(first_statement)
+        .bind(first_copied_to.unwrap_or_else(Uuid::nil))
+        .bind(batch)
+        .fetch_all(&mut **tx)
+        .await?;
+        let copied = copy_batch(tx, &rows).await?;
+        before_consume().await?;
+        match rows.last() {
+            Some(&last) if rows.len() as i64 == batch => {
+                sqlx::query(
+                    "UPDATE provenance_marks SET copied_to = $3 WHERE kb_id = $1 AND seq = $2",
+                )
+                .persistent(false)
+                .bind(kb_id)
+                .bind(first_seq)
+                .bind(last)
+                .execute(&mut **tx)
+                .await?;
+            }
+            _ => {
+                sqlx::query("DELETE FROM provenance_marks WHERE kb_id = $1 AND seq = $2")
+                    .persistent(false)
+                    .bind(kb_id)
+                    .bind(first_seq)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
+        return Ok(Some(copied));
+    }
+
+    // The oldest marks whose statements' rows fit in one batch; a statement marked twice counts once
+    let (mut seqs, mut taken) = (Vec::new(), Vec::new());
+    let mut total = 0;
+    for (seq, statement, _) in &marks {
+        if !taken.contains(statement) {
+            if total + rows_of(statement) > batch {
+                break;
+            }
+            total += rows_of(statement);
+            taken.push(*statement);
+        }
+        seqs.push(*seq);
+    }
+    let mut rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT fact_id FROM typed_fact_sources WHERE statement_id = ANY($1)
+         UNION
+         SELECT fact_id FROM implied_fact_sources WHERE statement_id = ANY($1)",
+    )
+    .persistent(false)
+    .bind(&taken)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.sort_unstable();
+    let copied = copy_batch(tx, &rows).await?;
+    before_consume().await?;
+    // Exactly the marks this batch read. Sequence values are not handed out in commit order: a mark
+    // with a lower `seq` than one read here may commit after this batch's copy read the evidence,
+    // so `seq <= max` would delete a mark whose evidence was not copied.
+    sqlx::query("DELETE FROM provenance_marks WHERE kb_id = $1 AND seq = ANY($2)")
+        .persistent(false)
+        .bind(kb_id)
+        .bind(&seqs)
+        .execute(&mut **tx)
+        .await?;
+    Ok(Some(copied))
+}
+
+/// What one call of [`walk_batch`] did.
+enum Walk {
+    /// A batch of the walk ran (0 rows for the batch that recorded the walk as finished)
+    Batch(u64),
+    /// The base has finished its walk: the marks take over
+    Finished,
+    /// The base no longer exists: nothing to copy, and nothing written
+    BaseGone,
+}
+
+/// One batch of the base's full walk, while the base has not finished one since the marks exist
+/// (RC-045): the next `batch` live typed rows by id after where the last committed batch stopped.
+/// [`Walk::Finished`] once the walk is finished, so the marks take over, and [`Walk::BaseGone`]
+/// without writing anything when the base no longer exists.
+///
+/// A base starts its walk with its first copy. Marks written before or during the walk stay: the
+/// copy reads them once the walk is finished, as any other marks, a batch per transaction (rows a
+/// batch walked past can still gain evidence, and that marks their statements). The batch that
+/// finds no row left records that the walk is finished.
+async fn walk_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    batch: i64,
+) -> AppResult<Walk> {
+    let walk: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT walked_to, completed_at IS NOT NULL FROM typed_provenance_walks WHERE kb_id = $1",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let after = match walk {
+        Some((_, true)) => return Ok(Walk::Finished),
+        Some((walked_to, false)) => walked_to,
+        None => {
+            // Only for a base that exists, holding its row until this batch commits, so a base deleted
+            // meanwhile (between two batches, or before a queued job started) gets no walk again
+            let started = sqlx::query(
+                "INSERT INTO typed_provenance_walks (kb_id, walked_to)
+                 SELECT id, $2 FROM knowledge_bases WHERE id = $1 FOR KEY SHARE",
+            )
+            .persistent(false)
+            .bind(kb_id)
+            .bind(Uuid::nil())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if started == 0 {
+                return Ok(Walk::BaseGone);
+            }
+            Uuid::nil()
+        }
+    };
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        // Keyed as `(kb_id, id)` so the scan stays on `facts_kb_id_key`: written as `id > $2`
+        // Postgres walked `facts_pkey` through every other base's rows first (over a minute
+        // for one batch of a late base on our cluster; this way 0.2 s).
+        "SELECT id FROM facts
+          WHERE kb_id = $1 AND layer = 'typed' AND invalidated_at IS NULL
+            AND (kb_id, id) > ($1, $2)
+          ORDER BY kb_id, id LIMIT $3",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .bind(after)
+    .bind(batch)
+    .fetch_all(&mut **tx)
+    .await?;
+    let Some(&last) = rows.last() else {
+        sqlx::query("UPDATE typed_provenance_walks SET completed_at = now() WHERE kb_id = $1")
+            .persistent(false)
+            .bind(kb_id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(Walk::Batch(0));
+    };
+    let copied = copy_batch(tx, &rows).await?;
+    sqlx::query("UPDATE typed_provenance_walks SET walked_to = $2 WHERE kb_id = $1")
+        .persistent(false)
+        .bind(kb_id)
+        .bind(last)
+        .execute(&mut **tx)
+        .await?;
+    Ok(Walk::Batch(copied))
 }
 
 /// One batch of [`copy_provenance`]: the given typed rows, each checked again to be live, and
@@ -1115,3 +1331,7 @@ mod period_tests;
 #[cfg(test)]
 #[path = "materialize_provenance_tests.rs"]
 mod provenance_tests;
+
+#[cfg(test)]
+#[path = "materialize_provenance_marks_tests.rs"]
+mod provenance_marks_tests;

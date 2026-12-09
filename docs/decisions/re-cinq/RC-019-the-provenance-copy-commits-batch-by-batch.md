@@ -1,7 +1,9 @@
 # RC-019 · The provenance copy commits batch by batch
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed. Revises
-> [RC-015](RC-015-a-typed-row-copies-its-provenance-in-batches.md).
+> [RC-015](RC-015-a-typed-row-copies-its-provenance-in-batches.md). Revised by
+> [RC-045](RC-045-the-provenance-copy-reads-only-the-rows-that-changed.md): after one full walk per
+> base, the copy reads only the typed rows that follow statements marked since the last copy.
 
 ## Context
 
