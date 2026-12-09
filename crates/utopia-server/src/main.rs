@@ -717,6 +717,11 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| anyhow::anyhow!("payload is missing kb_id"))?;
+            // A copy-only continuation: the copy for the base without a recompute (RC-045)
+            if utopia_store::materialize::is_provenance_only(&job.payload) {
+                let copy = utopia_store::materialize::copy_provenance_job(&st.pool, kb_id).await;
+                return provenance_follow_up(&st.pool, kb_id, copy).await;
+            }
             match utopia_store::materialize::try_materialize(&st.pool, kb_id).await? {
                 Some(typed) => {
                     if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
@@ -748,20 +753,8 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     }
                     // The queue card shows status by binding; only once the recompute is done is this decision "landed"
                     st.emit_review(kb_id);
-                    // The recompute committed and was reported above; when the copy for the rest of the base did not finish, the job comes back for it (RC-019, RC-045):
-                    // a busy base parks it like a busy recompute, a failed batch is retried within the job's budget
-                    match typed.provenance {
-                        utopia_store::materialize::ProvenanceCopy::Done => Ok(()),
-                        utopia_store::materialize::ProvenanceCopy::Busy => Err(anyhow::anyhow!(
-                            "provenance copy waits for the base"
-                        )
-                        .context(utopia_core::Deferred::new(std::time::Duration::from_secs(
-                            10,
-                        )))),
-                        utopia_store::materialize::ProvenanceCopy::Failed => {
-                            anyhow::bail!("provenance copy failed after the recompute committed")
-                        }
-                    }
+                    // The recompute committed and was reported above; what the copy for the rest of the base left decides what follows (RC-019, RC-045)
+                    provenance_follow_up(&st.pool, kb_id, typed.provenance).await
                 }
                 None => Err(anyhow::anyhow!("typed projection busy").context(
                     utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
@@ -995,4 +988,26 @@ fn secret_key_file(data_dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
         path.display()
     );
     Ok(key)
+}
+
+/// What a `materialize_typed` job does once the copy for the rest of its base stopped: the
+/// decision is [`utopia_store::materialize::job_follow_up`] (RC-019, RC-045).
+async fn provenance_follow_up(
+    pool: &sqlx::PgPool,
+    kb_id: Uuid,
+    copy: utopia_store::materialize::ProvenanceCopy,
+) -> anyhow::Result<()> {
+    use utopia_store::materialize::CopyFollowUp;
+    match utopia_store::materialize::job_follow_up(copy) {
+        CopyFollowUp::End => Ok(()),
+        CopyFollowUp::QueueContinuation => {
+            utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
+            Ok(())
+        }
+        CopyFollowUp::Defer(retry_in) => Err(anyhow::anyhow!("provenance copy waits for the base")
+            .context(utopia_core::Deferred::new(retry_in))),
+        CopyFollowUp::Retry => {
+            anyhow::bail!("provenance copy failed after the recompute committed")
+        }
+    }
 }
