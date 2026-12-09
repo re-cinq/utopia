@@ -45,6 +45,10 @@ resources:
 # A superseded chunk keeps its vector for a week (RC-007). Unset, nothing is cleared.
 env:
   UTOPIA_SUPERSEDED_VECTOR_DAYS: "7"
+  # The worker holds one pool connection per running task and pauses below 2 free ones; the interactive pool takes a quarter
+  # on top. The default of 32 fits the 24 workers set in Settings; 44 leaves room for 32 workers, with the database at 8 CPU.
+  # Postgres allows 100 connections: 44 + 11 interactive + backups and admin stay well below.
+  UTOPIA_DB_MAX_CONNECTIONS: "44"
   # Metrics go straight into the cluster's Prometheus through its OTLP receiver
   # (re-cinq/infrastructure#79), which takes HTTP and no traces.
   OTEL_EXPORTER_OTLP_ENDPOINT: http://kube-prometheus-stack-prometheus.monitoring:9090/api/v1/otlp
