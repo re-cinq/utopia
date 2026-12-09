@@ -568,7 +568,7 @@ pub(crate) const FORGET_MARKS_DELETE_SQL: &str =
 /// without copying anything. Nothing is lost: the evidence or role word behind such a mark is
 /// committed, and a follower added later marks the fact through the link triggers, after which the
 /// copy reads all of the fact's evidence. Looks at `window` marks at most, so a batch stays short
-/// however many marks the base holds (RC-045). Runs first in every copy batch, the walk's too.
+/// however many marks the base holds (RC-045). Runs in every copy batch once the base's walk is done.
 pub(crate) async fn forget_marks_without_followers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
@@ -806,13 +806,15 @@ where
     if base.is_none() {
         return Ok(None);
     }
-    forget_marks_without_followers(tx, kb_id, MARK_CLEANUP_WINDOW).await?;
-    after_cleanup().await?;
     match walk_batch(tx, kb_id, batch).await? {
         Walk::Batch(copied) => return Ok(Some(copied)),
         Walk::BaseGone => return Ok(None),
         Walk::Finished => {}
     }
+    // Only once the walk is done: a walk batch consumes no mark, so a cleanup there would look at
+    // the same oldest marks in every batch
+    forget_marks_without_followers(tx, kb_id, MARK_CLEANUP_WINDOW).await?;
+    after_cleanup().await?;
     let marks: Vec<(i64, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT seq, statement_id, copied_to FROM provenance_marks
           WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2",
@@ -1018,9 +1020,11 @@ async fn copy_batch(
     // Only the copy may skip that mark: it runs under the base's `typed_materialize` lock, so a
     // follower created meanwhile is worked off by a later batch, which reads these rows
     set_provenance_copy(tx, true).await?;
-    let copied = copy_batch_rows(tx, rows).await;
+    // On an error the transaction is aborted and rolls back, which discards the flag; resetting it
+    // there would fail too and hide the error
+    let copied = copy_batch_rows(tx, rows).await?;
     set_provenance_copy(tx, false).await?;
-    copied
+    Ok(copied)
 }
 
 /// Sets the transaction-local flag `utopia.provenance_copy` that tells the marking trigger the

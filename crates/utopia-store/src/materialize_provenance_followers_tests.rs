@@ -6,7 +6,7 @@ use super::provenance_marks_tests::{
     add_evidence, drop_base, evidence_chunks, link_a_new_row, seed, Base,
 };
 use super::{
-    copy_provenance, copy_step, copy_step_paused, forget_marks_without_followers,
+    copy_batch, copy_provenance, copy_step, copy_step_paused, forget_marks_without_followers,
     FORGET_MARKS_DELETE_SQL, FORGET_MARKS_PICK_SQL,
 };
 use sqlx::PgPool;
@@ -384,4 +384,70 @@ async fn the_cleanup_checks_followers_by_key_lookups_not_a_join() -> anyhow::Res
     })
     .await
     .unwrap_or_else(|_| Err(anyhow::anyhow!("the test timed out")))
+}
+
+/// While the base walks, a copy batch runs no cleanup: a walk batch consumes no mark, so the cleanup
+/// would look at the same oldest marks in every batch. A mark nothing follows stays until the walk
+/// is done, and the first batch after it deletes the mark.
+#[tokio::test]
+async fn the_cleanup_waits_until_the_walk_is_done() -> anyhow::Result<()> {
+    with_base("provenance-followers-walk", 2, |pool, base| async move {
+        let lone = Uuid::now_v7();
+        sqlx::query("INSERT INTO provenance_marks (kb_id, statement_id) VALUES ($1, $2)")
+            .bind(base.kb)
+            .bind(lone)
+            .execute(&pool)
+            .await?;
+        // The seed's recompute walked the base: forget the walk, so it walks again, one row a batch
+        sqlx::query("DELETE FROM typed_provenance_walks WHERE kb_id = $1")
+            .bind(base.kb)
+            .execute(&pool)
+            .await?;
+        let mut tx = pool.begin().await?;
+        let walked = copy_step(&mut tx, base.kb, 1, || async { Ok(()) }).await?;
+        tx.commit().await?;
+        assert!(walked.is_some(), "a walk batch ran");
+        let done: bool = sqlx::query_scalar(
+            "SELECT completed_at IS NOT NULL FROM typed_provenance_walks WHERE kb_id = $1",
+        )
+        .bind(base.kb)
+        .fetch_one(&pool)
+        .await?;
+        assert!(!done, "the walk goes on");
+        assert_eq!(
+            marks_of(&pool, &base, lone).await?,
+            1,
+            "no cleanup during the walk"
+        );
+
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        assert_eq!(marks_of(&pool, &base, lone).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+/// A failing insert in the copy reports its own error, not the aborted transaction's: the flag is
+/// reset only after the inserts succeeded. A read-only transaction makes the first insert fail.
+#[tokio::test]
+async fn a_failing_copy_insert_reports_its_own_error() -> anyhow::Result<()> {
+    with_base("provenance-followers-error", 1, |pool, base| async move {
+        let (_, typed) = base.pairs[0];
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let failed = copy_batch(&mut tx, &[typed]).await;
+        tx.rollback().await?;
+        let code = match failed {
+            Err(utopia_core::AppError::Db(sqlx::Error::Database(e))) => {
+                e.code().map(|c| c.into_owned())
+            }
+            other => panic!("expected a database error, got {other:?}"),
+        };
+        // 25006: read-only transaction (the insert); 25P02 would be the aborted transaction
+        assert_eq!(code.as_deref(), Some("25006"));
+        Ok(())
+    })
+    .await
 }
