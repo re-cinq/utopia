@@ -627,3 +627,112 @@ async fn a_copy_for_a_deleted_base_writes_no_walk() -> anyhow::Result<()> {
     drop_base(&pool, &base).await?;
     run
 }
+
+/// Adds a typed row (for a new place) that follows `says` by a link only, in one transaction: a
+/// `typed_fact_sources` link, or with `implied` an `implied_fact_sources` link through a rule. No
+/// evidence or role word is added anywhere, so only the link can mark the statement.
+async fn link_a_new_row(
+    pool: &PgPool,
+    base: &Base,
+    says: Uuid,
+    implied: bool,
+) -> anyhow::Result<Uuid> {
+    let [place, row, rule] = std::array::from_fn(|_| Uuid::now_v7());
+    let link = if implied {
+        format!(
+            "INSERT INTO implication_rules
+                  (id,kb_id,trigger,phrase,subject_type_id,object_type_id,object_is_value,
+                   conclude_property_id,status,decided_by)
+             SELECT '{rule}', '{kb}', 'phrase', 'is based in', p.id, t.id, false, r.id,
+                    'approved', 'person'
+               FROM entity_types p, entity_types t, relation_types r
+              WHERE p.kb_id = '{kb}' AND p.key = 'person' AND t.kb_id = '{kb}' AND t.key = 'town'
+                AND r.kb_id = '{kb}' AND r.key = 'based_in';
+             INSERT INTO implied_fact_sources(fact_id,rule_id,statement_id)
+                  VALUES ('{row}','{rule}','{says}');",
+            kb = base.kb
+        )
+    } else {
+        format!("INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES ('{row}','{says}');")
+    };
+    sqlx::raw_sql(&format!(
+        "BEGIN;
+         INSERT INTO entities(id,kb_id,type_id,canonical_name)
+              SELECT '{place}', '{kb}', type_id, 'new place' FROM entities
+               WHERE kb_id = '{kb}' AND canonical_name = 'Port Ellen';
+         INSERT INTO facts(id,kb_id,subject_id,object_id,predicate_id,layer,implied)
+              SELECT '{row}', '{kb}', s.subject_id, '{place}', r.id, 'typed', {implied}
+                FROM facts s, relation_types r
+               WHERE s.id = '{says}' AND r.kb_id = '{kb}' AND r.key = 'based_in';
+         {link}
+         COMMIT;",
+        kb = base.kb
+    ))
+    .execute(pool)
+    .await?;
+    Ok(row)
+}
+
+/// A typed row linked to a statement after the base's walk finished gets the evidence the
+/// statement already had: the new `typed_fact_sources` link alone marks the statement.
+#[tokio::test]
+async fn a_typed_row_linked_after_the_walk_gets_its_statements_evidence() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-typed-link", 1).await?;
+    let run = async {
+        let [c0, _, _] = base.chunks;
+        let (says, _) = base.pairs[0];
+        link_after_the_walk_copies(&pool, &base, says, false, c0).await
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// The same for a row a rule implied: the new `implied_fact_sources` link alone marks the
+/// statement.
+#[tokio::test]
+async fn an_implied_row_linked_after_the_walk_gets_its_statements_evidence() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let base = seed(&pool, "provenance-marks-implied-link", 1).await?;
+    let run = async {
+        let [c0, _, _] = base.chunks;
+        let (says, _) = base.pairs[0];
+        link_after_the_walk_copies(&pool, &base, says, true, c0).await
+    }
+    .await;
+    drop_base(&pool, &base).await?;
+    run
+}
+
+/// Finishes the base's walk, links a new row to `says` (which has evidence on `chunk`) and checks
+/// that the next copy gives the row that evidence.
+async fn link_after_the_walk_copies(
+    pool: &PgPool,
+    base: &Base,
+    says: Uuid,
+    implied: bool,
+    chunk: Uuid,
+) -> anyhow::Result<()> {
+    copy_provenance(pool, base.kb, 2_000).await?;
+    let walked: bool = sqlx::query_scalar(
+        "SELECT completed_at IS NOT NULL FROM typed_provenance_walks WHERE kb_id = $1",
+    )
+    .bind(base.kb)
+    .fetch_one(pool)
+    .await?;
+    assert!(walked, "the walk is finished before the link");
+    assert_eq!(evidence_chunks(pool, says).await?, vec![chunk]);
+
+    let row = link_a_new_row(pool, base, says, implied).await?;
+    assert_eq!(evidence_chunks(pool, row).await?, Vec::<Uuid>::new());
+    assert_eq!(copy_provenance(pool, base.kb, 2_000).await?, Some(1));
+    assert_eq!(evidence_chunks(pool, row).await?, vec![chunk]);
+    Ok(())
+}

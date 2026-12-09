@@ -25,7 +25,7 @@ copy passed it over while it was void. Each is one write, and can be recorded as
 source, is marked in `provenance_marks` (migration 9026) by a statement-level trigger, in the
 writer's transaction. After a recompute, the copy reads the oldest marks of the base, a batch at a
 time, and copies only onto the live typed rows that follow the marked statements, through their
-`typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L128), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146))
+`typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L128), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146), [a_typed_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L679), [an_implied_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L698))
 
 **A typed row whose `invalidated_at` goes back to NULL (a document restore, a merge retraction)
 marks its sources, by a row trigger on `facts` that fires only for that change.** A copy batch passes
