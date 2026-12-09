@@ -73,6 +73,44 @@ pub enum ProvenanceCopy {
     Busy,
     /// A batch failed; the batches before it stay copied: run it again
     Failed,
+    /// The copy used its time ([`PROVENANCE_BUDGET`]) and stopped after a committed batch with
+    /// more left: queue a copy-only continuation ([`enqueue_provenance_copy`]) (RC-045)
+    More,
+    /// A full recompute of the base is queued, so the copy stopped after a committed batch and
+    /// gave the base to it. Nothing to queue: that recompute runs the copy after itself (RC-045)
+    Yielded,
+}
+
+/// How long one job copies (the walk or the marks) before it stops after the batch it is in and
+/// hands the rest to a continuation, so the base's typed recompute is never shut out for longer
+/// (RC-045).
+pub const PROVENANCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The payload field that marks a `materialize_typed` job as a copy-only continuation: it runs
+/// the provenance copy for the base without recomputing it (RC-045). It keeps the recompute's
+/// kind, and so its place in the claim order.
+pub const PROVENANCE_ONLY: &str = "provenance_only";
+
+/// Whether a `materialize_typed` job payload asks only for the provenance copy.
+pub fn is_provenance_only(payload: &serde_json::Value) -> bool {
+    payload.get(PROVENANCE_ONLY).and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Queues the copy-only continuation for the base, unless one is queued already.
+pub async fn enqueue_provenance_copy(pool: &PgPool, kb_id: Uuid) -> AppResult<()> {
+    crate::jobs::enqueue_unless_queued(
+        pool,
+        crate::phrase_bindings::MATERIALIZE_KIND,
+        serde_json::json!({ "kb_id": kb_id, PROVENANCE_ONLY: true }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The copy-only continuation's run: the copy for the base, within [`PROVENANCE_BUDGET`], without
+/// a recompute (RC-045).
+pub async fn copy_provenance_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
+    copy_rest(pool, kb_id, PROVENANCE_BATCH, PROVENANCE_BUDGET).await
 }
 
 /// A (statement, binding) pair to materialize, plus what to copy from the statement.
@@ -172,9 +210,22 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
 /// and a copied batch stays copied. The caller reports how it ended
 /// ([`Outcome::provenance`]) and the copy is run again until it finds nothing left (RC-019, RC-045).
 async fn copy_provenance_after(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
-    match copy_provenance(pool, kb_id, PROVENANCE_BATCH).await {
-        Ok(Some(_)) => ProvenanceCopy::Done,
-        Ok(None) => ProvenanceCopy::Busy,
+    copy_rest(pool, kb_id, PROVENANCE_BATCH, PROVENANCE_BUDGET).await
+}
+
+/// The copy for the base as a job runs it: for at most `budget`, and only while no full recompute
+/// of the base is queued (RC-045).
+pub(crate) async fn copy_rest(
+    pool: &PgPool,
+    kb_id: Uuid,
+    batch: i64,
+    budget: std::time::Duration,
+) -> ProvenanceCopy {
+    match copy_provenance_within(pool, kb_id, batch, Some(budget), || async { Ok(()) }).await {
+        Ok(CopyEnd::Finished(_)) => ProvenanceCopy::Done,
+        Ok(CopyEnd::Busy) => ProvenanceCopy::Busy,
+        Ok(CopyEnd::OutOfTime(_)) => ProvenanceCopy::More,
+        Ok(CopyEnd::Yielded(_)) => ProvenanceCopy::Yielded,
         Err(e) => {
             tracing::warn!(%kb_id, error = %e, "provenance copy failed after the recompute committed");
             ProvenanceCopy::Failed
@@ -472,6 +523,13 @@ async fn copy_written(
 /// not read stay, and a walk resumes where it stopped, so a stopped copy is run again until one
 /// finds no mark left and returns the number copied. A copied row stays copied, and the next run
 /// skips what is there.
+///
+/// A job copies for at most [`PROVENANCE_BUDGET`] and stops after the batch it is in
+/// ([`ProvenanceCopy::More`]); before every batch it looks whether a full recompute of the base is
+/// queued, and stops for it ([`ProvenanceCopy::Yielded`]). Between two batches the base's lock is
+/// free for milliseconds only, and a queued recompute tries it every ten seconds, so without both a
+/// long walk shut the base's recompute out for hours (RC-045).
+#[cfg(test)]
 pub(crate) async fn copy_provenance(
     pool: &PgPool,
     kb_id: Uuid,
@@ -480,20 +538,76 @@ pub(crate) async fn copy_provenance(
     copy_provenance_between(pool, kb_id, batch, || async { Ok(()) }).await
 }
 
-/// [`copy_provenance`], calling `between` after every committed batch (tests look at the locks
-/// there).
+/// [`copy_provenance`] without a time budget, calling `between` after every committed batch (tests
+/// look at the locks there). `None` when it stopped for another run.
+#[cfg(test)]
 pub(crate) async fn copy_provenance_between<F, Fut>(
     pool: &PgPool,
     kb_id: Uuid,
     batch: i64,
-    mut between: F,
+    between: F,
 ) -> AppResult<Option<u64>>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
 {
+    Ok(
+        match copy_provenance_within(pool, kb_id, batch, None, between).await? {
+            CopyEnd::Finished(copied) => Some(copied),
+            CopyEnd::Busy | CopyEnd::OutOfTime(_) | CopyEnd::Yielded(_) => None,
+        },
+    )
+}
+
+/// How [`copy_provenance_within`] stopped; the numbers are the evidence and role-word rows copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyEnd {
+    /// Nothing left to copy
+    Finished(u64),
+    /// Another run held the base
+    Busy,
+    /// The budget was used after a committed batch, with more left
+    OutOfTime(u64),
+    /// A full recompute of the base is queued
+    Yielded(u64),
+}
+
+/// Whether a full recompute of the base is queued (a copy-only continuation does not count), so a
+/// running copy hands the base to it.
+async fn recompute_waits(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs
+                         WHERE kind = $1 AND status = 'queued' AND payload->>'kb_id' = $2
+                           AND NOT payload ? $3)",
+    )
+    .persistent(false)
+    .bind(crate::phrase_bindings::MATERIALIZE_KIND)
+    .bind(kb_id.to_string())
+    .bind(PROVENANCE_ONLY)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The copy loop: a batch per transaction until nothing is left, another run holds the base, a
+/// full recompute of the base is queued (checked before every batch), or `budget` is used (checked
+/// after every committed batch). `between` runs after every committed batch.
+pub(crate) async fn copy_provenance_within<F, Fut>(
+    pool: &PgPool,
+    kb_id: Uuid,
+    batch: i64,
+    budget: Option<std::time::Duration>,
+    mut between: F,
+) -> AppResult<CopyEnd>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    let started = std::time::Instant::now();
     let mut copied = 0;
     loop {
+        if recompute_waits(pool, kb_id).await? {
+            return Ok(CopyEnd::Yielded(copied));
+        }
         let mut tx = pool.begin().await?;
         let acquired: bool = sqlx::query_scalar(
             "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
@@ -503,15 +617,18 @@ where
         .await?;
         if !acquired {
             tx.rollback().await?;
-            return Ok(None);
+            return Ok(CopyEnd::Busy);
         }
         let step = copy_step(&mut tx, kb_id, batch, || async { Ok(()) }).await?;
         tx.commit().await?;
         let Some(n) = step else {
-            return Ok(Some(copied));
+            return Ok(CopyEnd::Finished(copied));
         };
         copied += n;
         between().await?;
+        if budget.is_some_and(|budget| started.elapsed() >= budget) {
+            return Ok(CopyEnd::OutOfTime(copied));
+        }
     }
 }
 
