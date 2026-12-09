@@ -52,6 +52,7 @@ mod a_declaration_arrives_late;
 mod a_declared_disjointness_keeps_names_apart;
 mod a_deferred_job_does_not_spend_its_budget;
 mod a_definition_can_be_written_by_hand;
+mod a_delete_narrows_after_its_source;
 mod a_deleted_document_no_longer_attests;
 mod a_deletion_is_an_event;
 mod a_deletion_reattests_after_its_source;

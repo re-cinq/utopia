@@ -58,7 +58,7 @@ pub async fn create_from_upload(
     .await?;
     let document = if let Some(id) = deleted {
         // The upload may date the document anew after this: every fact citing it is recomputed
-        let (document, _) = restore_tx(&mut tx, kb_id, id, false, false).await?;
+        let (document, _) = restore_tx(&mut tx, kb_id, id, false).await?;
         crate::jobs::enqueue_with_max_attempts_tx(
             &mut tx,
             "process_document",
@@ -339,7 +339,7 @@ pub async fn upsert_source_document_tx(
     .await?;
     if let Some(id) = deleted {
         // The item may come back with a new date below: every fact citing it is recomputed
-        restore_tx(tx, kb_id, id, false, false).await?;
+        restore_tx(tx, kb_id, id, false).await?;
     }
     let existing: Option<Document> = sqlx::query_as(
         "SELECT * FROM documents
@@ -1312,7 +1312,8 @@ pub async fn delete(
 
 /// [`delete`] for a bulk cleanup (RC-022, RC-024): deletes the document only while it is still marked missing under this source, decided in the delete's own
 /// transaction, so a document a push or sync found again after the cleanup listed it is left alone (`false`). The recompute of the attestations the
-/// delete leaves is left to the `reattest_facts` task committed with it, which a worker runs: a batch of deletes does not wait for one recompute each.
+/// delete leaves is left to the `narrow_reattest` task committed with it, which a worker runs, and the `reattest_facts` task that one queues: a batch of
+/// deletes waits for neither the narrowing nor a recompute each, and the source row is released before either (RC-010).
 pub async fn delete_marked_missing(
     pool: &PgPool,
     kb_id: Uuid,
@@ -1386,8 +1387,8 @@ async fn delete_settling(
     .await?;
     let chunk_ids: Vec<Uuid> = chunks.into_iter().map(|(c,)| c).collect();
     let fact_ids: Vec<Uuid> = facts.into_iter().map(|(f,)| f).collect();
-    let moving = witnesses_that_can_move_tx(&mut tx, kb_id, id, &cited, &fact_ids).await?;
-    let reattest = defer_reattest_tx(&mut tx, kb_id, &moving, settle, !fact_ids.is_empty()).await?;
+    let narrowing =
+        queue_narrowing_tx(&mut tx, kb_id, id, &cited, &fact_ids, !fact_ids.is_empty()).await?;
     let deletion_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO document_deletions
@@ -1406,7 +1407,7 @@ async fn delete_settling(
     .await?;
     tx.commit().await?;
     if settle {
-        settle_reattest(pool, reattest).await?;
+        settle_narrowing(pool, kb_id, id, narrowing).await?;
     }
     Ok(DeletionReport {
         deletion_id,
@@ -1526,7 +1527,8 @@ async fn reattest_tx(
 /// A fact, and the evidence chunk or the source statement that carries its witness
 type CarryingPiece = (Uuid, Option<Uuid>, Option<Uuid>);
 
-/// Of the facts that cite this document, the ones the delete or the restore has to recompute (RC-026); the rest keep their witness.
+/// Of the facts that cite this document, the ones the delete or the restore has to recompute (RC-026); the rest keep their witness. Runs in the
+/// transaction of its own that the `narrow_reattest` task opens, which locks no `sources` row (RC-010): "this transaction" below is that one.
 ///
 /// A witness is a minimum: the earliest date among a fact's evidence (open statements, and rows dated by their documents), or the
 /// earliest witness among a typed row's source statements. A fact is recomputed when:
@@ -1780,8 +1782,9 @@ pub struct DeferredReattest {
 }
 
 /// Attestation recompute does not run inside the delete transaction (RC-010): that transaction starts by locking the source row, and recomputing a document that references thousands of facts
-/// takes tens of seconds, during which every push from the same source queues behind that lock. Here we only queue one `reattest_facts`,
-/// committed together with the voiding — if the process exits after the commit, the task is still there.
+/// takes tens of seconds, during which every push from the same source queues behind that lock. Neither does the narrowing that picks the facts
+/// (RC-026): it runs in a transaction of its own ([`narrow_reattest_task`]), which queues one `reattest_facts`, committed together with the narrowing
+/// — if the process exits after the commit, the task is still there.
 ///
 /// A fact already in a `reattest_facts` of this base that waits for a worker and has never been tried (a failed task put back by hand keeps its error) is left out of the new task (RC-027): that task reads the
 /// evidence when it runs, which is after this commit. A typed row and the source statements it follows go together, and so do the facts on one
@@ -1793,7 +1796,7 @@ pub struct DeferredReattest {
 /// `inline`: the caller recomputes these facts itself after the commit ([`settle_reattest`]) and then removes the task. Such a task is marked and
 /// never takes over another delete's or push's facts: once its recompute has read the evidence, nothing would run them again
 ///
-/// `derive`: this transaction voided or revived facts, so a derivation run is owed whether or not a witness moves (RC-033). The new task
+/// `derive`: the delete or the restore voided or revived facts, so a derivation run is owed whether or not a witness moves (RC-033). The new task
 /// is marked with it, and is queued even when a waiting task took all the facts, so the mark is not lost
 async fn defer_reattest_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -2160,6 +2163,113 @@ async fn settle_reattest(pool: &PgPool, deferred: Option<DeferredReattest>) -> A
     Ok(())
 }
 
+/// The `narrow_reattest` task a delete or a restore queued (RC-010): the lists the narrowing reads, and the task to remove once the caller has run it
+#[derive(Debug)]
+struct QueuedNarrowing {
+    job_id: i64,
+    cited: Vec<Uuid>,
+    always: Vec<Uuid>,
+    derive: bool,
+}
+
+/// Queues the narrowing of a delete or a restore (RC-026) as one `narrow_reattest` task, committed with the change: it takes up to 21 s, and
+/// the transaction that locks the source row must not hold every push to that source for that long (RC-010). `None` when there is nothing
+/// to narrow. `always`: the facts the change voided or revived, which are recomputed whatever their witness. `derive`: it did void or
+/// revive some, so a derivation run is owed (RC-033)
+async fn queue_narrowing_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    kb_id: Uuid,
+    document_id: Uuid,
+    cited: &[Uuid],
+    always: &[Uuid],
+    derive: bool,
+) -> AppResult<Option<QueuedNarrowing>> {
+    if cited.is_empty() && always.is_empty() {
+        return Ok(None);
+    }
+    let payload = serde_json::json!({
+        "kb_id": kb_id,
+        "document_id": document_id,
+        "cited": cited,
+        "always": always,
+        "derive": derive,
+    });
+    let job_id =
+        crate::jobs::enqueue_with_max_attempts_tx(tx, "narrow_reattest", payload, 3).await?;
+    Ok(Some(QueuedNarrowing {
+        job_id,
+        cited: cited.to_vec(),
+        always: always.to_vec(),
+        derive,
+    }))
+}
+
+/// Narrows the facts to recompute and queues their `reattest_facts` task in a transaction of its own, which never locks a `sources` row
+/// (RC-010, RC-026). It locks the facts' timelines first, as the delete did and as [`reattest_facts`] does, so the narrowing's `FOR SHARE`
+/// on a fact never crosses a recompute that is writing the same timeline. `inline`: the caller recomputes them itself after this
+/// ([`settle_reattest`], RC-027)
+async fn narrow_reattest_in_own_tx(
+    pool: &PgPool,
+    kb_id: Uuid,
+    document_id: Uuid,
+    cited: &[Uuid],
+    always: &[Uuid],
+    derive: bool,
+    inline: bool,
+) -> AppResult<Option<DeferredReattest>> {
+    let mut tx = pool.begin().await?;
+    let touched: Vec<Uuid> = cited.iter().chain(always).copied().collect();
+    let timelines = crate::temporal::timelines_of(&mut *tx, kb_id, &touched, None).await?;
+    crate::temporal::lock_timelines(&mut tx, kb_id, &timelines).await?;
+    let moving = witnesses_that_can_move_tx(&mut tx, kb_id, document_id, cited, always).await?;
+    let deferred = defer_reattest_tx(&mut tx, kb_id, &moving, inline, derive).await?;
+    tx.commit().await?;
+    Ok(deferred)
+}
+
+/// The `narrow_reattest` task (RC-010): the narrowing a delete or a restore queued, which queues the `reattest_facts` task the single
+/// transaction used to queue. A document purged in between changes nothing: the narrowing reads facts and evidence, not the document row
+pub async fn narrow_reattest_task(
+    pool: &PgPool,
+    kb_id: Uuid,
+    document_id: Uuid,
+    cited: &[Uuid],
+    always: &[Uuid],
+    derive: bool,
+) -> AppResult<()> {
+    narrow_reattest_in_own_tx(pool, kb_id, document_id, cited, always, derive, false).await?;
+    Ok(())
+}
+
+/// After commit, run the queued narrowing and then its recompute right away, so attestations are current when the caller returns; then remove
+/// the narrowing task if it has not been claimed yet. If a worker claimed it first, that is fine too: the recompute only writes values that differ
+async fn settle_narrowing(
+    pool: &PgPool,
+    kb_id: Uuid,
+    document_id: Uuid,
+    narrowing: Option<QueuedNarrowing>,
+) -> AppResult<()> {
+    let Some(narrowing) = narrowing else {
+        return Ok(());
+    };
+    let deferred = narrow_reattest_in_own_tx(
+        pool,
+        kb_id,
+        document_id,
+        &narrowing.cited,
+        &narrowing.always,
+        narrowing.derive,
+        true,
+    )
+    .await?;
+    settle_reattest(pool, deferred).await?;
+    sqlx::query("DELETE FROM jobs WHERE id = $1 AND status = 'queued'")
+        .bind(narrowing.job_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Recomputes these facts' attestations from the evidence still present; their timelines are then put back in order (`reattest_facts` task, RC-010).
 /// Runs in its own transaction: first lock the timelines in a fixed order (the same order as delete), without touching the source row.
 ///
@@ -2249,14 +2359,14 @@ async fn lock_cited_timelines(
 /// are not on the list. All three paths go through here: a person clicks undo, a sync hits a tombstone, or the same content is re-uploaded
 pub async fn restore(pool: &PgPool, kb_id: Uuid, id: Uuid) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
-    let (document, reattest) = restore_tx(&mut tx, kb_id, id, true, true).await?;
+    let (document, narrowing) = restore_tx(&mut tx, kb_id, id, true).await?;
     tx.commit().await?;
-    settle_reattest(pool, reattest).await?;
+    settle_narrowing(pool, kb_id, id, narrowing).await?;
     Ok(document)
 }
 
 /// [`restore`] for a push that finds its document in the trash (RC-021): the document and its facts are live when this returns, and the recompute of their
-/// attestations is left to the `reattest_facts` task that was committed with the restore, which a worker runs. The caller's wait is the restore, not the
+/// attestations is left to the `narrow_reattest` task that was committed with the restore, which a worker runs, and the `reattest_facts` task that one queues. The caller's wait is the restore, not the
 /// recompute, which on a busy store takes tens of seconds to minutes (454 s at most on the internal cluster, 2026-12-01).
 ///
 /// `same_content`: the push brings the bytes the document held. When it does not, the caller replaces the content and its date after this,
@@ -2268,7 +2378,7 @@ pub async fn restore_queueing_reattest(
     same_content: bool,
 ) -> AppResult<Document> {
     let mut tx = pool.begin().await?;
-    let (document, _queued) = restore_tx(&mut tx, kb_id, id, same_content, false).await?;
+    let (document, _queued) = restore_tx(&mut tx, kb_id, id, same_content).await?;
     // The push found the document again: its missing mark goes with the restore, in one transaction, so a cleanup running beside the push
     // never sees it live and still marked, and deletes it a second time (RC-024)
     sqlx::query(
@@ -2281,16 +2391,16 @@ pub async fn restore_queueing_reattest(
     Ok(document)
 }
 
-/// `narrow`: queue only the facts whose witness the restore can move (RC-026); `false` when the caller changes the document's content or date
-/// in the same transaction after this, so the witnesses are read against a date that is about to change. `inline`: the caller settles the recompute
-/// itself after the commit (RC-027)
+/// `narrow`: queue one `narrow_reattest` task that picks the facts whose witness the restore can move (RC-026), run in a transaction of its
+/// own after this one (RC-010); `false` when the caller changes the document's content or date in the same transaction after this, so the
+/// witnesses would be read against a date that is about to change, and every touched fact is queued for the recompute instead. Returns the
+/// queued narrowing, for a caller that runs it itself after the commit ([`settle_narrowing`])
 async fn restore_tx(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
     id: Uuid,
     narrow: bool,
-    inline: bool,
-) -> AppResult<(Document, Option<DeferredReattest>)> {
+) -> AppResult<(Document, Option<QueuedNarrowing>)> {
     lock_document_source_tx(tx, id).await?;
     // The document and the facts voided by this delete share the same transaction time; remember it before clearing the tombstone.
     let deleted_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
@@ -2377,12 +2487,12 @@ async fn restore_tx(
         .execute(&mut **tx)
         .await?;
     let touched: Vec<Uuid> = cited.iter().chain(&restored).copied().collect();
-    let moving = if narrow {
-        witnesses_that_can_move_tx(tx, kb_id, id, &touched, &restored).await?
+    let narrowing = if narrow {
+        queue_narrowing_tx(tx, kb_id, id, &touched, &restored, !revived.is_empty()).await?
     } else {
-        touched
+        defer_reattest_tx(tx, kb_id, &touched, false, !revived.is_empty()).await?;
+        None
     };
-    let reattest = defer_reattest_tx(tx, kb_id, &moving, inline, !revived.is_empty()).await?;
     sqlx::query("UPDATE document_deletions SET reverted_at = now() WHERE id = $1")
         .bind(deletion_id)
         .execute(&mut **tx)
@@ -2391,7 +2501,7 @@ async fn restore_tx(
         .bind(id)
         .fetch_one(&mut **tx)
         .await?;
-    Ok((document, reattest))
+    Ok((document, narrowing))
 }
 
 /// The output of one real delete. `blobs` are the original-content fingerprints owned exclusively by this document (including its history versions); those still referenced elsewhere

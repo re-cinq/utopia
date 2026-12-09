@@ -49,7 +49,7 @@ async fn world(pool: &PgPool, org_name: &str) -> anyhow::Result<(Uuid, Uuid, [Uu
 }
 
 async fn tear_down(pool: &PgPool, org: Uuid, kb: Uuid) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM jobs WHERE kind IN ('reattest_facts', 'process_document') AND (payload->>'kb_id' = $1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $2))")
+    sqlx::query("DELETE FROM jobs WHERE kind IN ('reattest_facts', 'narrow_reattest', 'process_document') AND (payload->>'kb_id' = $1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $2))")
         .bind(kb.to_string())
         .bind(kb)
         .execute(pool)
@@ -285,6 +285,7 @@ async fn a_witness_older_than_the_document_is_not_recomputed() -> anyhow::Result
         // The cleanup deletes it and leaves the recompute queued
         let deleted =
             utopia_store::documents::delete_marked_missing(&pool, kb, source, pushed, None).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         let on_delete = queued_fact_ids(&pool, kb).await?;
         utopia_store::documents::reattest_facts(&pool, kb, &on_delete).await?;
         sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
@@ -297,6 +298,7 @@ async fn a_witness_older_than_the_document_is_not_recomputed() -> anyhow::Result
 
         // The push finds it in the trash and queues the recompute
         utopia_store::documents::restore_queueing_reattest(&pool, kb, pushed, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         let on_restore = queued_fact_ids(&pool, kb).await?;
         utopia_store::documents::reattest_facts(&pool, kb, &on_restore).await?;
         let after_restore = witnesses(&pool, kb).await?;
@@ -757,6 +759,8 @@ async fn a_carrying_document_being_changed_proves_nothing() -> anyhow::Result<()
             .execute(&mut *other)
             .await?;
         utopia_store::documents::delete_marked_missing(&pool, kb, source, pushed, None).await?;
+        // the narrowing runs while the other transaction still holds the piece
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         other.rollback().await?;
         let piece_changing = queued_fact_ids(&pool, kb).await?;
         sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
@@ -770,6 +774,7 @@ async fn a_carrying_document_being_changed_proves_nothing() -> anyhow::Result<()
             .execute(&mut *other)
             .await?;
         utopia_store::documents::restore_queueing_reattest(&pool, kb, pushed, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         other.rollback().await?;
         let fact_changing = queued_fact_ids(&pool, kb).await?;
         anyhow::Ok(((piece_changing, fact_changing), fact))
@@ -834,6 +839,7 @@ async fn a_witness_past_the_first_rows_is_found_by_its_date() -> anyhow::Result<
         let pushed = december[0];
         utopia_store::documents::delete(&pool, kb, pushed, None).await?;
         utopia_store::documents::restore_queueing_reattest(&pool, kb, pushed, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         anyhow::Ok(queued_fact_ids(&pool, kb).await?)
     }
     .await;
@@ -875,6 +881,7 @@ async fn a_witness_carried_by_a_section_date_is_found() -> anyhow::Result<()> {
         recompute_everything(&pool, kb).await?;
         utopia_store::documents::delete(&pool, kb, pushed, None).await?;
         utopia_store::documents::restore_queueing_reattest(&pool, kb, pushed, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         let same_content = queued_fact_ids(&pool, kb).await?;
         sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
             .bind(kb.to_string())

@@ -32,7 +32,7 @@ async fn runs(pool: &PgPool, kb: Uuid) -> anyhow::Result<i64> {
 
 async fn clear(pool: &PgPool, kb: Uuid) -> anyhow::Result<()> {
     sqlx::query(
-        "DELETE FROM jobs WHERE kind IN ('materialize_inferences', 'reattest_facts', 'process_document')
+        "DELETE FROM jobs WHERE kind IN ('materialize_inferences', 'reattest_facts', 'narrow_reattest', 'process_document')
             AND (payload->>'kb_id' = $1
                  OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $2))",
     )
@@ -185,6 +185,7 @@ async fn only_a_recompute_that_wrote_something_queues_a_derivation() -> anyhow::
         documents::delete(&pool, kb, early, None).await?;
         clear(&pool, kb).await?;
         documents::restore_queueing_reattest(&pool, kb, early, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         let restore_marks = marks(&pool, kb).await?;
 
         // The compaction of RC-031 hands the marked task's fact to an older waiting task and keeps the mark
