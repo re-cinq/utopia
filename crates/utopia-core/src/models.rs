@@ -948,6 +948,26 @@ pub struct EntityFact {
     pub contested: Option<serde_json::Value>,
 }
 
+/// Which side of a fact the asked entity is on (RC-043), as `EntityFact::direction` names it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FactDirection {
+    /// The asked entity is the subject
+    Out,
+    /// The asked entity is the object, and not also the subject
+    In,
+}
+
+/// One entity on the other side of a fact of an asked entity (RC-043).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct EntityNeighbour {
+    /// The asked entity
+    pub entity_id: Uuid,
+    /// The entity on the other side, and its canonical name
+    pub id: Uuid,
+    pub name: String,
+}
+
 /// One epistemic change to an entity (an event on the record-time axis, orthogonal to the valid-time axis of EntityFact).
 ///
 /// The ledger is append-only, so "how we once thought" is fully retained: one fact row produces at most two

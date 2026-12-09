@@ -440,6 +440,11 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/kbs/{id}/entities/{entity_id}",
             get(graph_routes::entity_detail).patch(graph_routes::update_entity),
         )
+        // The neighbours of many entities over one predicate (RC-043): the ids go in the body
+        .route(
+            "/kbs/{id}/entities/neighbours",
+            post(graph_routes::entity_neighbours),
+        )
         .route(
             "/kbs/{id}/entities/{entity_id}/history",
             get(graph_routes::entity_history),
