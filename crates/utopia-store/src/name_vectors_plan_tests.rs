@@ -301,6 +301,12 @@ async fn the_evidence_of_a_chunk_is_found_by_an_index() -> anyhow::Result<()> {
     sqlx::query("SET LOCAL enable_seqscan = off")
         .execute(&mut *tx)
         .await?;
+    // `fact_evidence_witness_idx` (9025) holds `chunk_id` second and `fact_id` first: on a near-empty test table, reading all of it
+    // costs less than a lookup by chunk, which it never does on a real base. Dropped within this transaction, so the plan compares
+    // the indexes that lead with `chunk_id`; the rollback restores it
+    sqlx::query("DROP INDEX IF EXISTS fact_evidence_witness_idx")
+        .execute(&mut *tx)
+        .await?;
     let plan: Vec<String> =
         sqlx::query_scalar("EXPLAIN SELECT fact_id FROM fact_evidence WHERE chunk_id = $1")
             .bind(Uuid::now_v7())

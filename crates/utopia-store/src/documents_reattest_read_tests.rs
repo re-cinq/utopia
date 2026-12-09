@@ -79,6 +79,11 @@ async fn a_recompute_reads_each_evidence_row_once_and_none_of_a_following_row() 
         sqlx::query("SET LOCAL enable_indexonlyscan = off")
             .execute(&mut *tx)
             .await?;
+        // Weighing a merge join, the planner reads the end of an index on `fact_id` for its range and fetches the dead rows it
+        // meets there, which counts too: with dead rows left by other tests the count rose from 6 to 18. The steps' joins are small
+        sqlx::query("SET LOCAL enable_mergejoin = off")
+            .execute(&mut *tx)
+            .await?;
         let before = evidence_read(&mut tx).await?;
         reattest_tx(&mut tx, kb, &[statement, following, own]).await?;
         let read = evidence_read(&mut tx).await? - before;

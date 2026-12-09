@@ -28,13 +28,25 @@ B-tree entry, included columns too, has a size limit, so a long name would fail 
 later insert. The open step picks its row from the index and then reads the name of that one row
 by its key.** (Codex review round 1)
 
+**The migration drops an invalid `fact_evidence_witness_idx`, left by a failed concurrent build,
+before it builds, since `IF NOT EXISTS` would skip it and the planner never uses it. A release that
+carries 9025 waits for an admin to build the index concurrently and check `indisvalid`, since the
+migration runs before Utopia opens its port and the internal cluster replaces its one pod (RE-CINQ.md,
+Releases).** (Codex review round 2)
+
 Both statements are named constants (`OPEN_WITNESS_SQL`, `OWN_WITNESS_SQL`) so the plan test reads
 the statements the task runs. The last step's statement is unchanged; the open step's picks the same
 row and writes the same witness as before.
 
 The RC-032 count of evidence rows read turns index-only scans off: `idx_tup_fetch` counts rows
 fetched from the table, which an index-only scan over all-visible pages does not do, so the count
-would depend on when the table was last vacuumed (Codex review round 1).
+would depend on when the table was last vacuumed (Codex review round 1). It turns merge joins off
+too: weighing one, the planner reads the end of an index on `fact_id` and fetches the dead rows it
+meets there, which counts as well (6 rose to 18 with dead rows other tests left).
+
+The plan test gives every tenth evidence row of the open statements a date and a name, so the open
+step's witness is a dated row and its name is read: a statement that read the name before picking the
+row fetches every evidence row from the table, and the test fails (Codex review round 2).
 
 ## Consequences
 

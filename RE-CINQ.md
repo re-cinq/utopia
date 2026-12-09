@@ -56,6 +56,12 @@ deploy is a Lore PR followed by `terraform apply`.
 
 Push one tag at a time: GitHub starts no workflow for a push that carries more than three tags.
 
+A release whose migrations build an index on a large table (`fact_evidence`, `facts`, …) waits for
+that index: Utopia runs its migrations before it opens its port, and the internal cluster replaces
+its one pod, so the build would keep Utopia down. Before tagging, an admin builds the index by hand
+with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` and the migration's definition, and checks that
+`pg_index.indisvalid` is true for it; the migration then changes nothing.
+
 ## Migrations
 
 Utopia's migrator refuses to start when a migration it has applied is missing from the code

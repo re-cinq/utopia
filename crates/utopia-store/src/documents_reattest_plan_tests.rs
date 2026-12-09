@@ -110,8 +110,12 @@ async fn a_recompute_reads_its_witnesses_without_fetching_evidence_rows() -> any
     assert_eq!((open.len(), own.len()), (BATCH, BATCH));
     let batch: Vec<Uuid> = open.iter().chain(&own).copied().collect();
     sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
-         SELECT f, gen_random_uuid(), 'q', d.id, 1
+        // Every tenth row carries a section date before any document's and that date's name, so each open statement's witness is
+        // a dated row and the open step reads its name ("section 10", the earliest)
+        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version, attested_at, attested_by)
+         SELECT f, gen_random_uuid(), 'q', d.id, 1,
+                CASE WHEN g % 10 = 0 THEN timestamptz '2019-01-01' + g * interval '1 hour' END,
+                CASE WHEN g % 10 = 0 THEN 'section ' || g END
            FROM unnest($1::uuid[]) f
           CROSS JOIN generate_series(1, $2) g
            JOIN (SELECT id, row_number() OVER (ORDER BY id) - 1 AS n FROM documents) d
@@ -159,6 +163,20 @@ async fn a_recompute_reads_its_witnesses_without_fetching_evidence_rows() -> any
             "{name} witnesses: {touched} evidence rows touched for {needed}: {plan:#}"
         );
     }
+    // The open step writes the earliest dated row's date and name, read by its key
+    let mut tx = conn.begin().await?;
+    sqlx::query(OPEN_WITNESS_SQL)
+        .persistent(false)
+        .bind(&open)
+        .execute(&mut *tx)
+        .await?;
+    let names: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT attested_by FROM facts WHERE id = ANY($1)")
+            .bind(&open)
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+    assert_eq!(names, vec![Some("section 10".to_string()); BATCH]);
     sqlx::raw_sql("DROP TABLE pg_temp.facts, pg_temp.fact_evidence, pg_temp.documents")
         .execute(&mut *conn)
         .await?;
