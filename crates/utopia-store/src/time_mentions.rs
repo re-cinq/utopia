@@ -83,6 +83,38 @@ pub async fn record(
     Ok(id)
 }
 
+/// A re-push carried statement `fact_id` over from chunk `from` to chunk `to` (RC-047): its mention there with these words and role
+/// moves to `to` at `char_start`, keeping its reading, when that reading is absolute (grade `A`) and so does not depend on any anchor.
+/// Returns whether it moved; when it did not, the caller records the mention anew and leaves it to `resolve_time`.
+pub async fn carry(
+    pool: &PgPool,
+    fact_id: Uuid,
+    from: Uuid,
+    to: Uuid,
+    text: &str,
+    char_start: i32,
+    role: &str,
+) -> AppResult<bool> {
+    let moved: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE time_mentions SET chunk_id = $3, char_start = $5
+          WHERE id = (SELECT id FROM time_mentions
+                       WHERE fact_id = $1 AND chunk_id = $2 AND text = $4 AND role = $6 AND grade = 'A'
+                       ORDER BY char_start LIMIT 1)
+            AND NOT EXISTS (SELECT 1 FROM time_mentions x
+                             WHERE x.fact_id = $1 AND x.chunk_id = $3 AND x.char_start = $5 AND x.role = $6)
+          RETURNING id",
+    )
+    .bind(fact_id)
+    .bind(from)
+    .bind(to)
+    .bind(text)
+    .bind(char_start)
+    .bind(role)
+    .fetch_optional(pool)
+    .await?;
+    Ok(moved.is_some())
+}
+
 /// Time phrases each statement in a batch mentions, fetched by fact id; within a chunk sorted by position of occurrence
 pub async fn for_facts(
     pool: &PgPool,
