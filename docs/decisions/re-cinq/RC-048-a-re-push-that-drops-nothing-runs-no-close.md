@@ -8,11 +8,17 @@
 
 ## Decision
 
-**A re-push that carried over every live statement of its previous version runs no close.** The carry-over already reads the previous version's remembered statements (`pushed_statement_writes` of the previous chunk, live facts only); `pushed_memo::carry_over_counted` answers that count beside what it carried. When every chunk the extraction wrote carried over as many statements as its previous version remembered, the close is skipped. No query is added. ([validated by a_repush_that_only_adds_statements_runs_no_close](crates/utopia-server/src/api/sources_repush_work_tests.rs#L220))
+**A re-push that carried over every fact its document's earlier versions still remember runs no close.** Before it moves anything, `pushed_memo::carry_over_counted` reads the distinct facts in the memos (`pushed_statement_writes`) of all of the document's superseded chunks, live or not. The close is skipped only when every chunk the extraction wrote carried over all of them. ([validated by a_repush_that_only_adds_statements_runs_no_close](crates/utopia-server/src/api/sources_repush_work_tests.rs#L230))
 
-A re-push that drops a statement still closes it, and so do a first push (there is no previous version) and an extraction that wrote no chunk. ([validated by a_repush_that_drops_a_statement_closes_it](crates/utopia-server/src/api/sources_repush_work_tests.rs#L241)) ([validated by a_repush_that_only_adds_statements_runs_no_close](crates/utopia-server/src/api/sources_repush_work_tests.rs#L220))
+Every earlier version, not only the previous one: a version whose close failed after it was written (its memo exists, its dropped statement is still open) is the previous version of the next re-push, which may drop nothing of it. The version before it still remembers the dropped statement, so the next re-push closes it, as it did before this record. ([validated by a_repush_after_a_version_whose_close_failed_closes_what_that_version_dropped](crates/utopia-server/src/api/sources_repush_work_tests.rs#L281))
 
-Why nothing can be left to close: a fact becomes a candidate when all of its evidence rests on superseded chunks of the document. The new version supersedes the previous chunk; every live statement remembered there was carried, and its evidence (and that of the typed rows following it, RC-046) moved onto the new chunk. A remembered statement that was voided while it was carried is not counted as carried, so the close runs. Name facts and typed rows following a statement are not candidates in the first place.
+Live or not: a remembered fact that is no longer live (a person rejected it, a close or an entity merge voided and rewrote it) is never carried, so the close runs. A rewrite can leave a successor row whose evidence rests only on superseded chunks, which only the close finds. ([validated by a_repush_whose_carried_statement_was_voided_still_closes](crates/utopia-server/src/api/sources_repush_work_tests.rs#L341))
+
+A re-push that drops a statement still closes it, and so do a first push (there is no previous version) and an extraction that wrote no chunk. ([validated by a_repush_that_drops_a_statement_closes_it](crates/utopia-server/src/api/sources_repush_work_tests.rs#L251)) ([validated by a_repush_that_only_adds_statements_runs_no_close](crates/utopia-server/src/api/sources_repush_work_tests.rs#L230))
+
+Why nothing can be left to close otherwise: a fact becomes a candidate when all of its evidence rests on superseded chunks of the document. Every fact an earlier version remembers was carried, and its evidence (and that of the typed rows following it, RC-046) moved onto the new chunk. Name facts and typed rows following a statement are not candidates in the first place.
+
+**The added read is small.** It goes through the document's chunks (`chunks_document_idx`) and each chunk's memo by its primary key. `forget_older` (RC-016) keeps memos only on the previous version and, until the re-push after it, the version before, so it returns at most two versions' statements (a version states at most 200). The close it replaces reads every evidence row of the document, with two `NOT EXISTS` per fact. Measured on a local base of 240,000 chunks and 1.8 million memo rows (30 versions per document, memos on the last three): 0.9 ms warm, 9.6 ms cold. The chunks are read in their own step (a materialized CTE): written as one join, the planner chose a parallel scan of every chunk there, 85 ms.
 
 The extraction's `OpenWork` tally says whether the close ran (`close_ran`), and the log line "open graph extraction complete" carries it.
 
@@ -20,8 +26,14 @@ No migration, no model call.
 
 ## Consequences
 
-- A re-push that only adds or keeps statements skips the read of all of its document's evidence.
-- **What an earlier close left behind waits.** A candidate an earlier version left is not looked for again until a re-push of the same item drops something, or a caller sweeps the source (`POST .../close-unconfirmed`, RC-004). This covers a close that stopped after `MAX_DOCUMENT_ROUNDS` (50 rounds of 1,000; a version states at most 200 statements, so a single version cannot reach it), a candidate whose start is later than its end (left for a person anyway, `skipped`), and statements dropped before RC-006 was deployed. Nothing is built for them here.
+- A re-push that drops nothing of any remembered version skips the read of all of its document's evidence. A re-push after one that dropped something runs the close once more, because the version before still remembers what was dropped (and closed); after that, the memo is forgotten.
+- **What the memos no longer reach waits.** A candidate whose memo was forgotten is not looked for again until a re-push of the same item drops something, or a caller sweeps the source (`POST /kbs/{id}/sources/{source_id}/close-unconfirmed`, RC-004). This covers:
+  - a dropped statement whose closes failed on two versions in a row, or on one version, with the base's memo sweep (`forget_older_in_base`) running between the next push's processing and its extraction;
+  - a close that stopped after `MAX_DOCUMENT_ROUNDS` (50 rounds of 1,000; a version states at most 200 statements, so a single version cannot reach it);
+  - a candidate whose start is later than its end (left for a person anyway, `skipped`);
+  - statements dropped before RC-006 was deployed.
+
+  Nothing is built for them here.
 
 ## Open questions
 

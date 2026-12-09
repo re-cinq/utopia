@@ -3,7 +3,7 @@
 //! A re-push reads the memo of one chunk only, the previous version ([`PREVIOUS_CHUNK_SQL`]). The memos of
 //! the versions before it are never read again, so [`forget_older`] drops them (RC-016).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -167,24 +167,37 @@ pub async fn carry_over(
         .statements)
 }
 
-/// What [`carry_over_counted`] carried over, and how many live statements the previous version had remembered
+/// What [`carry_over_counted`] carried over, and what the document's earlier versions remembered (RC-048)
 #[derive(Debug, Default)]
 pub struct CarriedOver {
     /// Original position in the new chunk → the fact carried onto it
     pub statements: HashMap<usize, Uuid>,
-    /// The previous version's remembered statements whose facts were live when it was read; 0 without a previous version
-    pub remembered: usize,
+    /// The facts the memos of the document's superseded chunks still hold, live or not; empty without a previous version
+    pub earlier: Vec<Uuid>,
 }
 
 impl CarriedOver {
-    /// Whether this is a re-push that carried over every live statement its previous version had (RC-048): nothing of that
-    /// version was dropped, so no statement can have been left resting only on superseded chunks by it
+    /// Whether this re-push carried over every fact any earlier version of the document still remembers (RC-048). Then no
+    /// statement of those versions can be resting only on a superseded chunk: each moved onto the new chunk. A remembered fact
+    /// that is no longer live (a person rejected it, a close or a merge voided and rewrote it) is never carried, so the close
+    /// runs and looks for what may have taken its place
     pub fn dropped_nothing(&self) -> bool {
-        self.remembered > 0 && self.statements.len() >= self.remembered
+        let carried: HashSet<&Uuid> = self.statements.values().collect();
+        !self.earlier.is_empty() && self.earlier.iter().all(|f| carried.contains(f))
     }
 }
 
-/// [`carry_over`], also answering how many statements the previous version had remembered (RC-048)
+/// The distinct facts the memos of document `$1`'s superseded chunks hold, other than chunk `$2`'s. Read through the
+/// document's chunks (`chunks_document_idx`) and each chunk's memo (its primary key); only the versions [`forget_older`]
+/// has not reached yet still have one, so this is the previous version's statements and, until the re-push after it,
+/// the version before. The chunks are read first, on their own: joined in one step, the planner may weigh a memo of a
+/// few hundred rows per chunk against a parallel scan of every chunk of the base, and pick the scan
+const EARLIER_FACTS_SQL: &str = "WITH older AS MATERIALIZED (
+         SELECT c.id FROM chunks c
+          WHERE c.document_id = $1 AND c.id <> $2 AND c.superseded_at IS NOT NULL)
+     SELECT DISTINCT w.fact_id FROM older JOIN pushed_statement_writes w ON w.chunk_id = older.id";
+
+/// [`carry_over`], also answering the facts the document's earlier versions remember (RC-048)
 pub async fn carry_over_counted(
     pool: &PgPool,
     document_id: Uuid,
@@ -204,9 +217,15 @@ pub async fn carry_over_counted(
     let Some(&(previous, _, _)) = remembered.first() else {
         return Ok(CarriedOver::default());
     };
+    // Read before anything moves or is forgotten: this round's own `forget_older` runs after the carry-over
+    let earlier: Vec<Uuid> = sqlx::query_scalar(EARLIER_FACTS_SQL)
+        .bind(document_id)
+        .bind(chunk_id)
+        .fetch_all(pool)
+        .await?;
     let counted = |statements| CarriedOver {
         statements,
-        remembered: remembered.len(),
+        earlier,
     };
     let mut available: HashMap<&str, VecDeque<Uuid>> = HashMap::new();
     for (_, key, fact_id) in &remembered {
@@ -251,7 +270,7 @@ pub async fn carry_over_counted(
     .bind(reused.iter().map(|(_, _, f)| *f).collect::<Vec<_>>())
     .fetch_all(pool)
     .await?;
-    let in_bulk: std::collections::HashSet<Uuid> = in_bulk.into_iter().collect();
+    let in_bulk: HashSet<Uuid> = in_bulk.into_iter().collect();
     reused.retain(|(raw_index, _, fact_id)| {
         if in_bulk.contains(fact_id) {
             carried.insert(*raw_index, *fact_id);
