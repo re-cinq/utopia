@@ -584,19 +584,30 @@ impl ModelDefaults {
     /// The settings a workspace runs with. Chat and embeddings each fall back to the defaults as a whole group,
     /// so a key the workspace left behind is never sent to the deployment's endpoint.
     pub fn applied_to(&self, workspace_id: Uuid, own: Option<LlmSettings>) -> Option<LlmSettings> {
+        if !self.has_chat() && !self.has_embeddings() {
+            return own;
+        }
         let mut settings = own.unwrap_or_else(|| empty_settings(workspace_id));
-        if !settings.chat_ready() {
+        if self.has_chat() && !settings.chat_ready() {
             settings.chat_base_url = self.chat_base_url.clone();
             settings.chat_model = self.chat_model.clone();
             settings.chat_api_key = None;
         }
-        if !settings.embed_ready() {
+        if self.has_embeddings() && !settings.embed_ready() {
             settings.embed_base_url = self.embed_base_url.clone();
             settings.embed_model = self.embed_model.clone();
             settings.embed_dim = self.embed_dim;
             settings.embed_api_key = None;
         }
         Some(settings)
+    }
+
+    fn has_chat(&self) -> bool {
+        self.chat_base_url.is_some() && self.chat_model.is_some()
+    }
+
+    fn has_embeddings(&self) -> bool {
+        self.embed_base_url.is_some() && self.embed_model.is_some()
     }
 }
 
@@ -1988,6 +1999,41 @@ mod model_defaults_tests {
                 None,
                 Some("google/gemini-embedding-001".into()),
                 Some(3072),
+            )
+        );
+    }
+
+    #[test]
+    fn without_defaults_a_workspace_with_no_settings_has_none() {
+        let applied = ModelDefaults::default().applied_to(Uuid::new_v4(), None);
+
+        assert!(applied.is_none());
+    }
+
+    #[test]
+    fn without_defaults_a_half_typed_deepseek_endpoint_keeps_its_url_and_key() {
+        let workspace_id = Uuid::new_v4();
+        let own_half_typed = LlmSettings {
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: Some("sk-own".into()),
+            chat_model: None,
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = ModelDefaults::default()
+            .applied_to(workspace_id, Some(own_half_typed))
+            .unwrap();
+
+        assert_eq!(
+            (
+                applied.chat_base_url,
+                applied.chat_api_key,
+                applied.chat_model
+            ),
+            (
+                Some("https://api.deepseek.com/v1".into()),
+                Some("sk-own".into()),
+                None
             )
         );
     }
