@@ -25,7 +25,7 @@ A person whose token has no `email`, or no true `xms_edov`, is sent back to the 
 
 ## Gemini on Vertex AI without an API key
 
-On GKE the pod can call Vertex AI as a Google service account, so no key is pasted into Utopia ([RC-044](../docs/decisions/re-cinq/RC-044-a-workspace-without-model-settings-runs-on-the-deployments-own.md)). Three things make it work:
+On GKE the pod can call Vertex AI as a Google service account, so no key is pasted into Utopia ([RC-049](../docs/decisions/re-cinq/RC-049-a-workspace-without-model-settings-runs-on-the-deployments-own.md)). Three things make it work:
 
 - `googleServiceAccount` names the Google service account. The chart annotates the pod's ServiceAccount `utopia` with it and opens egress to the metadata server. The account needs `roles/aiplatform.user`, and the Kubernetes service account `<namespace>/utopia` needs `roles/iam.workloadIdentityUser` on it; for the internal cluster both are in re-cinq/infrastructure, `projects/internal/utopia.tf`.
 - `UTOPIA_GOOGLE_IDENTITY_FOR` under `env` names the one host that is sent the pod's token, `aiplatform.googleapis.com`. Only an endpoint on that host, in a workspace with no key of its own for it, is called this way.

@@ -1,4 +1,4 @@
-# RC-044 · A workspace without model settings runs on the deployment's own
+# RC-049 · A workspace without model settings runs on the deployment's own
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed.
 
