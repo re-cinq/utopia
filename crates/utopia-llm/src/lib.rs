@@ -4,7 +4,7 @@
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -490,11 +490,19 @@ fn report(
     }
 }
 
+/// A request sent with a token about to expire is refused mid-flight.
+const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
+
+struct HeldToken {
+    token: String,
+    usable_until: Instant,
+}
+
 /// The pod's own Google identity, served by the metadata server
 #[derive(Clone)]
 pub struct GoogleIdentity {
     metadata_base: String,
-    held_token: std::sync::Arc<futures_util::lock::Mutex<Option<String>>>,
+    held_token: std::sync::Arc<futures_util::lock::Mutex<Option<HeldToken>>>,
 }
 
 impl GoogleIdentity {
@@ -508,15 +516,22 @@ impl GoogleIdentity {
     /// Clones share one held token, so concurrent callers fetch it once
     async fn token(&self, http: &reqwest::Client) -> anyhow::Result<String> {
         let mut held = self.held_token.lock().await;
-        if let Some(token) = held.as_ref() {
-            return Ok(token.clone());
+        let still_usable = held
+            .as_ref()
+            .filter(|current| current.usable_until > Instant::now());
+        if let Some(current) = still_usable {
+            return Ok(current.token.clone());
         }
-        let fetched = self.fetch_token(http).await?;
-        *held = Some(fetched.clone());
-        Ok(fetched)
+        let (token, lifetime) = self.fetch_token(http).await?;
+        let usable_until = Instant::now() + lifetime.saturating_sub(TOKEN_EXPIRY_MARGIN);
+        *held = Some(HeldToken {
+            token: token.clone(),
+            usable_until,
+        });
+        Ok(token)
     }
 
-    async fn fetch_token(&self, http: &reqwest::Client) -> anyhow::Result<String> {
+    async fn fetch_token(&self, http: &reqwest::Client) -> anyhow::Result<(String, Duration)> {
         let url = format!(
             "{}/computeMetadata/v1/instance/service-accounts/default/token",
             self.metadata_base
@@ -531,9 +546,11 @@ impl GoogleIdentity {
             .await
             .map_err(Unreachable)?;
         let token = reply["access_token"].as_str();
-        Ok(token
+        let lifetime = Duration::from_secs(reply["expires_in"].as_u64().unwrap_or(0));
+        let token = token
             .ok_or_else(|| anyhow::anyhow!("metadata server reply has no access_token"))?
-            .to_string())
+            .to_string();
+        Ok((token, lifetime))
     }
 }
 
@@ -2506,6 +2523,42 @@ mod tests {
             let client =
                 LlmClient::for_chat(&model_server.uri(), None, "google/gemini-3-flash-preview")
                     .with_google_identity(identity.clone());
+            assert_eq!(client.chat(&messages).await.unwrap(), "hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_google_identity_token_with_30_seconds_left_is_fetched_again_for_the_next_request() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (metadata_server, model_server) =
+            (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .and(path(
+                "/computeMetadata/v1/instance/service-accounts/default/token",
+            ))
+            .and(header("Metadata-Flavor", "Google"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.short-lived", "expires_in": 30, "token_type": "Bearer" })))
+            .expect(2)
+            .mount(&metadata_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer ya29.short-lived"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "role": "assistant", "content": "hello" } }] })))
+            .expect(2)
+            .mount(&model_server)
+            .await;
+        let client =
+            LlmClient::for_chat(&model_server.uri(), None, "google/gemini-3-flash-preview")
+                .with_google_identity(GoogleIdentity::at(&metadata_server.uri()));
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        for _ in 0..2 {
             assert_eq!(client.chat(&messages).await.unwrap(), "hello");
         }
     }
