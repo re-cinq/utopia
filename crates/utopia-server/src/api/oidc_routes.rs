@@ -26,7 +26,10 @@ use axum::{
     Json,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -887,8 +890,20 @@ async fn redeem(
         .send()
         .await
         .map_err(|e| refuse("unavailable", format!("token endpoint: {e}")))?;
+    // Every form the secret, the code and the verifier took on the wire, and their plain text
     let secret = c.secret.as_deref().unwrap_or_default();
-    read_token_response(resp, &[secret, &form_encode(secret), code, verifier])
+    let key = form_encode(secret);
+    let basic = STANDARD.encode(format!("{}:{key}", form_encode(&c.client_id)));
+    let sent = [
+        secret,
+        &key,
+        &basic,
+        code,
+        &form_encode(code),
+        verifier,
+        &form_encode(verifier),
+    ];
+    read_token_response(resp, &sent)
         .await
         .map_err(|e| refuse("denied", format!("token endpoint: {e}")))
 }
@@ -1188,8 +1203,11 @@ mod tests {
             )
             .route(
                 "/echoes",
-                post(|| async {
-                    let said = "code the-code-1, verifier the-verifier-1, secret the+secret:1 or the%2Bsecret%3A1";
+                post(|headers: axum::http::HeaderMap, body: String| async move {
+                    let said = format!(
+                        "{} {body} plain: the/code+1 the+secret:1",
+                        headers["authorization"].to_str().unwrap()
+                    );
                     (
                         StatusCode::BAD_REQUEST,
                         Json(json!({"error": "invalid_grant", "error_description": said})),
@@ -1209,7 +1227,7 @@ mod tests {
                 secret: Some("the+secret:1".into()),
                 ..config()
             };
-            async move { super::redeem(&c, url, "the-code-1", "the-verifier-1").await }
+            async move { super::redeem(&c, url, "the/code+1", "the-verifier-1").await }
         };
 
         let Err(refused) = redeem("/refuses").await else {
@@ -1223,13 +1241,13 @@ mod tests {
             )
         );
 
-        // An identity provider that repeats the request does not get what Utopia sent into the log
+        // An identity provider that repeats the request, as sent or decoded, gets none of its secrets into the log
         let Err(echoed) = redeem("/echoes").await else {
             panic!("a 400 from the token endpoint was accepted");
         };
         assert_eq!(
             echoed.reason,
-            "token endpoint: status 400 Bad Request: invalid_grant: code [redacted], verifier [redacted], secret [redacted] or [redacted]"
+            "token endpoint: status 400 Bad Request: invalid_grant: Basic [redacted] grant_type=authorization_code&code=[redacted]&redirect_uri=https%3A%2F%2Futopia.example.test%2Fapi%2Fv1%2Fauth%2Foidc%2Fcallback&client_id=utopia-test&code_verifier=[redacted] plain: [redacted] [redacted]"
         );
 
         let Ok(tokens) = redeem("/grants").await else {
