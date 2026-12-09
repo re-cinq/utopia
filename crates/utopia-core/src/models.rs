@@ -2006,6 +2006,73 @@ mod model_defaults_tests {
     }
 
     #[test]
+    fn a_half_typed_chat_base_url_and_key_are_replaced_by_the_default_chat_model_and_lose_the_key()
+    {
+        let workspace_id = Uuid::new_v4();
+        let own_half_typed = LlmSettings {
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: Some("sk-own".into()),
+            chat_model: None,
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = vertex_defaults()
+            .applied_to(workspace_id, Some(own_half_typed))
+            .unwrap();
+
+        assert_eq!(
+            (
+                applied.chat_base_url,
+                applied.chat_api_key,
+                applied.chat_model
+            ),
+            (
+                Some(CHAT_URL.into()),
+                None,
+                Some("google/gemini-3-flash-preview".into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_workspace_with_its_own_embedding_endpoint_keeps_it_and_chats_with_the_default_gemini_3_flash(
+    ) {
+        let workspace_id = Uuid::new_v4();
+        let own = LlmSettings {
+            embed_base_url: Some("https://api.openai.com/v1".into()),
+            embed_api_key: Some("sk-embed".into()),
+            embed_model: Some("text-embedding-3-large".into()),
+            embed_dim: Some(1536),
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = vertex_defaults()
+            .applied_to(workspace_id, Some(own))
+            .unwrap();
+
+        assert_eq!(
+            (
+                applied.chat_base_url,
+                applied.chat_api_key,
+                applied.chat_model,
+                applied.embed_base_url,
+                applied.embed_api_key,
+                applied.embed_model,
+                applied.embed_dim,
+            ),
+            (
+                Some(CHAT_URL.into()),
+                None,
+                Some("google/gemini-3-flash-preview".into()),
+                Some("https://api.openai.com/v1".into()),
+                Some("sk-embed".into()),
+                Some("text-embedding-3-large".into()),
+                Some(1536),
+            )
+        );
+    }
+
+    #[test]
     fn without_defaults_a_workspace_with_no_settings_has_none() {
         let applied = ModelDefaults::default().applied_to(Uuid::new_v4(), None);
 

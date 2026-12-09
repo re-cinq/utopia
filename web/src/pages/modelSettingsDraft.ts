@@ -44,6 +44,6 @@ export function deploymentDefault(
   const base_url = saved?.defaults?.[`${card}_base_url`];
   const model = saved?.defaults?.[`${card}_model`];
   if (!base_url || !model) return null;
-  if (saved[`${card}_base_url`] || saved[`${card}_model`]) return null;
+  if (saved[`${card}_base_url`] && saved[`${card}_model`]) return null;
   return { base_url, model };
 }

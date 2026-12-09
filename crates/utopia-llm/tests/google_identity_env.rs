@@ -1,8 +1,8 @@
-//! The Google identity host is read once per process, so it is set here, in a test binary of its own, before any client is built.
-//! The unit tests in `lib.rs` cover the identity itself; this one covers that the pod's token reaches only a keyless client for the named host.
+//! The Google identity base URL is read once per process, so it is set here, in a test binary of its own, before any client is built.
+//! The unit tests in `lib.rs` cover the identity itself; this one covers that the pod's token reaches only a keyless client whose base URL is the named one or lies under it at a path-segment boundary.
 
 #[tokio::test]
-async fn only_a_keyless_client_for_the_named_host_carries_the_metadata_servers_token() {
+async fn only_a_keyless_client_under_the_named_base_url_carries_the_metadata_servers_token() {
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
@@ -32,15 +32,33 @@ async fn only_a_keyless_client_for_the_named_host_carries_the_metadata_servers_t
     }
     std::env::set_var(
         utopia_llm::GOOGLE_IDENTITY_FOR_ENV,
-        vertex.address().to_string(),
+        format!("{}/v1/projects/ours/locations/global", vertex.uri()),
     );
     std::env::set_var("GCE_METADATA_HOST", metadata.address().to_string());
     let ask = [utopia_llm::ChatMessage {
         role: "user".into(),
         content: "x".into(),
     }];
-    for (server, key) in [(&vertex, None), (&elsewhere, None), (&vertex, Some("k3y"))] {
-        utopia_llm::LlmClient::for_chat(&server.uri(), key, "m")
+    let ours = format!(
+        "{}/v1/projects/ours/locations/global/endpoints/openapi",
+        vertex.uri()
+    );
+    let theirs = format!(
+        "{}/v1/projects/theirs/locations/global/endpoints/openapi",
+        vertex.uri()
+    );
+    let sibling = format!(
+        "{}/v1/projects/ours/locations/global-other/endpoints/openapi",
+        vertex.uri()
+    );
+    for (base_url, key) in [
+        (ours.clone(), None),
+        (theirs, None),
+        (sibling, None),
+        (elsewhere.uri(), None),
+        (ours, Some("k3y")),
+    ] {
+        utopia_llm::LlmClient::for_chat(&base_url, key, "m")
             .chat(&ask)
             .await
             .unwrap();
@@ -63,6 +81,8 @@ async fn only_a_keyless_client_for_the_named_host_carries_the_metadata_servers_t
         (
             vec![
                 Some("Bearer ya29.from-metadata".to_string()),
+                None,
+                None,
                 Some("Bearer k3y".to_string())
             ],
             vec![None],

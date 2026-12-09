@@ -605,8 +605,10 @@ mod tests {
 
 #[cfg(test)]
 mod settings_view_tests {
+    use chrono::Utc;
     use serde_json::json;
-    use utopia_core::models::ModelDefaults;
+    use utopia_core::models::{LlmSettings, ModelDefaults};
+    use uuid::Uuid;
 
     #[test]
     fn a_workspace_with_no_settings_is_shown_only_the_default_gemini_models() {
@@ -630,6 +632,68 @@ mod settings_view_tests {
                 "embed_model": "google/gemini-embedding-001",
                 "embed_dim": 3072,
             } })
+        );
+    }
+
+    #[test]
+    fn a_workspace_on_its_own_chat_is_shown_its_fields_and_only_the_chat_defaults_when_the_embedding_default_has_no_model(
+    ) {
+        let chat_base_url =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
+        let defaults = ModelDefaults {
+            chat_base_url: Some(chat_base_url.into()),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: Some(
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global".into(),
+            ),
+            embed_model: None,
+            embed_dim: Some(3072),
+        };
+        let own = LlmSettings {
+            workspace_id: Uuid::new_v4(),
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: None,
+            chat_model: Some("deepseek-flash".into()),
+            embed_base_url: None,
+            embed_api_key: None,
+            embed_model: None,
+            embed_dim: None,
+            updated_at: Utc::now(),
+            ocr_base_url: None,
+            ocr_api_key: None,
+            ocr_backend: None,
+            ocr_provider: "mineru".into(),
+            ocr_model: None,
+            transcribe_base_url: None,
+            transcribe_api_key: None,
+            transcribe_model: None,
+            chat_reasoning_effort: None,
+        };
+
+        assert_eq!(
+            super::settings_view(Some(&own), &defaults),
+            json!({
+                "chat_base_url": "https://api.deepseek.com/v1",
+                "chat_model": "deepseek-flash",
+                "chat_reasoning_effort": null,
+                "has_chat_key": false,
+                "embed_base_url": null,
+                "embed_model": null,
+                "embed_dim": null,
+                "has_embed_key": false,
+                "ocr_provider": "mineru",
+                "ocr_base_url": null,
+                "ocr_backend": null,
+                "ocr_model": null,
+                "has_ocr_key": false,
+                "transcribe_base_url": null,
+                "transcribe_model": null,
+                "has_transcribe_key": false,
+                "defaults": {
+                    "chat_base_url": chat_base_url,
+                    "chat_model": "google/gemini-3-flash-preview",
+                },
+            })
         );
     }
 }

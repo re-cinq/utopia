@@ -48,6 +48,21 @@ describe("deployment default", () => {
     expect(deploymentDefault(saved, "chat")).toBeNull();
   });
 
+  it("returns the Gemini 3 Flash default for a chat card with only its own base URL saved", () => {
+    const saved: LlmSettingsView = {
+      chat_base_url: "https://api.deepseek.com/v1",
+      defaults: {
+        chat_base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+        chat_model: "google/gemini-3-flash-preview",
+      },
+    };
+
+    expect(deploymentDefault(saved, "chat")).toEqual({
+      base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+      model: "google/gemini-3-flash-preview",
+    });
+  });
+
   it("returns gemini-embedding-001 for the embed card and null for a chat card without a default", () => {
     const saved: LlmSettingsView = {
       defaults: {
