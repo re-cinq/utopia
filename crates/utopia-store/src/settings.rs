@@ -1,7 +1,22 @@
 use sqlx::PgPool;
-use utopia_core::models::LlmSettings;
+use std::sync::OnceLock;
+use utopia_core::models::{LlmSettings, ModelDefaults};
 use utopia_core::{secrets, AppError, AppResult};
 use uuid::Uuid;
+
+static MODEL_DEFAULTS: OnceLock<ModelDefaults> = OnceLock::new();
+static NO_MODEL_DEFAULTS: OnceLock<ModelDefaults> = OnceLock::new();
+
+/// The deployment's model settings for a workspace that has none of its own, installed once at start; every read of a workspace's settings passes through them
+pub fn install_model_defaults(defaults: ModelDefaults) {
+    let _ = MODEL_DEFAULTS.set(defaults);
+}
+
+pub fn model_defaults() -> &'static ModelDefaults {
+    MODEL_DEFAULTS
+        .get()
+        .unwrap_or_else(|| NO_MODEL_DEFAULTS.get_or_init(ModelDefaults::default))
+}
 
 /// Sealed on leaving the store: the four API keys are sealed in the database (`utopia_core::secrets`).
 /// Every query that returns `LlmSettings` passes through here
@@ -20,7 +35,8 @@ pub async fn get(pool: &PgPool, workspace_id: Uuid) -> AppResult<Option<LlmSetti
             .bind(workspace_id)
             .fetch_optional(pool)
             .await?;
-    row.map(opened).transpose()
+    let own = row.map(opened).transpose()?;
+    Ok(model_defaults().applied_to(workspace_id, own))
 }
 
 /// Upsert; passing None for api_key keeps the old value (the frontend does not send keys back).

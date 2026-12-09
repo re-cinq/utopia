@@ -602,11 +602,13 @@ impl ModelDefaults {
         Some(settings)
     }
 
-    fn has_chat(&self) -> bool {
+    /// Whether the deployment names a chat endpoint and model
+    pub fn has_chat(&self) -> bool {
         self.chat_base_url.is_some() && self.chat_model.is_some()
     }
 
-    fn has_embeddings(&self) -> bool {
+    /// Whether the deployment names an embedding endpoint and model
+    pub fn has_embeddings(&self) -> bool {
         self.embed_base_url.is_some() && self.embed_model.is_some()
     }
 }
