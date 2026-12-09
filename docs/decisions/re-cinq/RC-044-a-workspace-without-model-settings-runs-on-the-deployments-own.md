@@ -1,0 +1,80 @@
+# RC-044 · A workspace without model settings runs on the deployment's own
+
+> re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+
+## Context
+
+A workspace calls a model only after an admin has typed an endpoint, an API key and a model name into its settings page. On
+the internal cluster that key is a Gemini API key created in re-cinq/infrastructure: a person copies it out of Terraform
+state and pastes it into each workspace. A new workspace cannot chat or embed until someone does that, and replacing the key
+means pasting it everywhere again.
+
+The cluster's pods can have a Google identity of their own (GKE Workload Identity), and Vertex AI accepts it with no key.
+Measured against Vertex in `re-cinq-internal` on 9 Dec 2026:
+
+- Chat answers on the OpenAI-compatible path Utopia already speaks (`…/endpoints/openapi/chat/completions`).
+- Embeddings do not: the same path's `/embeddings` answered 500 in `global` and `europe-west1`, and "model not found" in
+  `us-central1`. Vertex's own method, `…/publishers/google/models/gemini-embedding-001:predict`, answered with 3072
+  dimensions in all three, and took up to 250 texts in one request (300 was refused). Utopia embeds 16 at a time.
+
+## Decision
+
+**A model client may call as the pod's Google identity.** It asks the metadata server for an access token and sends it as
+the Bearer value. ([validated by a_client_with_a_google_identity_sends_the_metadata_servers_token_as_bearer](crates/utopia-llm/src/lib.rs#L2588))
+The token is held for the process and shared by every client, since the embedder builds a client per document,
+([validated by two_clients_sharing_a_google_identity_fetch_its_3599_second_token_once](crates/utopia-llm/src/lib.rs#L2622))
+and it is fetched again one minute before it expires. ([validated by a_google_identity_token_with_30_seconds_left_is_fetched_again_for_the_next_request](crates/utopia-llm/src/lib.rs#L2659))
+
+**Such a client embeds through Vertex's own `:predict` method.** The model is named as Vertex's chat names it,
+`publisher/model`. ([validated by a_google_identity_client_embeds_hello_and_world_through_vertex_predict_in_order](crates/utopia-llm/src/lib.rs#L2695))
+
+**The deployment names the one host that is called this way, in `UTOPIA_GOOGLE_IDENTITY_FOR`.** Only a client with no key of
+its own, for an endpoint on exactly that host, carries the token. A keyless endpoint anywhere else stays keyless, and a
+workspace's own key wins, so the pod's token never reaches an address typed into a settings page.
+([validated by only_a_keyless_client_for_the_named_host_carries_the_metadata_servers_token](crates/utopia-llm/tests/google_identity_env.rs#L5))
+It is one setting for the process, like the key headers, because the identity belongs to the deployment. The metadata server
+is found through `GCE_METADATA_HOST`, as Google's libraries find it.
+
+**`UTOPIA_DEFAULT_CHAT_BASE_URL`, `UTOPIA_DEFAULT_CHAT_MODEL`, `UTOPIA_DEFAULT_EMBED_BASE_URL`, `UTOPIA_DEFAULT_EMBED_MODEL`
+and `UTOPIA_DEFAULT_EMBED_DIM` are the models a workspace runs with when it has none of its own.**
+([validated by the_default_chat_and_embedding_variables_become_the_gemini_model_defaults_with_3072_dimensions](crates/utopia-core/src/config.rs#L245))
+They carry no key. ([validated by a_workspace_with_no_settings_runs_with_the_default_gemini_3_flash_and_gemini_embedding_001](crates/utopia-core/src/models.rs#L1939))
+
+**Chat and embeddings fall back separately, each as a whole.** A workspace that set its own chat endpoint and model keeps
+them and its key, and still embeds with the default if it set no embedding model. When a default applies, a key the
+workspace left behind for that group is not sent.
+([validated by a_workspace_on_its_own_deepseek_flash_keeps_its_key_and_embeds_with_the_default_gemini_embedding_001](crates/utopia-core/src/models.rs#L1970))
+
+**A deployment that sets no defaults behaves as before.** A workspace with no settings has none,
+([validated by without_defaults_a_workspace_with_no_settings_has_none](crates/utopia-core/src/models.rs#L2009))
+and a half-typed endpoint is returned as typed. ([validated by without_defaults_a_half_typed_deepseek_endpoint_keeps_its_url_and_key](crates/utopia-core/src/models.rs#L2016))
+
+**The defaults are applied where a workspace's settings are read, not copied into its row.** Every caller of
+`settings::get` gets them, a base of such a workspace counts as ready to chat,
+([validated by a_workspace_with_no_settings_row_reads_the_default_gemini_models_and_its_base_is_ready_to_chat](crates/utopia-store/tests/a_workspace_without_settings_reads_the_deployments_defaults.rs#L60))
+and changing a default later reaches every workspace that has none of its own.
+
+**The settings page shows a workspace's own fields, and the defaults beside them.**
+([validated by a_workspace_with_no_settings_is_shown_only_the_default_gemini_models](crates/utopia-server/src/api/settings_routes.rs#L612))
+A card the workspace has not filled says it is using the deployment default and names the model; its inputs stay empty, so
+saving it writes nothing. ([validated by returns the Gemini 3 Flash default for a chat card with no settings of its own](web/src/pages/modelSettingsDraft.test.ts#L24))
+
+**The chart gives the pod the identity and the way to it.** `googleServiceAccount` annotates a ServiceAccount the pod runs
+as, and opens egress to the metadata server, which the policy otherwise fences off with the rest of `169.254.0.0/16`.
+(validated by the chart checks in `.github/workflows/checks.yml`)
+
+## Consequences
+
+- On the internal cluster a new workspace chats and embeds with no key and nothing typed. The Google service account and its
+  Vertex AI role are in re-cinq/infrastructure, `projects/internal/utopia.tf`.
+- A workspace that already has a pasted key keeps using it until its chat and embedding settings are cleared. Clearing them
+  is the cutover, one workspace at a time.
+- The default embedding model must be the one a workspace's vectors were made with. Moving a workspace from another embedding
+  model to the default means embedding its documents again; nothing here does that.
+- Saving an embedding model on the settings page starts the ontology index early. A workspace on the default never saves one,
+  so its index starts at the first extraction instead, which is the existing fallback.
+- Any workspace without a key of its own spends the deployment's Vertex quota and budget. There is no limit per workspace
+  beyond the concurrency limit per model.
+- The route to the metadata server is written from GKE's documented addresses (`169.254.169.254:80`, and
+  `169.254.169.252:988` under Dataplane V2). It is proven only on a cluster.
+- Speech-to-text and document reading keep their own settings; they have no default.
