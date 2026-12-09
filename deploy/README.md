@@ -26,6 +26,18 @@ A person whose token has no `email`, or no true `xms_edov`, is sent back to the 
 
 When Entra refuses the sign-in at its token endpoint, the person is sent back to the login page with `sso_error=denied`, and the page says no more than that. The reason is in the server log (`single sign-on rejected`) and in the audit entry `auth.oidc_login_failed`: the status, then Entra's `error` and `error_description` on one line and cut at 300 characters, for example `token endpoint: status 401 Unauthorized: invalid_client: AADSTS7000218: …`. Nothing else from Entra's answer is logged.
 
+## Gemini on Vertex AI without an API key
+
+On GKE the pod can call Vertex AI as a Google service account, so no key is pasted into Utopia ([RC-049](../docs/decisions/re-cinq/RC-049-a-workspace-without-model-settings-runs-on-the-deployments-own.md)). Three things make it work:
+
+- `googleServiceAccount` names the Google service account. The chart annotates the pod's ServiceAccount `utopia` with it and opens egress to the metadata server. The account needs `roles/aiplatform.user`, and the Kubernetes service account `<namespace>/utopia` needs `roles/iam.workloadIdentityUser` on it; for the internal cluster both are in re-cinq/infrastructure, `projects/internal/utopia.tf`.
+- `UTOPIA_GOOGLE_IDENTITY_FOR` under `env` names the one base URL that is sent the pod's token, `https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>`. Only an endpoint at that URL or on a path under it, in a workspace with no key of its own for it, is called this way, so the token reaches no other project or endpoint on the same host.
+- `UTOPIA_DEFAULT_CHAT_BASE_URL`, `UTOPIA_DEFAULT_CHAT_MODEL`, `UTOPIA_DEFAULT_EMBED_BASE_URL`, `UTOPIA_DEFAULT_EMBED_MODEL` and `UTOPIA_DEFAULT_EMBED_DIM` under `env` are the models a workspace runs with when it has set none. The chat endpoint is Vertex's OpenAI-compatible one, `https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>/endpoints/openapi`; the embedding endpoint stops at `…/locations/<location>`, because Utopia calls Vertex's own embedding method. Both models are named `publisher/model`, for example `google/gemini-embedding-001`.
+
+A workspace that typed its own endpoint and model keeps them. To move such a workspace to the default, clear its chat and embedding settings on the settings page; the card then says it is using the deployment default. Clear the embedding settings only if the default embedding model and dimensions are the ones its documents were embedded with, or embed its documents again.
+
+The pod's image has no `curl`, so check the identity from a debug container in the pod, which shares its network and identity: `kubectl debug -n <namespace> <pod> -it --image=curlimages/curl -- curl -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email` prints the Google service account.
+
 ## Backups and restore
 
 `database.backup.objectStore` (a barman ObjectStore `configuration`, here GCS) sends a nightly base backup and continuous WAL through the barman-cloud plugin. The cluster's Kubernetes service account `utopia-db` reaches the bucket through Workload Identity; the Google service account and the bucket are defined in re-cinq/infrastructure, `projects/internal/database-backups.tf`.

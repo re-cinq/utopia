@@ -239,6 +239,45 @@ jobs:
             echo "Expected CPU request 7 and limit 8, memory request and limit 16Gi, shared_buffers 4GB, effective_cache_size 12GB; got: ${got:-<missing>}"
             exit 1
           fi
+      - name: The internal cluster's pod runs as utopia@re-cinq-internal and reaches the metadata server; by default it has no Google identity
+        run: |
+          internal='["utopia@re-cinq-internal.iam.gserviceaccount.com", "utopia", ["169.254.169.252/32 TCP 988", "169.254.169.254/32 TCP 80"]]'
+          for values in "-f deploy/clusters/internal-cluster.values.yaml" ""; do
+            got=$(helm template utopia deploy/chart -n utopia $values | ruby -ryaml -e '
+              docs = YAML.load_stream(STDIN.read).compact
+              named = ->(kind, name) { docs.find { |d| d["kind"] == kind && d.dig("metadata", "name") == name } }
+              account = named.("ServiceAccount", "utopia")
+              pod = named.("Deployment", "utopia").dig("spec", "template", "spec")
+              metadata = named.("NetworkPolicy", "utopia-egress").dig("spec", "egress").flat_map do |rule|
+                cidrs = (rule["to"] || []).map { |peer| peer.dig("ipBlock", "cidr").to_s }.grep(/\A169\.254\.169\./)
+                cidrs.product(rule["ports"] || []).map { |cidr, port| "#{cidr} #{port["protocol"]} #{port["port"]}" }
+              end
+              p [account&.dig("metadata", "annotations", "iam.gke.io/gcp-service-account"), pod["serviceAccountName"], metadata.sort]')
+            expected=$([ -n "$values" ] && echo "$internal" || echo '[nil, nil, []]')
+            if [ "$got" != "$expected" ]; then
+              echo "Expected [identity, serviceAccountName, metadata egress] $expected with '${values:-the defaults}'; got: ${got:-<missing>}"
+              exit 1
+            fi
+          done
+      - name: The internal cluster runs Gemini on Vertex as its own identity by default; the chart's defaults name no model
+        run: |
+          internal=$'UTOPIA_DEFAULT_CHAT_BASE_URL=https://aiplatform.googleapis.com/v1/projects/re-cinq-internal/locations/global/endpoints/openapi\nUTOPIA_DEFAULT_CHAT_MODEL=google/gemini-3-flash-preview\nUTOPIA_DEFAULT_EMBED_BASE_URL=https://aiplatform.googleapis.com/v1/projects/re-cinq-internal/locations/global\nUTOPIA_DEFAULT_EMBED_DIM=3072\nUTOPIA_DEFAULT_EMBED_MODEL=google/gemini-embedding-001\nUTOPIA_GOOGLE_IDENTITY_FOR=https://aiplatform.googleapis.com/v1/projects/re-cinq-internal/locations/global'
+          for values in "-f deploy/clusters/internal-cluster.values.yaml" ""; do
+            got=$(helm template utopia deploy/chart -n utopia $values --show-only templates/deployment.yaml | ruby -ryaml -e '
+              pod = YAML.load_stream(STDIN.read).compact.find { |d| d["kind"] == "Deployment" && d.dig("metadata", "name") == "utopia" }
+              env = pod.dig("spec", "template", "spec", "containers", 0, "env").to_a
+                .select { |e| e["name"] == "UTOPIA_GOOGLE_IDENTITY_FOR" || e["name"].start_with?("UTOPIA_DEFAULT_") }
+                .to_h { |e| [e["name"], e["value"]] }
+              puts env.sort.map { |name, value| "#{name}=#{value}" }
+              named = env["UTOPIA_GOOGLE_IDENTITY_FOR"]
+              env.select { |name, url| name.end_with?("_BASE_URL") && url != named && !url.start_with?("#{named}/") }
+                .each { |name, url| puts "#{name} is not under UTOPIA_GOOGLE_IDENTITY_FOR: #{url}" }')
+            expected=$([ -z "$values" ] || echo "$internal")
+            if [ "$got" != "$expected" ]; then
+              printf "Expected Gemini defaults and Google identity base URL with '%s':\n%s\ngot:\n%s\n" "${values:-the defaults}" "${expected:-<none>}" "${got:-<none>}"
+              exit 1
+            fi
+          done
 
   web:
     runs-on: ubuntu-latest

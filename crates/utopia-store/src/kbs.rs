@@ -1,3 +1,4 @@
+use crate::settings;
 use sqlx::PgPool;
 use utopia_core::models::{KnowledgeBase, Readiness};
 use utopia_core::{AppError, AppResult};
@@ -179,7 +180,7 @@ pub async fn update(
 
 pub async fn readiness(pool: &PgPool, kb_id: Uuid) -> AppResult<Readiness> {
     // One query fetches everything; four pages each sending a request would still be just four point lookups
-    let r: Readiness = sqlx::query_as(
+    let mut r: Readiness = sqlx::query_as(
         "SELECT
            EXISTS (
              SELECT 1 FROM llm_settings s
@@ -202,6 +203,7 @@ pub async fn readiness(pool: &PgPool, kb_id: Uuid) -> AppResult<Readiness> {
     .bind(kb_id)
     .fetch_one(pool)
     .await?;
+    r.has_chat_model |= settings::model_defaults().has_chat();
     Ok(r)
 }
 

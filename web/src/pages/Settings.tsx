@@ -31,7 +31,7 @@ import {
 import { Members } from "./Members";
 import { SsoAdmin } from "./Sso";
 import {
-  clearSubmittedDraft, savedModelFields,
+  clearSubmittedDraft, deploymentDefault, savedModelFields,
   type ModelCard, type ModelDraft, type ModelDrafts,
 } from "./modelSettingsDraft";
 
@@ -954,6 +954,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
   const [drafts, setDrafts] = useState<ModelDrafts>({});
   const savedDraft = useRef<{ card: ModelCard; draft: ModelDraft | undefined } | null>(null);
   const saved = savedModelFields(settings.data);
+  const chatDefault = deploymentDefault(settings.data, "chat");
+  const embedDefault = deploymentDefault(settings.data, "embed");
   const form = { ...saved, ...drafts.chat, ...drafts.embed, ...drafts.ocr, ...drafts.transcribe };
   type Fields = typeof form;
 
@@ -1202,11 +1204,16 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
               }
             >
               <div className="space-y-3">
+                {chatDefault && (
+                  <div className="text-small text-ink-2">
+                    {S.settings.usingDeploymentDefault} {chatDefault.model}
+                  </div>
+                )}
                 <div>
                   <label className={label}>{S.settings.baseUrl}</label>
                   <Input
                     className="w-full"
-                    placeholder="https://api.deepseek.com/v1"
+                    placeholder={chatDefault?.base_url ?? "https://api.deepseek.com/v1"}
                     value={form.chat_base_url}
                     onChange={set("chat", "chat_base_url")}
                   />
@@ -1216,7 +1223,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <label className={label}>{S.settings.model}</label>
                     <Input
                       className="w-full"
-                      placeholder="deepseek-chat"
+                      placeholder={chatDefault?.model ?? "deepseek-chat"}
                       value={form.chat_model}
                       onChange={set("chat", "chat_model")}
                     />
@@ -1283,11 +1290,16 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
               }
             >
               <div className="space-y-3">
+                {embedDefault && (
+                  <div className="text-small text-ink-2">
+                    {S.settings.usingDeploymentDefault} {embedDefault.model}
+                  </div>
+                )}
                 <div>
                   <label className={label}>{S.settings.baseUrl}</label>
                   <Input
                     className="w-full"
-                    placeholder="http://localhost:11434/v1"
+                    placeholder={embedDefault?.base_url ?? "http://localhost:11434/v1"}
                     value={form.embed_base_url}
                     onChange={set("embed", "embed_base_url")}
                   />
@@ -1297,7 +1309,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <label className={label}>{S.settings.model}</label>
                     <Input
                       className="w-full"
-                      placeholder="bge-m3"
+                      placeholder={embedDefault?.model ?? "bge-m3"}
                       value={form.embed_model}
                       onChange={set("embed", "embed_model")}
                     />

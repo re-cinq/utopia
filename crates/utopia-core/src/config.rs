@@ -50,6 +50,14 @@ pub struct AppConfig {
     /// vector search can look back as far as needed. When set, it is cleaned once a day; rows and bodies stay. Value must be between 1 and 3650
     /// (`retention::window`). `UTOPIA_SUPERSEDED_VECTOR_DAYS`
     pub superseded_vector_days: Option<i64>,
+    /// Model settings for a workspace that has none of its own (`ModelDefaults`). Chat and embeddings each apply only when both their endpoint and their model are set.
+    /// They carry no key: the endpoint is one the deployment is called to as its own identity (`UTOPIA_GOOGLE_IDENTITY_FOR`).
+    /// `UTOPIA_DEFAULT_CHAT_BASE_URL`, `UTOPIA_DEFAULT_CHAT_MODEL`, `UTOPIA_DEFAULT_EMBED_BASE_URL`, `UTOPIA_DEFAULT_EMBED_MODEL`, `UTOPIA_DEFAULT_EMBED_DIM`
+    pub default_chat_base_url: Option<String>,
+    pub default_chat_model: Option<String>,
+    pub default_embed_base_url: Option<String>,
+    pub default_embed_model: Option<String>,
+    pub default_embed_dim: Option<i32>,
 }
 
 impl Default for AppConfig {
@@ -69,6 +77,11 @@ impl Default for AppConfig {
             open_registration: true,
             password_login: true,
             superseded_vector_days: None,
+            default_chat_base_url: None,
+            default_chat_model: None,
+            default_embed_base_url: None,
+            default_embed_model: None,
+            default_embed_dim: None,
         }
     }
 }
@@ -109,6 +122,16 @@ fn blank_is_unset(env: Env) -> Env {
 }
 
 impl AppConfig {
+    pub fn model_defaults(&self) -> crate::models::ModelDefaults {
+        crate::models::ModelDefaults {
+            chat_base_url: self.default_chat_base_url.clone(),
+            chat_model: self.default_chat_model.clone(),
+            embed_base_url: self.default_embed_base_url.clone(),
+            embed_model: self.default_embed_model.clone(),
+            embed_dim: self.default_embed_dim,
+        }
+    }
+
     /// Migration connection string: when not configured separately, the runtime one is used.
     pub fn migration_url(&self) -> &str {
         self.migration_url.as_deref().unwrap_or(&self.database_url)
@@ -120,6 +143,7 @@ impl AppConfig {
 #[allow(clippy::result_large_err)]
 mod tests {
     use super::AppConfig;
+    use crate::models::ModelDefaults;
     use figment::Jail;
 
     /// #343: when `UTOPIA_MIGRATION_URL: ${UTOPIA_MIGRATION_URL:-}` in `docker-compose.yml`
@@ -212,6 +236,43 @@ mod tests {
             assert_eq!(cfg.db_max_connections, Some(8));
             assert!(cfg.cookie_secure);
             assert_eq!(cfg.superseded_vector_days, Some(30));
+            Ok(())
+        });
+    }
+
+    /// The five `UTOPIA_DEFAULT_*` variables are the model defaults for workspaces that have none of their own.
+    #[test]
+    fn the_default_chat_and_embedding_variables_become_the_gemini_model_defaults_with_3072_dimensions(
+    ) {
+        Jail::expect_with(|jail| {
+            jail.set_env("UTOPIA_DATABASE_URL", "postgres://u:p@db:5432/utopia");
+            jail.set_env(
+                "UTOPIA_DEFAULT_CHAT_BASE_URL",
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+            );
+            jail.set_env("UTOPIA_DEFAULT_CHAT_MODEL", "google/gemini-3-flash-preview");
+            jail.set_env(
+                "UTOPIA_DEFAULT_EMBED_BASE_URL",
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global",
+            );
+            jail.set_env("UTOPIA_DEFAULT_EMBED_MODEL", "google/gemini-embedding-001");
+            jail.set_env("UTOPIA_DEFAULT_EMBED_DIM", "3072");
+            assert_eq!(
+                AppConfig::load().unwrap().model_defaults(),
+                ModelDefaults {
+                    chat_base_url: Some(
+                        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+                            .to_string()
+                    ),
+                    chat_model: Some("google/gemini-3-flash-preview".to_string()),
+                    embed_base_url: Some(
+                        "https://aiplatform.googleapis.com/v1/projects/p/locations/global"
+                            .to_string()
+                    ),
+                    embed_model: Some("google/gemini-embedding-001".to_string()),
+                    embed_dim: Some(3072),
+                }
+            );
             Ok(())
         });
     }

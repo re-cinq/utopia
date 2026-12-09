@@ -186,6 +186,15 @@ async fn main() -> anyhow::Result<()> {
         None => secret_key_file(std::path::Path::new(&cfg.data_dir))?,
     };
     utopia_core::secrets::init(secret_key);
+    let model_defaults = cfg.model_defaults();
+    if model_defaults.has_chat() || model_defaults.has_embeddings() {
+        tracing::info!(
+            chat_model = model_defaults.chat_model.as_deref().unwrap_or("-"),
+            embed_model = model_defaults.embed_model.as_deref().unwrap_or("-"),
+            "default models configured"
+        );
+    }
+    utopia_store::settings::install_model_defaults(model_defaults);
     // Plaintext credentials stored before the upgrade are sealed here
     let sealed = utopia_store::sealing::backfill(&pool).await?;
     if sealed > 0 {

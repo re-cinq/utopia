@@ -20,6 +20,10 @@ image:
 
 hostname: utopia.example.com
 
+# The Google service account the pod acts as through GKE Workload Identity, for
+# calling Vertex AI without a key; empty elsewhere.
+googleServiceAccount: ""
+
 # Single sign-on is the only way in. Password login and open registration stay off.
 # Any OpenID Connect issuer works; for Microsoft Entra see deploy/README.md.
 oidc:
