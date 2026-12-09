@@ -11,17 +11,18 @@ use uuid::Uuid;
 /// A base with a bound phrase, one document with three chunks (only the first carries evidence),
 /// and one open statement "<person> is based in Port Ellen" per person, materialized: every
 /// statement has a typed row that holds its evidence, and the base has had its full walk.
-struct Base {
-    org: Uuid,
-    ws: Uuid,
-    kb: Uuid,
-    doc: Uuid,
-    chunks: [Uuid; 3],
+#[derive(Clone)]
+pub(super) struct Base {
+    pub(super) org: Uuid,
+    pub(super) ws: Uuid,
+    pub(super) kb: Uuid,
+    pub(super) doc: Uuid,
+    pub(super) chunks: [Uuid; 3],
     /// (statement, its typed row), in the order of the persons
-    pairs: Vec<(Uuid, Uuid)>,
+    pub(super) pairs: Vec<(Uuid, Uuid)>,
 }
 
-async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base> {
+pub(super) async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base> {
     let [org, ws, kb, person, town, based_in, binding, doc, port] =
         std::array::from_fn(|_| Uuid::now_v7());
     let chunks: [Uuid; 3] = std::array::from_fn(|_| Uuid::now_v7());
@@ -78,7 +79,7 @@ async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base>
     })
 }
 
-async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
+pub(super) async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
     sqlx::raw_sql(&format!(
         "DELETE FROM jobs WHERE payload->>'kb_id' = '{kb}';
          DELETE FROM knowledge_bases WHERE id = '{kb}';
@@ -94,7 +95,7 @@ async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
 }
 
 /// The chunks a fact's evidence rows point at, sorted.
-async fn evidence_chunks(pool: &PgPool, fact: Uuid) -> anyhow::Result<Vec<Uuid>> {
+pub(super) async fn evidence_chunks(pool: &PgPool, fact: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT chunk_id FROM fact_evidence WHERE fact_id = $1 ORDER BY chunk_id",
     )
@@ -108,7 +109,7 @@ fn sorted(mut v: Vec<Uuid>) -> Vec<Uuid> {
     v
 }
 
-async fn add_evidence<'e, E: sqlx::PgExecutor<'e>>(
+pub(super) async fn add_evidence<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     base: &Base,
     statement: Uuid,
@@ -635,7 +636,7 @@ async fn a_copy_for_a_deleted_base_writes_no_walk() -> anyhow::Result<()> {
 /// Adds a typed row (for a new place) that follows `says` by a link only, in one transaction: a
 /// `typed_fact_sources` link, or with `implied` an `implied_fact_sources` link through a rule. No
 /// evidence or role word is added anywhere, so only the link can mark the statement.
-async fn link_a_new_row(
+pub(super) async fn link_a_new_row(
     pool: &PgPool,
     base: &Base,
     says: Uuid,

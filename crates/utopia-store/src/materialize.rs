@@ -540,6 +540,39 @@ async fn materialize_in_tx(
 /// (RC-045).
 const PROVENANCE_BATCH: i64 = 2_000;
 
+/// How many of the base's oldest marks one copy batch looks at for marks whose statement nothing
+/// follows (RC-045).
+const MARK_CLEANUP_WINDOW: i64 = 10_000;
+
+/// Deletes, among the base's `window` oldest marks, those whose fact nothing follows (no
+/// `typed_fact_sources` or `implied_fact_sources` row names it): they would be read and deleted
+/// without copying anything. Nothing is lost: the evidence or role word behind such a mark is
+/// committed, and a follower added later marks the fact through the link triggers, after which the
+/// copy reads all of the fact's evidence. Looks at `window` marks at most, so a batch stays short
+/// however many marks the base holds (RC-045). Runs first in every copy batch, the walk's too.
+pub(crate) async fn forget_marks_without_followers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    window: i64,
+) -> AppResult<u64> {
+    Ok(sqlx::query(
+        "WITH oldest AS (
+             SELECT seq, statement_id FROM provenance_marks
+              WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2)
+         DELETE FROM provenance_marks m USING oldest o
+          WHERE m.kb_id = $1 AND m.seq = o.seq
+            AND NOT EXISTS (SELECT 1 FROM typed_fact_sources s WHERE s.statement_id = o.statement_id)
+            AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
+                             WHERE s.statement_id = o.statement_id)",
+    )
+    .persistent(false)
+    .bind(kb_id)
+    .bind(window)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
 /// Copies the evidence and role words onto the rows this run wrote, inside the recompute's
 /// transaction, a batch at a time, so a new or merged row is never visible or reconciled without
 /// them.
@@ -723,6 +756,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
 {
+    forget_marks_without_followers(tx, kb_id, MARK_CLEANUP_WINDOW).await?;
     match walk_batch(tx, kb_id, batch).await? {
         Walk::Batch(copied) => return Ok(Some(copied)),
         Walk::BaseGone => return Ok(None),
@@ -1518,6 +1552,9 @@ mod period_tests;
 #[path = "materialize_provenance_tests.rs"]
 mod provenance_tests;
 
+#[cfg(test)]
+#[path = "materialize_provenance_followers_tests.rs"]
+mod provenance_followers_tests;
 #[cfg(test)]
 #[path = "materialize_provenance_marks_tests.rs"]
 mod provenance_marks_tests;
