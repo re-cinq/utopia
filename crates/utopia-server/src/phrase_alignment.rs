@@ -1444,7 +1444,7 @@ async fn align_phrases_locked(
     // Once the binding is settled, the view follows: signatures' statements that are bound become typed rows, and rows whose binding changed are voided (0067)
     let typed = utopia_store::materialize::materialize(pool, kb_id).await?;
     tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
-    // The copy for the rest of the base did not walk it all: a recompute job runs it again (RC-019)
+    // The copy for the rest of the base did not finish: a recompute job runs it again (RC-019, RC-045)
     if typed.provenance != utopia_store::materialize::ProvenanceCopy::Done {
         utopia_store::jobs::enqueue_unless_queued(
             pool,

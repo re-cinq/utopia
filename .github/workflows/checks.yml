@@ -190,12 +190,12 @@ jobs:
             ok = r["timeoutSeconds"] == 5 && l["timeoutSeconds"] == 5 && l["failureThreshold"] == 6
             abort "probe timeouts/threshold wrong: #{r.inspect} #{l.inspect}" unless ok
           '
-      - name: The internal cluster provisions 160Gi of database storage
+      - name: The internal cluster provisions 250Gi of database storage
         run: |
           size=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
             --show-only templates/database.yaml | ruby -ryaml -e 'puts YAML.safe_load(STDIN.read).dig("spec", "storage", "size")')
-          if [ "$size" != "160Gi" ]; then
-            echo "Expected utopia-db storage to be 160Gi, got ${size:-<missing>}"
+          if [ "$size" != "250Gi" ]; then
+            echo "Expected utopia-db storage to be 250Gi, got ${size:-<missing>}"
             exit 1
           fi
       - name: The internal cluster caps temporary files per query at 4GB
@@ -204,6 +204,14 @@ jobs:
             --show-only templates/database.yaml | ruby -ryaml -e 'puts YAML.safe_load(STDIN.read).dig("spec", "postgresql", "parameters", "temp_file_limit")')
           if [ "$limit" != "4GB" ]; then
             echo "Expected temp_file_limit to be 4GB, got ${limit:-<missing>}"
+            exit 1
+          fi
+      - name: The internal cluster gives Utopia a pool of 44 database connections
+        run: |
+          got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
+            --show-only templates/deployment.yaml | ruby -ryaml -e 'd = YAML.load_stream(STDIN.read).find { |x| x && x["kind"] == "Deployment" }; e = d.dig("spec", "template", "spec", "containers", 0, "env"); puts e.find { |v| v["name"] == "UTOPIA_DB_MAX_CONNECTIONS" }&.dig("value")')
+          if [ "$got" != "44" ]; then
+            echo "Expected UTOPIA_DB_MAX_CONNECTIONS to be 44, got ${got:-<missing>}"
             exit 1
           fi
       - name: The chart's database defaults limit WAL growth and temporary files
@@ -223,12 +231,12 @@ jobs:
               exit 1
             fi
           done
-      - name: The internal cluster's database gets 3 CPU and 16Gi with 4GB of shared buffers
+      - name: The internal cluster's database gets 7 CPU up to 8 and 16Gi with 4GB of shared buffers
         run: |
           got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
-            --show-only templates/database.yaml | ruby -ryaml -e 'c = YAML.safe_load(STDIN.read)["spec"]; puts [c.dig("resources", "requests", "cpu"), c.dig("resources", "requests", "memory"), c.dig("resources", "limits", "memory"), c.dig("postgresql", "parameters", "shared_buffers"), c.dig("postgresql", "parameters", "effective_cache_size")].join(" ")')
-          if [ "$got" != "3 16Gi 16Gi 4GB 12GB" ]; then
-            echo "Expected CPU request 3, memory request and limit 16Gi, shared_buffers 4GB, effective_cache_size 12GB; got: ${got:-<missing>}"
+            --show-only templates/database.yaml | ruby -ryaml -e 'c = YAML.safe_load(STDIN.read)["spec"]; puts [c.dig("resources", "requests", "cpu"), c.dig("resources", "requests", "memory"), c.dig("resources", "limits", "memory"), c.dig("postgresql", "parameters", "shared_buffers"), c.dig("postgresql", "parameters", "effective_cache_size"), c.dig("resources", "limits", "cpu")].join(" ")')
+          if [ "$got" != "7 16Gi 16Gi 4GB 12GB 8" ]; then
+            echo "Expected CPU request 7 and limit 8, memory request and limit 16Gi, shared_buffers 4GB, effective_cache_size 12GB; got: ${got:-<missing>}"
             exit 1
           fi
       - name: The internal cluster's pod runs as utopia@re-cinq-internal and reaches the metadata server; by default it has no Google identity

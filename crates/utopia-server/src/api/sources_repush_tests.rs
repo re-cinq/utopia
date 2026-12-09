@@ -237,6 +237,18 @@ async fn first_chunk(f: &Fixture, doc: Uuid) -> anyhow::Result<Uuid> {
     .await?)
 }
 
+/// How many evidence rows sit on the chunk of `doc`'s version `n` (counted from 1)
+async fn evidence_on_version(f: &Fixture, doc: Uuid, n: i64) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM fact_evidence WHERE chunk_id =
+             (SELECT id FROM chunks WHERE document_id = $1 ORDER BY doc_version OFFSET $2 LIMIT 1)",
+    )
+    .bind(doc)
+    .bind(n - 1)
+    .fetch_one(&f.pool)
+    .await?)
+}
+
 #[tokio::test]
 async fn a_third_version_forgets_the_memo_of_the_first() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
@@ -263,12 +275,11 @@ async fn a_third_version_forgets_the_memo_of_the_first() -> anyhow::Result<()> {
         vec![(0, 0), (2, 3), (2, 3)]
     );
     assert_eq!(remembered_fact(&f, doc, &key).await?, first_fact);
-    let evidence_on_first: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM fact_evidence WHERE chunk_id = $1")
-            .bind(first_chunk(&f, doc).await?)
-            .fetch_one(&f.pool)
-            .await?;
-    assert!(evidence_on_first > 0, "the old version keeps its evidence");
+    assert_eq!(
+        evidence_on_version(&f, doc, 1).await?,
+        0,
+        "the first version stated nothing the later ones dropped: its evidence moved on with them (RC-046)"
+    );
 
     let v4 = item_with_harbour("forget-1", &[unchanged]);
     push_and_extract(&f, &v4, "updated").await?;
@@ -277,6 +288,10 @@ async fn a_third_version_forgets_the_memo_of_the_first() -> anyhow::Result<()> {
         vec![(0, 0), (0, 0), (2, 3), (1, 3)]
     );
     assert_eq!(remembered_fact(&f, doc, &key).await?, first_fact);
+    assert!(
+        evidence_on_version(&f, doc, 2).await? > 0,
+        "a version whose memo is forgotten keeps the evidence of what it stated and the next one dropped"
+    );
     f.cleanup().await
 }
 

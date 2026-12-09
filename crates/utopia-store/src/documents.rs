@@ -1415,6 +1415,43 @@ async fn delete_settling(
     })
 }
 
+/// The witness of each live open statement in `$1`: its earliest evidence, along with that date's name ([`reattest_tx`]). Picks the
+/// row from `fact_evidence_witness_idx` (9025), which holds every column the pick needs, and reads the name, free text the index
+/// leaves out, by its key for the picked row alone, and only when that row carries its own date (RC-044)
+pub(crate) const OPEN_WITNESS_SQL: &str =
+    "UPDATE facts f SET attested_from = w.at, attested_by = w.by
+           FROM (SELECT p.fact_id, p.at,
+                        CASE WHEN p.attested
+                             THEN (SELECT e.attested_by FROM fact_evidence e
+                                    WHERE e.fact_id = p.fact_id AND e.chunk_id = p.chunk_id) END AS by
+                   FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id, fe.chunk_id,
+                                COALESCE(fe.attested_at, own.at) AS at,
+                                fe.attested_at IS NOT NULL AS attested
+                           FROM fact_evidence fe
+                           JOIN documents d ON d.id = fe.document_id
+                      LEFT JOIN document_versions v ON v.document_id = fe.document_id
+                                                   AND v.version = fe.doc_version
+                          CROSS JOIN LATERAL (
+                                SELECT CASE WHEN d.doc_time_source IN ('content', 'source')
+                                            THEN COALESCE(v.doc_time, d.doc_time) END AS at) own
+                          WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL
+                          ORDER BY fe.fact_id, COALESCE(fe.attested_at, own.at) NULLS LAST, fe.chunk_id) p) w
+          WHERE f.id = w.fact_id AND f.layer = 'open' AND f.invalidated_at IS NULL
+            AND (f.attested_from IS DISTINCT FROM w.at OR f.attested_by IS DISTINCT FROM w.by)";
+
+/// The witness of each live row in `$1` that follows no statement: the earliest date of its live documents ([`reattest_tx`]). Reads
+/// `fact_evidence` through `fact_evidence_witness_idx` (9025), which holds every column it needs (RC-044)
+pub(crate) const OWN_WITNESS_SQL: &str = "UPDATE facts f SET attested_from = e.first
+           FROM (SELECT fe.fact_id, min(d.doc_time) AS first
+                   FROM fact_evidence fe
+                   JOIN documents d ON d.id = fe.document_id
+                  WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL AND d.doc_time IS NOT NULL
+                  GROUP BY fe.fact_id) e
+          WHERE f.id = e.fact_id AND f.invalidated_at IS NULL AND f.layer <> 'open'
+            AND NOT (f.implied
+                     OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))
+            AND f.attested_from IS DISTINCT FROM e.first";
+
 /// The evidence documents changed (one deleted, or a deletion undone): recompute these facts' attestations from the evidence still present.
 ///
 /// The read path takes the attestation as the start date from which a fact without a start holds (`facts_holds_from`); the engine's timeline ordering uses the same
@@ -1455,27 +1492,11 @@ async fn reattest_tx(
     .fetch_all(&mut **tx)
     .await?;
     if !open.is_empty() {
-        changed |= sqlx::query(
-            "UPDATE facts f SET attested_from = w.at, attested_by = w.by
-           FROM (SELECT DISTINCT ON (fe.fact_id) fe.fact_id,
-                        COALESCE(fe.attested_at, own.at) AS at,
-                        CASE WHEN fe.attested_at IS NOT NULL THEN fe.attested_by END AS by
-                   FROM fact_evidence fe
-                   JOIN documents d ON d.id = fe.document_id
-              LEFT JOIN document_versions v ON v.document_id = fe.document_id
-                                           AND v.version = fe.doc_version
-                  CROSS JOIN LATERAL (
-                        SELECT CASE WHEN d.doc_time_source IN ('content', 'source')
-                                    THEN COALESCE(v.doc_time, d.doc_time) END AS at) own
-                  WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL
-                  ORDER BY fe.fact_id, COALESCE(fe.attested_at, own.at) NULLS LAST, fe.chunk_id) w
-          WHERE f.id = w.fact_id AND f.layer = 'open' AND f.invalidated_at IS NULL
-            AND (f.attested_from IS DISTINCT FROM w.at OR f.attested_by IS DISTINCT FROM w.by)",
-        )
-        .bind(&open)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
+        changed |= sqlx::query(OPEN_WITNESS_SQL)
+            .bind(&open)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
             > 0;
     }
     changed |= !crate::materialize::sync_typed_attestation(&mut **tx, kb_id, Some(fact_ids))
@@ -1492,22 +1513,11 @@ async fn reattest_tx(
     .fetch_all(&mut **tx)
     .await?;
     if !own.is_empty() {
-        changed |= sqlx::query(
-            "UPDATE facts f SET attested_from = e.first
-           FROM (SELECT fe.fact_id, min(d.doc_time) AS first
-                   FROM fact_evidence fe
-                   JOIN documents d ON d.id = fe.document_id
-                  WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL AND d.doc_time IS NOT NULL
-                  GROUP BY fe.fact_id) e
-          WHERE f.id = e.fact_id AND f.invalidated_at IS NULL AND f.layer <> 'open'
-            AND NOT (f.implied
-                     OR EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id))
-            AND f.attested_from IS DISTINCT FROM e.first",
-        )
-        .bind(&own)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
+        changed |= sqlx::query(OWN_WITNESS_SQL)
+            .bind(&own)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
             > 0;
     }
     Ok(changed)
@@ -3121,6 +3131,10 @@ mod restore_plan_tests;
 #[cfg(test)]
 #[path = "documents_reattest_read_tests.rs"]
 mod reattest_read_tests;
+
+#[cfg(test)]
+#[path = "documents_reattest_plan_tests.rs"]
+mod reattest_plan_tests;
 
 #[cfg(test)]
 #[path = "documents_external_keys_plan_tests.rs"]

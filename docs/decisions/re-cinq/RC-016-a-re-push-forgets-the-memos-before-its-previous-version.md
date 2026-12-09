@@ -70,3 +70,5 @@ No migration. Nothing is rewritten: a row is deleted or left as it was.
 - Whether `fact_evidence` and `statement_qualifiers` on superseded chunks of a statements source
   need the same treatment. About 78% of the 70.7 million evidence rows pointed at superseded chunks
   in the same measurement. RC-007's open question covers the same ground.
+
+*Revised 2026-12-09 by [RC-046](RC-046-a-re-push-moves-the-evidence-of-what-it-did-not-change.md).* A re-push now moves the evidence and role words of what it carries over off the previous version's chunk. "Evidence, role words and the chunk row stay" still holds for what this record deletes: forgetting a memo removes no evidence. But a superseded chunk now keeps only the evidence of the facts its next version stopped stating, so the open question on evidence of superseded chunks is answered for the facts a re-push carries over.

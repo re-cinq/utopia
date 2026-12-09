@@ -86,8 +86,14 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
         let (evidence, roles) = copied(of_ada).await?;
         assert_eq!((sorted(evidence), sorted(roles)), (both.clone(), both.clone()));
 
-        // The copy one batch of one row at a time: every row gets its copy back, once
+        // The copy one batch of one row at a time: every row gets its copy back, once. Deleting a
+        // typed row's own copy marks no statement (RC-045), so the base is put back to before its
+        // full walk, which reads every row
         let ids: Vec<Uuid> = typed.iter().map(|(id, _)| *id).collect();
+        sqlx::query("DELETE FROM typed_provenance_walks WHERE kb_id = $1")
+            .bind(kb)
+            .execute(&pool)
+            .await?;
         sqlx::query("DELETE FROM fact_evidence WHERE fact_id = ANY($1)")
             .bind(&ids)
             .execute(&pool)
@@ -131,10 +137,11 @@ async fn a_typed_row_copies_its_statements_evidence_in_batches() -> anyhow::Resu
     run
 }
 
-/// The copy for the whole base commits batch by batch (RC-019): between two batches nobody waits
+/// The copy after a recompute commits batch by batch (RC-019): between two batches nobody waits
 /// to lock a typed row, a chunk or a document it copied evidence onto; while a recompute holds the
 /// base the copy stops without waiting; and `materialize` fills in, after commit, a row it did not
-/// write.
+/// write. The statements gain evidence from new chunks, so the copy reaches the rows through their
+/// marks (RC-045).
 #[tokio::test]
 async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {
@@ -143,6 +150,7 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
     let pool = PgPool::connect(&url).await?;
     let [org, ws, kb, person, town, based_in, binding, doc, live] =
         std::array::from_fn(|_| Uuid::now_v7());
+    let [live2, live3] = std::array::from_fn(|_| Uuid::now_v7());
     let [ada, bea, cy, port] = std::array::from_fn(|_| Uuid::now_v7());
     let [says_ada, says_bea, says_cy] = std::array::from_fn(|_| Uuid::now_v7());
     let run = async {
@@ -164,7 +172,8 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
                   VALUES ('{binding}','{kb}','is based in','{person}','{town}',false,
                           '{based_in}','forward','bound');
              INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','a.md','sha-locks');
-             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ('{live}','{kb}','{doc}',0,'v1');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ('{live}','{kb}','{doc}',0,'v1'),
+                  ('{live2}','{kb}','{doc}',1,'v2'), ('{live3}','{kb}','{doc}',2,'v3');
              INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase,confidence) VALUES
                   ('{says_ada}','{kb}','{ada}','{port}','open','is based in',0.9),
                   ('{says_bea}','{kb}','{bea}','{port}','open','is based in',0.9),
@@ -194,13 +203,19 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
                 anyhow::Ok(n)
             }
         };
-        let forget = || {
-            let (pool, typed) = (pool.clone(), typed.clone());
+        // The three statements gain evidence from a new chunk of the document
+        let gain = |chunk: Uuid| {
+            let pool = pool.clone();
             async move {
-                sqlx::query("DELETE FROM fact_evidence WHERE fact_id = ANY($1)")
-                    .bind(&typed)
-                    .execute(&pool)
-                    .await?;
+                sqlx::query(
+                    "INSERT INTO fact_evidence(fact_id,chunk_id,document_id,quote)
+                     SELECT s, $2, $3, 'q' FROM unnest($1::uuid[]) s",
+                )
+                .bind(vec![says_ada, says_bea, says_cy])
+                .bind(chunk)
+                .bind(doc)
+                .execute(&pool)
+                .await?;
                 anyhow::Ok(())
             }
         };
@@ -208,7 +223,7 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
 
         // Between two batches, the rows a batch pointed its evidence at lock at once: `NOWAIT`
         // fails with `lock_not_available` while a transaction still holds their key share
-        forget().await?;
+        gain(live2).await?;
         let checks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let copied = copy_provenance_between(&pool, kb, 1, || {
             let (pool, typed, checks) = (pool.clone(), typed.clone(), checks.clone());
@@ -223,7 +238,7 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
                     ),
                 ];
                 let mut found = Vec::new();
-                for ((kind, sql), ids) in held.into_iter().zip([typed, vec![live], vec![doc]]) {
+                for ((kind, sql), ids) in held.into_iter().zip([typed, vec![live2], vec![doc]]) {
                     let mut other = pool.begin().await?;
                     let locked = sqlx::query(sql).bind(&ids).execute(&mut *other).await;
                     other.rollback().await?;
@@ -241,12 +256,14 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
         })
         .await?;
         assert_eq!(copied, Some(3));
-        assert_eq!(*checks.lock().unwrap(), vec![String::new(); 3]);
-        assert_eq!(evidence_of_typed().await?, 3);
+        // One check after each batch: the three statements' marks, then the three typed rows the
+        // copy marked (no row follows them), one mark a batch
+        assert_eq!(*checks.lock().unwrap(), vec![String::new(); 6]);
+        assert_eq!(evidence_of_typed().await?, 6);
 
         // While a recompute holds the base, the copy stops at once, copies nothing and gives its
         // connection back (`None`, 0051); it does not wait for the recompute
-        forget().await?;
+        gain(live3).await?;
         let mut recompute = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))")
             .bind(kb.to_string())
@@ -259,11 +276,11 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
         .await??;
         assert_eq!(stopped, None);
         recompute.rollback().await?;
-        assert_eq!(evidence_of_typed().await?, 0);
+        assert_eq!(evidence_of_typed().await?, 6);
 
         // A recompute that writes no row still fills in, after it commits, the rows it did not write
         materialize(&pool, kb).await?;
-        assert_eq!(evidence_of_typed().await?, 3);
+        assert_eq!(evidence_of_typed().await?, 9);
         anyhow::Ok(())
     }
     .await;
