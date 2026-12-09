@@ -103,6 +103,29 @@ database:
     # One recompute of materialize_typed wrote 8 GB of temporary files on 2026-11-30 and, with the WAL
     # backlog, filled the volume. A query that needs more than this fails on its own instead.
     temp_file_limit: 4GB
+    # On 2026-12-09 one hour of the server's log held 3,610 statements over a second, about 6 hours
+    # of query time, and the active sessions waited most often on data file reads: 130 GB of database
+    # (63 GB of it indexes) next to 16 GiB of memory. The volume is pd-balanced, an SSD, and both
+    # values below were still the defaults for a spinning disk, which make the planner prefer reading
+    # a whole table over an index and read ahead one page at a time. Both reload without a restart.
+    random_page_cost: "1.1"
+    effective_io_concurrency: "200"
+    # The database had written 3,901 GB of temporary files, 12 MB each on average: sorts and hashes
+    # that did not fit in 16MB. A statement may use this several times over, once for each sort or
+    # hash it runs, on each of the server's 55 connections, so this is twice as much and no more
+    # until the heaviest statements are known. Reloads without a restart.
+    work_mem: 32MB
+    # facts had 1.8 million dead rows and was last vacuumed three days before, entities six days:
+    # PostgreSQL's default waits until a fifth of a table has changed, 4.6 million rows of facts.
+    # These start a vacuum at 2% and fresh planner statistics at 1%. Both reload without a restart.
+    autovacuum_vacuum_scale_factor: "0.02"
+    autovacuum_analyze_scale_factor: "0.01"
+    # The ranking above was counted from log lines, which only hold statements over a second. With
+    # these set, CNPG loads pg_stat_statements and creates its extension, and the database counts
+    # every statement's time, rows, block reads and temporary files itself. Loading the library
+    # restarts the single instance (about a minute).
+    pg_stat_statements.max: "10000"
+    pg_stat_statements.track: top
   backup:
     objectStore:
       destinationPath: gs://utopia-db-backups-re-cinq-internal/
