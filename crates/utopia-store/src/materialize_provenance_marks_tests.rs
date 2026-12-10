@@ -3,7 +3,8 @@
 use super::{
     continuation_needed, copy_provenance, copy_provenance_between, copy_provenance_job,
     copy_provenance_within, copy_rest, copy_step, enqueue_provenance_copy, is_provenance_only,
-    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, CopyRun, ProvenanceCopy,
+    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, CopyRun, JobRun,
+    ProvenanceCopy,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1086,14 +1087,25 @@ async fn a_walk_cut_off_by_a_restart_goes_on_after_walked_to() -> anyhow::Result
 }
 
 /// A job's follow-up for each way its copy ends: out of time queues a copy-only continuation, a
-/// stop for a queued recompute and a finished copy end the job, a busy base parks it for ten
-/// seconds, a failed batch fails it for a retry.
+/// stop for a queued recompute and a finished copy end the job, a failed batch fails it for a
+/// retry. A busy base ends a job whose recompute committed with a copy-only continuation, and
+/// parks a copy-only job for ten seconds.
 #[test]
 fn each_way_a_jobs_copy_ends_has_its_follow_up() {
     use ProvenanceCopy::*;
     let ten = std::time::Duration::from_secs(10);
     assert_eq!(
-        [Done, Yielded, More, Busy, Failed].map(job_follow_up),
+        [Done, Yielded, More, Busy, Failed].map(|copy| job_follow_up(copy, JobRun::Recompute)),
+        [
+            CopyFollowUp::End,
+            CopyFollowUp::End,
+            CopyFollowUp::QueueContinuation,
+            CopyFollowUp::QueueContinuation,
+            CopyFollowUp::Retry,
+        ]
+    );
+    assert_eq!(
+        [Done, Yielded, More, Busy, Failed].map(|copy| job_follow_up(copy, JobRun::CopyOnly)),
         [
             CopyFollowUp::End,
             CopyFollowUp::End,
@@ -1263,7 +1275,10 @@ async fn the_copy_after_a_recompute_reports_more_when_no_recompute_is_queued() -
         assert_eq!(holding_c1(&pool, &base).await?, 1, "one batch, more left");
 
         // What the job does with it: queue the copy-only continuation
-        assert_eq!(job_follow_up(copy), CopyFollowUp::QueueContinuation);
+        assert_eq!(
+            job_follow_up(copy, JobRun::Recompute),
+            CopyFollowUp::QueueContinuation
+        );
         enqueue_provenance_copy(&pool, base.kb).await?;
         let queued: Vec<serde_json::Value> = sqlx::query_scalar(
             "SELECT payload FROM jobs WHERE kind = 'materialize_typed' AND status = 'queued'
