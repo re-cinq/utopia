@@ -54,12 +54,7 @@ pub async fn try_materialize_batch(
     job_id: i64,
 ) -> AppResult<BatchOutcome> {
     let mut tx = pool.begin().await?;
-    // The Rust handler can be cancelled while the server is still executing a SQL statement.
-    // Leave stricter database limits intact. SET LOCAL also restores the pool's setting on rollback.
-    sqlx::query("SELECT set_config('statement_timeout',
-        (CASE WHEN setting::bigint = 0 THEN 300000 ELSE least(setting::bigint, 300000) END)::text, true)
-        FROM pg_settings WHERE name = 'statement_timeout'")
-        .execute(&mut *tx).await?;
+    page_statement_timeout(&mut tx).await?;
     let acquired: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
     )
