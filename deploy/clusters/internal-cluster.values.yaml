@@ -14,10 +14,6 @@ image:
 # The account and its Vertex AI role are defined in re-cinq/infrastructure, projects/internal/utopia.tf.
 googleServiceAccount: utopia@re-cinq-internal.iam.gserviceaccount.com
 
-# The sync of 2026-12-09 brought migrations over the whole evidence table and two trigram indexes on facts; give a start three hours.
-startupProbe:
-  failureThreshold: 1080
-
 googleDrive:
   enabled: true
 
