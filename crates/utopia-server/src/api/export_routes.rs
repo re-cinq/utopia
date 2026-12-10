@@ -33,14 +33,14 @@ pub struct ExportQuery {
     /// Public base address used to mint IRIs. If not given, a URN is used -- stable, and it does not pretend to know where it is deployed.
     #[serde(default)]
     pub base: Option<String>,
-    /// `all`（缺省，整库）或 `ontology`（只本体：类、关系、属性与约束）。
-    /// 本体按标准格式单独导出，重新导入不产生冲突
+    /// `all` (the default, the whole base) or `ontology` (only the ontology: classes, relations, attributes and constraints).
+    /// The ontology is exported on its own in a standard format, and importing it again produces no conflicts
     #[serde(default)]
     pub scope: Option<String>,
 }
 
-/// 导出范围。缺省是整库；`ontology` 只发词汇表部分（类、关系、属性、
-/// 层级与公理约束），文档与事实一概不进文件。
+/// Export scope. The default is the whole base; `ontology` sends only the vocabulary (classes, relations, attributes,
+/// hierarchy and axiom constraints), and no documents or facts go into the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     All,
@@ -104,14 +104,14 @@ pub async fn export(
 
     // Provenance chains that cross databases are always refused (0070 blocks new rows, here we block existing bad rows): better to send not a single byte
     // than attach another database's objects to this database's IRIs -- the file would look complete but dangle.
-    // 在流开始之前拦下：客户端拿到的是确定性的错误，不是一截断掉的文件。
-    // 这两项预检查的都是**事实**（与派生）的越库引用：只导本体时不查，
-    // 一个事实上的坏指针不该挡住词汇表离库（本体里的引用由 classes/relations
-    // 自己的越库检查管）
+    // Stop this before the stream starts: the client gets a deterministic error, not a truncated file.
+    // Both pre-checks look at cross-base references of **facts** (and derivations): they are skipped when only the ontology is exported,
+    // since a bad pointer on a fact should not keep the vocabulary from leaving the base (references inside the ontology are covered by the classes/relations
+    // own cross-base checks)
     if scope == Scope::All {
         utopia_store::export::provenance_integrity(&mut tx, kb_id).await?;
-        // 认知状态同一条纪律（0062）：越库引用、词表以外的存储值、以及 open
-        // 违规上解不开的判据，都在发第一个字节之前拦下
+        // Same discipline for epistemic state (0062): cross-base references, stored values outside the vocabulary, and criteria that open
+        // violations cannot resolve are all stopped before the first byte is sent
         utopia_store::export::contest_integrity(&mut tx, kb_id).await?;
     }
 
@@ -130,8 +130,8 @@ pub async fn export(
         }
         yield axum::body::Bytes::from(buf.take());
 
-        // 本体导出到这里就收尾：类、关系、属性、层级与约束都写完了，
-        // 文档、实体、事实、派生与认知状态不属于本体模型
+        // An ontology export ends here: classes, relations, attributes, hierarchy and constraints are all written,
+        // and documents, entities, facts, derivations and epistemic state are not part of the ontology model
         if scope == Scope::All {
             let mut after = None;
             loop {
@@ -155,8 +155,8 @@ pub async fn export(
                 yield axum::body::Bytes::from(buf.take());
             }
 
-            // 现行三元组按「导出这一刻」判定，整份文件用同一个 now：
-            // 边发边取当前时间的话，同一份文件的前后两半会按两个不同的现在写
+            // Current triples are judged as of the moment of export; the whole file uses one now:
+            // if the current time were fetched while sending, the first and second halves of the same file would be written with two different nows
             let now = chrono::Utc::now();
             let mut after = None;
             loop {
@@ -180,7 +180,7 @@ pub async fn export(
                 yield axum::body::Bytes::from(buf.take());
             }
 
-            // 认知状态（0062）：争议与违规都指着事实的 IRI，放在事实与派生之后
+            // Epistemic state (0062): disputes and violations point at fact IRIs, so they come after facts and derivations
             let mut after = None;
             loop {
                 let page = utopia_store::export::fact_conflicts_page(&mut tx, kb_id, after).await.map_err(io)?;

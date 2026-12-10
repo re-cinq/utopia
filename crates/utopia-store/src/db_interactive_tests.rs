@@ -1,5 +1,5 @@
-//! 交互读的池子：大小取主池的四分之一、至少 2；每个连接上都有服务端的 `statement_timeout`，
-//! 到点的语句由 Postgres 自己取消，调用方拿到的错误认得出是读超时。没有 `UTOPIA_DATABASE_URL` 就跳过。
+//! The interactive read pool: a quarter of the main pool, at least 2; every connection has a server-side `statement_timeout`,
+//! Postgres cancels a statement that reaches it, and the caller can tell the error is a read timeout. Skipped without `UTOPIA_DATABASE_URL`.
 use super::{connect, connect_interactive, interactive_pool_size};
 use sqlx::PgPool;
 use std::time::Duration;

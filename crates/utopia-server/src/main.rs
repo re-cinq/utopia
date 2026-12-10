@@ -306,8 +306,8 @@ async fn main() -> anyhow::Result<()> {
                     },
                 );
             }
-            // 抽取失败时，文档状态随任务结果一起写下（queued 还会重试，failed 不会，#1581）；
-            // 写下之后才通知页面，页面重读时读到的就是这个结果
+            // When an extraction fails, the document status is written together with the job outcome (queued will retry, failed will not, #1581);
+            // the page is told only after it is written, so a page rereading sees this outcome
             if utopia_store::jobs::EXTRACTION_KINDS.contains(&job.kind.as_str()) && outcome != "ok"
             {
                 if let Ok(id) = payload_document_id(&job.payload) {

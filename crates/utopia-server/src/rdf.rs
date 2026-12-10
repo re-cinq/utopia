@@ -433,10 +433,10 @@ pub fn emit_relation(
     if let Some(unit) = &r.unit {
         sink.l(&iri, &utopia("unit"), &text(unit.clone()))?;
     }
-    // 字面值属性把值的类型写进 `rdfs:range` 作为 XSD IRI：导出要保留约束信息。
-    // 四种内部 datatype 各有对应的 xsd 词，重新导入时按 IRI 还原成同一种
-    // （ontology_rdf::datatype_of）——名字（number/date）是内部词，不在标准里，
-    // 落 IRI 才能跟其他 OWL 工具互认
+    // A literal attribute writes the type of its value into `rdfs:range` as an XSD IRI: the export must keep the constraint.
+    // Each of the four internal datatypes has its xsd term, and a re-import maps the IRI back to the same one
+    // (ontology_rdf::datatype_of); the names (number/date) are internal words, not in the standard,
+    // and only as IRIs do other OWL tools recognize them
     if r.kind == "attribute" {
         let datatype_iri: Option<NamedNode> = match r.datatype.as_deref() {
             Some("number") => Some(xsd::DECIMAL.into()),

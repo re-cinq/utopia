@@ -1286,7 +1286,7 @@ fn terminal_reasoning(reasoning: Option<String>) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// 兜底检索没成：超时就照实说超时，好让人知道再试一次可能就行
+/// The fallback search did not work: on a timeout say plainly that it timed out, so people know another try may well work
 fn document_search_failure(error: &utopia_core::AppError) -> Failure {
     match error.is_timeout() {
         true => Failure::new("timed_out", crate::error::TIMED_OUT),

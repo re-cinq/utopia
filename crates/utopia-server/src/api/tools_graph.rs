@@ -513,7 +513,7 @@ pub(super) fn word_score(name: &str, words: &[&str]) -> usize {
         .count()
 }
 
-/// 一次可有可无的读超时了：整次调用失败，不回一个悄悄变薄的答案
+/// An optional read timed out: the whole call fails, rather than returning a quietly thinner answer
 fn read_failed(step: &str, text: String) -> ToolResult {
     ToolResult::new(text, Step::new(step, "?", "failed").status("failed").json()).error()
 }

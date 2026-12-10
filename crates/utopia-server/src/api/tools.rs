@@ -47,7 +47,7 @@ pub struct ToolCtx<'a> {
 }
 
 impl ToolCtx<'_> {
-    /// 工具的读走交互读的池子（有 `statement_timeout`）；`remember` 的写与数据源仍用 `state.pool`
+    /// Tool reads go through the interactive read pool (with `statement_timeout`); `remember`'s writes and the data sources still use `state.pool`
     pub(super) fn reads(&self) -> &sqlx::PgPool {
         &self.state.interactive_pool
     }
@@ -59,8 +59,8 @@ impl ToolCtx<'_> {
         self.via_token.is_none()
     }
 
-    /// 一段文字的向量，用这个工作区配的嵌入模型。没配、或调用失败时 `Ok(None)`：
-    /// 图谱工具照常按子串走，向量只是第二阶段。读设置超时是 `Err`，见 [`optional_read`]
+    /// The vector of a piece of text, using this workspace's embedding model. `Ok(None)` if none is configured or the call fails:
+    /// the graph tools then match by substring as usual, and vectors are just a second stage. A timeout reading the settings is `Err`, see [`optional_read`]
     pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, String> {
         let settings = optional_read(
             utopia_store::settings::get(self.reads(), self.workspace_id).await,
@@ -207,8 +207,8 @@ impl Step {
     }
 }
 
-/// 可有可无的读（引文、名字、排序、谓词对齐）：读不出来是 `None`，答案照给；读超时不能这样，
-/// 不然答案悄悄变薄，所以那时是 `Err(TIMED_OUT)`，调用方整次失败
+/// Optional reads (quotes, names, ranking, predicate alignment): if one cannot be read it is `None` and the answer is still given; a read timeout cannot be treated so,
+/// or the answer would quietly get thinner, so then it is `Err(TIMED_OUT)` and the caller fails as a whole
 pub(super) fn optional_read<T>(
     result: utopia_core::AppResult<T>,
     what: &str,
@@ -223,7 +223,7 @@ pub(super) fn optional_read<T>(
     }
 }
 
-/// 读失败时告诉调用方的话：到了 `statement_timeout` 就说读超时了，不然用 `fallback`
+/// What the caller is told when a read fails: at `statement_timeout` it says the read timed out, otherwise `fallback`
 pub(super) fn read_failure(error: &utopia_core::AppError, fallback: &str) -> String {
     match error.is_timeout() {
         true => crate::error::TIMED_OUT.into(),
