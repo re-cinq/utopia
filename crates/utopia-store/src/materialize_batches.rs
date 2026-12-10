@@ -126,7 +126,7 @@ pub async fn try_materialize_batch(
         .execute(&mut *tx)
         .await?;
         sqlx::query("INSERT INTO typed_materialize_runs (job_id,kb_id,phase,outcome) VALUES ($1,$2,'cleanup',$3)")
-            .bind(job_id).bind(kb_id).bind(&outcome).execute(&mut *tx).await?;
+            .bind(job_id).bind(kb_id).bind(outcome).execute(&mut *tx).await?;
         Run {
             phase: Phase::Cleanup,
             after_id: None,
@@ -190,7 +190,7 @@ pub async fn try_materialize_batch(
     .bind(run.after_id)
     .bind(run.after_rule)
     .bind(run.upper_id)
-    .bind(&run.outcome)
+    .bind(run.outcome)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
