@@ -4,6 +4,8 @@
 // previously it showed "2024-03-15 ~ 2024-03-15" (the write side folds from/to into the same moment,
 // and the UI still drew it as an interval); now it returns from alone.
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 // Same as classHierarchy.test.ts: Graph.tsx imports sigma at the top level, and sigma at startup
@@ -20,6 +22,7 @@ vi.hoisted(() => {
 
 import {
   fmtInterval,
+  GraphLoadFailure,
   proofIndentClass,
   PROOF_INDENT_CAP,
   walkProofSteps,
@@ -286,5 +289,11 @@ describe("proofIndentClass", () => {
     for (let depth = 0; depth <= 12; depth++) {
       expect(proofIndentClass(depth)).toContain("mt-1");
     }
+  });
+});
+describe("GraphLoadFailure", () => {
+  it("shows the load failure message and a retry button", () => {
+    const html = renderToStaticMarkup(createElement(GraphLoadFailure, { onRetry: () => {} }));
+    expect(html).toMatch(/could not be loaded[\s\S]*<button[^>]*>[^<]*Retry/i);
   });
 });

@@ -1028,6 +1028,8 @@ export const en = {
     copied: "Copied",
   },
   graph: {
+    loadFailed: "The graph could not be loaded.",
+    retry: "Retry",
     // Entity whose type has not been judged yet (0009). Not a class, it means 'this cell is still empty'
     untyped: "Untyped",
     legendMore: (n: number) => `All ${n} classes`,

@@ -1468,15 +1468,18 @@ pub async fn overview(
     at: Option<chrono::DateTime<chrono::Utc>>,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<(Vec<GraphNode>, Vec<GraphEdge>, i64, i64)> {
-    let nodes: Vec<GraphNode> = sqlx::query_as(&overview_nodes_sql(as_of.is_some()))
-        .bind(kb_id)
-        .bind(limit)
-        .bind(as_of)
-        .fetch_all(pool)
-        .await?;
+    let nodes_then_edges = async {
+        let nodes: Vec<GraphNode> = sqlx::query_as(&overview_nodes_sql(as_of.is_some()))
+            .bind(kb_id)
+            .bind(limit)
+            .bind(as_of)
+            .fetch_all(pool)
+            .await?;
 
-    let ids: Vec<Uuid> = nodes.iter().map(|n| n.id).collect();
-    let edges = edges_among(pool, kb_id, &ids, at, as_of).await?;
+        let ids: Vec<Uuid> = nodes.iter().map(|n| n.id).collect();
+        let edges = edges_among(pool, kb_id, &ids, at, as_of).await?;
+        Ok::<_, AppError>((nodes, edges))
+    };
 
     // The total is counted on the same basis as the canvas: merged entities are not counted, invalidated facts are not counted,
     // and attribute facts (whose object is a literal) cannot be drawn as edges, so they are not counted either. If the basis differed,
@@ -1485,29 +1488,37 @@ pub async fn overview(
     //
     // The node count also rewinds (#336): an entity's moment lives on `entity_merges`, not on the entity row —
     // the one merged away in March should appear on the canvas in February, and be counted in this total.
-    let total_nodes: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM entities e WHERE e.kb_id = $1 AND {visible}",
-        visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 2)),
-    ))
-    .bind(kb_id)
-    .bind(as_of)
-    .fetch_one(pool)
-    .await?;
-    let total_edges: i64 = sqlx::query_scalar(&format!(
-        // Both sides need `object_id IS NOT NULL`: what is counted is **the edges that can be drawn**. After the derived table was widened
-        // (0021), literal-value conclusions also live in this table; counting them in would make the edge count shown in the status bar
-        // larger than what is on the canvas, and the extra ones could never be found.
-        "SELECT (SELECT count(*) FROM facts f
+    let count_nodes = async {
+        let total: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM entities e WHERE e.kb_id = $1 AND {visible}",
+            visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 2)),
+        ))
+        .bind(kb_id)
+        .bind(as_of)
+        .fetch_one(pool)
+        .await?;
+        Ok::<_, AppError>(total)
+    };
+    let count_edges = async {
+        let total: i64 = sqlx::query_scalar(&format!(
+            // Both sides need `object_id IS NOT NULL`: what is counted is **the edges that can be drawn**. After the derived table was widened
+            // (0021), literal-value conclusions also live in this table; counting them in would make the edge count shown in the status bar
+            // larger than what is on the canvas, and the extra ones could never be found.
+            "SELECT (SELECT count(*) FROM facts f
                   WHERE f.kb_id = $1 AND {facts_held} AND f.object_id IS NOT NULL)
               + (SELECT count(*) FROM derived_facts d
                   WHERE d.kb_id = $1 AND {derived_held} AND d.object_id IS NOT NULL)",
-        facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 2)),
-        derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 2)),
-    ))
-    .bind(kb_id)
-    .bind(as_of)
-    .fetch_one(pool)
-    .await?;
+            facts_held = crate::record_axis::facts_held_at("f", as_of.map(|_| 2)),
+            derived_held = crate::record_axis::derived_held_at("d", as_of.map(|_| 2)),
+        ))
+        .bind(kb_id)
+        .bind(as_of)
+        .fetch_one(pool)
+        .await?;
+        Ok::<_, AppError>(total)
+    };
+    let ((nodes, edges), total_nodes, total_edges) =
+        tokio::try_join!(nodes_then_edges, count_nodes, count_edges)?;
     Ok((nodes, edges, total_nodes, total_edges))
 }
 

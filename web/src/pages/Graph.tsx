@@ -267,6 +267,19 @@ const DAY_MS = 24 * 3600 * 1000;
 /** Fade-in duration for newly appearing elements during playback */
 const FADE_MS = 320;
 
+export function GraphLoadFailure({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="absolute inset-0 grid place-items-center pb-20 pointer-events-none">
+      <div className="pointer-events-auto flex flex-col items-center gap-3">
+        <p className="text-body text-ink-2">{S.graph.loadFailed}</p>
+        <Button variant="secondary" size="sm" onClick={onRetry}>
+          {S.graph.retry}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function Graph() {
   const kbId = useKbId();
   const { kb } = useKb();
@@ -1815,6 +1828,7 @@ export function Graph() {
           Kept apart from the empty state: the empty state is a conclusion saying "what to do next", while this ring is a process,
           and if the two looked alike they would be read as the same thing */}
       {data.isPending && <CanvasLoading />}
+      {data.isError && <GraphLoadFailure onRetry={() => void data.refetch()} />}
 
       {/* pb lifts this block 40px above the geometric centre: the visual centre of mass sits a bit higher than the geometric centre,
           so a short text block centred exactly always looks low */}
