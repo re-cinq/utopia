@@ -1,4 +1,4 @@
-use crate::jobs::{extraction_kind_sql, EXTRACTION_KINDS};
+use crate::jobs::EXTRACTION_KINDS;
 use chrono::{DateTime, Utc};
 use pgvector::Vector;
 use serde::Serialize;
@@ -1273,7 +1273,6 @@ pub async fn finish_processing_if_current(
         crate::jobs::enqueue_extraction_tx(
             &mut tx,
             serde_json::json!({ "document_id": input.document.id }),
-            3,
         )
         .await?;
     }
@@ -1350,6 +1349,17 @@ async fn delete_settling(
     if hit.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    // Queued extraction jobs stop right away: the document is deleted, a claim would only spin to the end and hold a worker slot.
+    // Running ones are left alone: the worker's copy notices the document is gone at the next chunk and ends by itself,
+    // changing the row here would not stop it. Use failed rather than DELETE: a failed job leaves a trace and shows why it stopped
+    sqlx::query(
+        "UPDATE jobs SET status = 'failed', last_error = 'document deleted', updated_at = now()
+          WHERE kind = 'extract_document' AND payload->>'document_id' = $1
+            AND status = 'queued'",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
     let chunks: Vec<(Uuid,)> = sqlx::query_as(
         "UPDATE chunks SET superseded_at = now()
           WHERE document_id = $1 AND superseded_at IS NULL RETURNING id",
@@ -2339,6 +2349,27 @@ async fn restore_tx(
     if hit.rows_affected() == 0 {
         return Err(AppError::Conflict("Document is not deleted".into()));
     }
+    // An extraction stopped by the deletion must be queued again on restore: otherwise the document stays queued/extracting
+    // while its job has failed, and nobody extracts it again. Other states (no extraction, extraction done) do not queue one out of nothing
+    let graph_status: Option<String> =
+        sqlx::query_scalar("SELECT graph_status FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if matches!(graph_status.as_deref(), Some("queued" | "extracting")) {
+        sqlx::query(
+            "UPDATE documents SET graph_status = 'queued', graph_error = NULL, updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        crate::jobs::enqueue_extraction_tx(
+            tx,
+            serde_json::json!({ "document_id": id, "proposed_by": null, "proposed_token": null }),
+        )
+        .await?;
+    }
     sqlx::query("UPDATE chunks SET superseded_at = NULL WHERE id = ANY($1)")
         .bind(&chunk_ids)
         .execute(&mut **tx)
@@ -2730,16 +2761,8 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     .bind(document_id)
     .execute(&mut *tx)
     .await?;
-    let kind = extraction_kind_sql("$1");
-    let (job_id,): (i64,) = sqlx::query_as(&format!(
-        "INSERT INTO jobs (kind, payload)
-         VALUES ({kind}, jsonb_build_object('document_id', $1::text))
-         RETURNING id"
-    ))
-    .bind(document_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    crate::jobs::notify_worker_tx(&mut tx).await?;
+    let payload = serde_json::json!({ "document_id": document_id });
+    let job_id = crate::jobs::enqueue_extraction_tx(&mut tx, payload).await?;
     tx.commit().await?;
     Ok(job_id)
 }
@@ -3057,17 +3080,11 @@ pub async fn queue_extraction(
     .bind(&ids)
     .execute(&mut *tx)
     .await?;
-    // The payload shape matches jobs::enqueue(json!({"document_id": id})): uuid is serialized as a string
-    let kind = extraction_kind_sql("t.id");
-    sqlx::query(&format!(
-        "INSERT INTO jobs (kind, payload)
-         SELECT {kind}, jsonb_build_object('document_id', id::text)
-         FROM unnest($1::uuid[]) AS t(id)"
-    ))
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await?;
-    crate::jobs::notify_worker_tx(&mut tx).await?;
+    let payloads: Vec<_> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "document_id": id }))
+        .collect();
+    crate::jobs::enqueue_extractions_tx(&mut tx, &payloads).await?;
     tx.commit().await?;
     Ok(ids)
 }

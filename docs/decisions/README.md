@@ -44,6 +44,7 @@ By domain; the domains are the files of [../design/](../design/README.md). **Sta
 | 0061 | [The ontology is proposed from the open graph and judged by its questions](0061-the-ontology-is-proposed-from-the-open-graph-and-judged-by-its-questions.md) | In progress |  |
 | 0062 | [The export says what is contested](0062-the-export-says-what-is-contested.md) | Implemented |  |
 | 0073 | [A scenario pack is a vocabulary with its questions](0073-a-scenario-pack-is-a-vocabulary-with-its-questions.md) | In progress |  |
+| 0077 | [A property may say how its value is shown](0077-a-property-may-say-how-its-value-is-shown.md) | Proposed |  |
 
 ### [extraction](../design/extraction.md)
 
@@ -119,6 +120,8 @@ By domain; the domains are the files of [../design/](../design/README.md). **Sta
 | 0072 | [A source checkpoint ends at a timestamp boundary](0072-a-source-checkpoint-ends-at-a-timestamp-boundary.md) | Implemented |  |
 | 0074 | [A Google Drive source is connected by a person](0074-a-google-drive-source-is-connected-by-a-person.md) | Implemented |  |
 | 0075 | [A ticket source says in the API where its reading stopped](0075-a-ticket-source-says-where-its-reading-stopped.md) | Implemented |  |
+| 0078 | [A pushed document may say where it lives](0078-a-pushed-document-may-say-where-it-lives.md) | Proposed |  |
+| 0079 | [A source may say a new version replaces the old](0079-a-source-may-say-a-new-version-replaces-the-old.md) | Proposed |  |
 
 ### [lakehouse-and-actions](../design/lakehouse-and-actions.md)
 

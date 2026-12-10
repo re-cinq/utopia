@@ -666,6 +666,36 @@ pub struct EntityInstance {
     pub fact_count: i64,
 }
 
+/// Instance provenance in the ontology editor: a few facts of one instance (compact rows). Evidence is not here:
+/// it is fetched separately in bulk by fact id as [`crate::models::EvidenceView`], one page per request.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct InstanceFact {
+    /// The instance it belongs to. Used to group rows when building the response, not sent with the row
+    pub entity_id: Uuid,
+    /// Name of the subject instance. Filled only by the relation/attribute panel (facts_by_predicate);
+    /// in the class panel (instance_facts) the subject is the instance on the page, so it is NULL
+    #[sqlx(default)]
+    pub subject_name: Option<String>,
+    pub id: Uuid,
+    /// out = the instance is the subject; in = it is the object
+    pub direction: String,
+    pub predicate_key: Option<String>,
+    pub predicate_label: Option<String>,
+    /// The entity at the other end; None for an attribute fact without one
+    pub other_id: Option<Uuid>,
+    pub other_name: Option<String>,
+    pub other_type: Option<String>,
+    /// Literal object (attribute fact): {"value":…,"unit":…} or {"summary":…}
+    pub object_value: Option<serde_json::Value>,
+    /// The interval as read (0022), measured the same way as the entity panel
+    pub holds_from: Option<DateTime<Utc>>,
+    pub holds_to: Option<DateTime<Utc>>,
+    pub confidence: f32,
+    pub evidence_count: i64,
+    /// Correction row: the interval was closed by engine reconciliation or a human ruling, not by the extracted text
+    pub corrected: bool,
+}
+
 /// Ontology editor view: type + usage (for delete protection and UX hints).
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct EntityTypeView {

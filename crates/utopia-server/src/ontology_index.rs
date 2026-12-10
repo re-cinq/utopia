@@ -83,7 +83,7 @@ pub async fn refresh_scoped(
         return Ok(0);
     };
     let (Some(client), Some(model)) = (
-        llm_util::embed_client(&settings).map(|client| state.observed(client, kb_id)),
+        llm_util::embed_client(&settings),
         // Take an owned copy: the futures below move settings into an Arc, and borrowing it would no longer be possible
         settings.embed_model.clone(),
     ) else {
@@ -166,9 +166,7 @@ pub async fn nearest_for_each(
     let Some(settings) = utopia_store::settings::get(&state.pool, kb.workspace_id).await? else {
         return Ok(empty());
     };
-    let Some(client) =
-        llm_util::embed_client(&settings).map(|client| state.observed(client, kb_id))
-    else {
+    let Some(client) = llm_util::embed_client(&settings) else {
         return Ok(empty());
     };
     let mut vectors = Vec::with_capacity(queries.len());

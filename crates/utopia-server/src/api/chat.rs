@@ -706,7 +706,6 @@ pub async fn chat(
     let client = state
         .chat_clients
         .get(kb.workspace_id, &settings)
-        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| AppError::invalid("no_chat_model", NO_MODEL))?;
 
     let query = req.message.trim().to_string();

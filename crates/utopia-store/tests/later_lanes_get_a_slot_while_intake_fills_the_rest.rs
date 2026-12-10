@@ -61,6 +61,7 @@ async fn slots_taken(pool: &sqlx::PgPool, time: i32) -> anyhow::Result<(usize, u
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let result = async {
         // 8 regular slots and the 2 of the no-chat lane
