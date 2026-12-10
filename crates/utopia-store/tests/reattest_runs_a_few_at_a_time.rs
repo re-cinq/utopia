@@ -70,6 +70,7 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let result = async {
         let first = take(&mut claimed).await;

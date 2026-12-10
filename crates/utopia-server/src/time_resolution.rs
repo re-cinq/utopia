@@ -473,10 +473,7 @@ pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Re
     }
     let kb = utopia_store::kbs::get(pool, doc.kb_id).await?;
     let settings = utopia_store::settings::get(pool, kb.workspace_id).await?;
-    let client = settings
-        .as_ref()
-        .and_then(llm_util::chat_client)
-        .map(|client| state.observed(client, doc.kb_id));
+    let client = settings.as_ref().and_then(llm_util::chat_client);
     // Pushed statements (0054): a full date or a time with a zone written in `when` / `ended` is read by the code directly (#1089),
     // and interpreted without a chat model; other documents are as before -- with no chat model, there is no one to read the words for this step
     let pushed = crate::pipeline::source_kind(state, doc.source_id)

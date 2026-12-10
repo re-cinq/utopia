@@ -43,6 +43,7 @@ async fn a_job_that_holds_a_lock_runs_past_its_time_limit() -> anyhow::Result<()
                 Ok(())
             }
         },
+        |_, _, _| {},
         WorkerOptions {
             time_limit: |_| Duration::from_millis(300),
             gauges: gauges.clone(),

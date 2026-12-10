@@ -119,7 +119,6 @@ pub async fn align_types_reasking(state: &AppState, kb_id: Uuid, reask: u32) -> 
         .await?
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot align kind words"))?;
     let client = llm_util::chat_client(&settings)
-        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot align kind words"))?;
     // Ontology vectors are still being backfilled: the editor, on creating a class, queues `embed_ontology` before this job, and candidate classes are retrieved by vector
     // (`candidates_for`); a class without a vector cannot be retrieved, so judging now would leave it out of the candidates. Come back once it finishes —

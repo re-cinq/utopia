@@ -50,6 +50,7 @@ async fn a_worker_pauses_claiming_while_memory_is_short() -> anyhow::Result<()> 
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let queue = |kind: &'static str| {
         sqlx::query_scalar::<_, i64>(

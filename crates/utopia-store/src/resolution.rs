@@ -906,9 +906,8 @@ fn like_escaped(name: &str) -> String {
 /// The more merges succeed, the more gets missed: a hole that makes itself worse.
 ///
 /// **Known not covered**: the case where two names neither contain each other nor share a common alias to bridge them
-///(`Qiming X7 Accelerator Card` and `Qiming X7 Inference Accelerator Card`). That needs trigram similarity, and
-/// `CREATE EXTENSION pg_trgm` requires superuser rights -- this repo connects as a restricted role (see `migrations/0010_least_privilege_role.sql`),
-/// so installing the extension would fail on deployment. Left for later, when needed.
+///(`Qiming X7 Accelerator Card` and `Qiming X7 Inference Accelerator Card`). That needs trigram similarity. `pg_trgm` is a trusted extension, installed by migration 0130 (the database owner can install it,
+/// no superuser needed), but recall here does not use similarity yet. Left for later, when needed.
 ///
 /// **Performance**: starts from this library's `known_as` facts (through `facts_live_predicate_idx`), joins back to entities by id,
 /// read in one pass, with no per-entity correlated subquery. LIKE itself cannot use an index, so it is still one scan per name;
@@ -2691,20 +2690,22 @@ pub async fn revert_merge(pool: &PgPool, kb_id: Uuid, merge_id: Uuid) -> AppResu
     // The surviving row may have been rewritten since (a person edited the interval, the timeline closed it, or the move-back above), and the evidence was copied along with the row to new rows,
     // so delete all the way down along supersedes, the same chain as `with_rewrites`.
     // If the surviving name no longer has identity evidence as a result, it waits again to be backfilled with a vector, just as when the source turned off its identity name (0071 decision 6)
-    sqlx::query(
+    let uncopied: Vec<Uuid> = sqlx::query_scalar(
         "WITH RECURSIVE chain(fact_id, chunk_id) AS (
              SELECT * FROM unnest($1::uuid[], $2::uuid[])
              UNION
              SELECT f.id, c.chunk_id FROM facts f JOIN chain c ON f.supersedes = c.fact_id AND f.kb_id = $3
          )
          DELETE FROM fact_evidence fe USING chain c
-          WHERE fe.fact_id = c.fact_id AND fe.chunk_id = c.chunk_id",
+          WHERE fe.fact_id = c.fact_id AND fe.chunk_id = c.chunk_id
+         RETURNING fe.fact_id",
     )
     .bind(&m.copied_evidence_facts)
     .bind(&m.copied_evidence_chunks)
     .bind(kb_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::name_vectors::clear_without_identity_evidence(&mut tx, &uncopied).await?;
     sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = ANY($1)")
         .bind(&m.invalidated_facts)
         .execute(&mut *tx)

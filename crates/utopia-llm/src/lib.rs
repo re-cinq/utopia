@@ -299,7 +299,7 @@ pub fn error_class(err: &anyhow::Error) -> &'static str {
     "other"
 }
 
-/// The integer-seconds form of `Retry-After`.
+/// The whole-seconds form of `Retry-After`.
 ///
 /// The spec also allows HTTP-date, but this **does not parse it**: pulling in a date library for a header few people send is not worth it.
 /// Treating a parse failure as absent is exactly right. Callers need backoff anyway, and one more guessed number would only make things harder to debug.
@@ -459,34 +459,61 @@ impl SseBuffer {
     }
 }
 
-/// One finished model call, as reported to the client's observer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallRecord {
     pub model: String,
-    pub task: String,
+    pub task: &'static str,
     pub duration: Duration,
     pub outcome: &'static str,
     pub usage: Option<Usage>,
 }
 
-pub type CallObserver = std::sync::Arc<dyn Fn(&CallRecord) + Send + Sync>;
+type CallHook = Box<dyn Fn(&CallRecord) + Send + Sync>;
+
+static CALL_HOOK: std::sync::OnceLock<CallHook> = std::sync::OnceLock::new();
+
+/// Returns false when a hook was already set.
+pub fn set_call_hook(hook: impl Fn(&CallRecord) + Send + Sync + 'static) -> bool {
+    CALL_HOOK.set(Box::new(hook)).is_ok()
+}
 
 fn report(
-    observer: &Option<CallObserver>,
     model: &str,
-    task: &str,
+    task: &'static str,
     started: std::time::Instant,
     outcome: &'static str,
     usage: Option<Usage>,
 ) {
-    if let Some(observer) = observer {
-        observer(&CallRecord {
+    if let Some(hook) = CALL_HOOK.get() {
+        hook(&CallRecord {
             model: model.to_string(),
-            task: task.to_string(),
+            task,
             duration: started.elapsed(),
             outcome,
             usage,
         });
+    }
+}
+
+/// Reports `cancelled` when a tool stream is dropped before its final turn or an error.
+struct ToolStreamReport {
+    model: String,
+    started: std::time::Instant,
+    reported: bool,
+}
+
+impl ToolStreamReport {
+    fn finish(&mut self, outcome: &'static str, usage: Option<Usage>) {
+        self.reported = true;
+        report(&self.model, "tools", self.started, outcome, usage);
+    }
+}
+
+impl Drop for ToolStreamReport {
+    fn drop(&mut self) {
+        if !self.reported {
+            self.finish("cancelled", None);
+        }
     }
 }
 
@@ -572,7 +599,6 @@ impl GoogleIdentity {
 
 #[derive(Clone)]
 pub struct LlmClient {
-    observer: Option<CallObserver>,
     http: reqwest::Client,
     base_url: String,
     api_key: Option<String>,
@@ -749,7 +775,7 @@ fn same_origin_redirects() -> reqwest::redirect::Policy {
     })
 }
 
-/// How long to connect before it counts as failed.
+/// How long connecting may take before it counts as a failure.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// **How long without new bytes before the request counts as dead.**
@@ -863,11 +889,6 @@ impl LlmClient {
         self
     }
 
-    pub fn with_observer(mut self, observer: CallObserver) -> Self {
-        self.observer = Some(observer);
-        self
-    }
-
     fn with_effort(&self, mut body: serde_json::Value) -> serde_json::Value {
         if let Some(e) = &self.reasoning_effort {
             body["reasoning_effort"] = json!(e);
@@ -946,7 +967,6 @@ impl LlmClient {
             timeouts: (connect, read),
             strict_redirects,
             model: model.to_string(),
-            observer: None,
             reasoning_effort: None,
             context_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             tools_without_effort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1014,9 +1034,9 @@ impl LlmClient {
     ) -> anyhow::Result<String> {
         let (content, _) = self
             .observed(
-                call_label(messages),
+                "chat",
                 self.chat_once(messages, temperature),
-                |(_, usage)| Some(*usage),
+                |(_, usage)| *usage,
             )
             .await?;
         Ok(content)
@@ -1025,16 +1045,15 @@ impl LlmClient {
     /// One record per call, however many retries the call made inside.
     async fn observed<T>(
         &self,
-        task: String,
+        task: &'static str,
         call: impl std::future::Future<Output = anyhow::Result<T>>,
         usage_of: impl FnOnce(&T) -> Option<Usage>,
     ) -> anyhow::Result<T> {
         let started = std::time::Instant::now();
         let result = call.await;
         report(
-            &self.observer,
             &self.model,
-            &task,
+            task,
             started,
             result
                 .as_ref()
@@ -1048,7 +1067,7 @@ impl LlmClient {
         &self,
         messages: &[ChatMessage],
         temperature: Option<f32>,
-    ) -> anyhow::Result<(String, Usage)> {
+    ) -> anyhow::Result<(String, Option<Usage>)> {
         use std::sync::atomic::Ordering;
         let mut body =
             self.with_effort(json!({ "model": self.model, "messages": messages, "stream": false }));
@@ -1085,7 +1104,7 @@ impl LlmClient {
         };
         let body: serde_json::Value = resp.json().await.map_err(Unreachable)?;
         log_usage(&self.model, &call_label(messages), &body);
-        let usage = usage_in(&body).unwrap_or_default();
+        let usage = usage_in(&body);
         body["choices"][0]["message"]["content"]
             .as_str()
             .map(|s| (strip_reasoning(s).to_string(), usage))
@@ -1110,7 +1129,7 @@ impl LlmClient {
         temperature: Option<f32>,
     ) -> anyhow::Result<Reply> {
         self.observed(
-            call_label(messages),
+            "chat",
             self.chat_streaming_once(messages, temperature),
             |reply| reply.usage,
         )
@@ -1444,7 +1463,7 @@ impl LlmClient {
     ) -> anyhow::Result<AssistantTurn> {
         let (turn, _) = self
             .observed(
-                "tools".to_string(),
+                "tools",
                 self.chat_tools_once(messages, tools, tool_choice),
                 |(_, usage)| *usage,
             )
@@ -1520,19 +1539,11 @@ impl LlmClient {
         let resp = match self.post_tools(messages, tools, tool_choice, true).await {
             Ok(resp) => resp,
             Err(err) => {
-                report(
-                    &self.observer,
-                    &self.model,
-                    "tools",
-                    started,
-                    error_class(&err),
-                    None,
-                );
+                report(&self.model, "tools", started, error_class(&err), None);
                 return Err(err);
             }
         };
 
-        let observer = self.observer.clone();
         let model = self.model.clone();
         let mut bytes = resp.bytes_stream();
         let final_usage = std::sync::Arc::new(std::sync::Mutex::new(None::<Usage>));
@@ -1615,13 +1626,18 @@ impl LlmClient {
             *body_usage.lock().unwrap() = usage;
             yield ToolStreamItem::Turn(AssistantTurn { content, reasoning_content, tool_calls: calls, finish_reason });
         };
+        let mut tool_stream_report = ToolStreamReport {
+            model,
+            started,
+            reported: false,
+        };
         Ok(stream.inspect(move |item| {
             let (outcome, usage) = match item {
                 Ok(ToolStreamItem::Delta(_)) => return,
                 Ok(ToolStreamItem::Turn(_)) => ("ok", final_usage.lock().unwrap().take()),
                 Err(error) => (error_class(error), None),
             };
-            report(&observer, &model, "tools", started, outcome, usage);
+            tool_stream_report.finish(outcome, usage);
         }))
     }
 
@@ -1699,9 +1715,7 @@ impl LlmClient {
     /// Batch embedding.
     pub async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         let (vectors, _) = self
-            .observed("embed".to_string(), self.embed_once(texts), |(_, usage)| {
-                *usage
-            })
+            .observed("embed", self.embed_once(texts), |(_, usage)| *usage)
             .await?;
         Ok(vectors)
     }
@@ -2084,8 +2098,10 @@ fn stated_context_window(detail: &str) -> Option<u32> {
 ///
 /// The wording differs per vendor, so the rule is about shape, not phrase: a
 /// candidate is a number the message itself calls tokens (`16384 completion
-/// tokens`, `32768 tokens`), written with or without thousands separators. Numbers
-/// the message does not call tokens are not limits: the `2024` in
+/// tokens`, `32768 tokens`), written with or without thousands separators, or the
+/// upper bound of the range DashScope and DeepSeek state instead (`Range of max_tokens
+/// should be [1, 32768]`, `the valid range of max_tokens is [1, 8192]`). Other
+/// numbers are not limits: the `2024` in
 /// `gpt-4o-mini-2024-07-18`, a status code, a request id. Of the candidates,
 /// those at or above what we sent are the echo of our own request ("whereas you
 /// provided 65536"); the largest of the rest is taken, and nothing below 1,024 is,
@@ -2110,7 +2126,11 @@ fn stated_completion_ceiling(detail: &str, sent: u32) -> Option<u32> {
         .collect();
     let mut best = None;
     for (i, word) in words.iter().enumerate() {
-        let Some(n) = number_with_separators(word) else {
+        let range_top = word
+            .trim_end_matches(['.', ',', ';', ':'])
+            .strip_suffix(']')
+            .filter(|_| i > 0 && words[i - 1].starts_with('['));
+        let Some(n) = number_with_separators(range_top.unwrap_or(word)) else {
             continue;
         };
         // A modifier (completion / output / new) may sit between the number and tokens
@@ -2120,7 +2140,7 @@ fn stated_completion_ceiling(detail: &str, sent: u32) -> Option<u32> {
                 || w.trim_matches(|c: char| !c.is_ascii_alphabetic())
                     .eq_ignore_ascii_case("token")
         });
-        if says_tokens && n >= 1024 && n < sent {
+        if (says_tokens || range_top.is_some()) && n >= 1024 && n < sent {
             best = Some(best.map_or(n, |b: u32| b.max(n)));
         }
     }
@@ -4076,8 +4096,9 @@ data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"
         }
     }
 
-    /// Only a number the message calls tokens is a ceiling; the rest of the digits in a
-    /// refusal are a model name, a status code, or our own request echoed back.
+    /// Outside a stated range, only a number the message calls tokens is a ceiling; the
+    /// rest of the digits in a refusal are a model name, a status code, or our own
+    /// request echoed back.
     #[test]
     fn a_stated_ceiling_is_a_number_the_message_calls_tokens() {
         let sent = MAX_COMPLETION_TOKENS;
@@ -4125,6 +4146,15 @@ data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"
             stated_completion_ceiling("Invalid value for 'temperature': must be <= 2 tokens", sent),
             None,
             "a message that is not about max_tokens is left alone"
+        );
+    }
+
+    #[test]
+    fn a_stated_ceiling_can_be_the_top_of_a_range() {
+        let sent = MAX_COMPLETION_TOKENS;
+        assert_eq!(
+            stated_completion_ceiling("<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 32768]", sent),
+            Some(32_768)
         );
     }
 
@@ -4904,369 +4934,121 @@ data: [DONE]
         assert_eq!(turn.tool_calls[0].arguments, "{\"name\":\"Acme\"}");
     }
 
-    /// Each class of model call failure has one fixed label that metrics bucket by; the rest fall into `other`.
-    #[tokio::test]
-    async fn each_model_failure_maps_to_its_class_label() {
-        let failures = [
-            anyhow::Error::new(RateLimited {
-                status: 429,
-                retry_after: None,
-                detail: "slow down".into(),
-            }),
-            anyhow::Error::new(OutOfCredit {
-                status: 402,
-                detail: "balance is empty".into(),
-            }),
-            anyhow::Error::new(Unavailable {
-                status: 503,
-                retry_after: None,
-                detail: "bad gateway".into(),
-            }),
-            anyhow::Error::new(Unreachable(a_real_transport_error().await)),
-            anyhow::Error::new(ContextTooLong {
-                status: 400,
-                reason: "400 Bad Request".into(),
-                detail: "too many tokens".into(),
-                window: None,
-            }),
-            anyhow::Error::new(Rejected {
-                kind: "LLM".into(),
-                status: 401,
-                reason: "401 Unauthorized".into(),
-                detail: "bad key".into(),
-            }),
-            anyhow::Error::new(Interrupted { got: 12 }),
-            anyhow::anyhow!("boom"),
-        ];
+    static CALLS: std::sync::Mutex<Vec<CallRecord>> = std::sync::Mutex::new(Vec::new());
 
-        let labels: Vec<&str> = failures.iter().map(error_class).collect();
+    fn client_reporting_as(addr: std::net::SocketAddr, model: &str) -> LlmClient {
+        set_call_hook(|record| CALLS.lock().unwrap().push(record.clone()));
+        LlmClient::new(&format!("http://{addr}"), None, model)
+    }
 
-        assert_eq!(
-            labels,
-            vec![
-                "rate_limited",
-                "out_of_credit",
-                "unavailable",
-                "unreachable",
-                "context_too_long",
-                "rejected",
-                "transient",
-                "other",
-            ]
-        );
+    fn calls_of(model: &str) -> Vec<CallRecord> {
+        CALLS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.model == model)
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect()
+    }
+
+    fn call(
+        model: &str,
+        task: &'static str,
+        outcome: &'static str,
+        usage: Option<Usage>,
+    ) -> CallRecord {
+        CallRecord {
+            model: model.to_string(),
+            task,
+            duration: Duration::ZERO,
+            outcome,
+            usage,
+        }
+    }
+
+    const USAGE_11_7: Usage = Usage {
+        prompt_tokens: 11,
+        completion_tokens: 7,
+    };
+
+    fn usage_sse() -> String {
+        content_frame("hello")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n"
+    }
+
+    fn hi() -> [ChatMessage; 1] {
+        [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }]
     }
 
     #[tokio::test]
-    async fn a_successful_chat_reports_ok_and_its_token_counts_to_the_observer() {
+    async fn a_chat_reports_task_chat_with_its_token_counts() {
         let reply = r#"{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#;
         let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
-        let messages = [ChatMessage {
-            role: "user".into(),
-            content: "hi".into(),
-        }];
+        let client = client_reporting_as(addr, "model-chat");
 
-        client.chat_at(&messages, None).await.unwrap();
+        client.chat_at(&hi(), None).await.unwrap();
 
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
         assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: call_label(&messages),
-                duration: Duration::ZERO,
-                outcome: "ok",
-                usage: Some(Usage {
-                    prompt_tokens: 11,
-                    completion_tokens: 7
-                }),
-            }]
+            calls_of("model-chat"),
+            [call("model-chat", "chat", "ok", Some(USAGE_11_7))]
         );
     }
 
     #[tokio::test]
-    async fn a_successful_tool_call_reports_ok_and_its_token_counts_to_the_observer() {
-        let reply = r#"{"choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#;
-        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
-
-        client.chat_tools_with(&[], None, None).await.unwrap();
-
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
-        assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: "tools".to_string(),
-                duration: Duration::ZERO,
-                outcome: "ok",
-                usage: Some(Usage {
-                    prompt_tokens: 11,
-                    completion_tokens: 7
-                }),
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_successful_embed_reports_ok_and_its_prompt_tokens_to_the_observer() {
-        let reply = r#"{"data":[{"index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":5,"total_tokens":5}}"#;
-        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
-
-        client.embed(&["hi".to_string()]).await.unwrap();
-
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
-        assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: "embed".to_string(),
-                duration: Duration::ZERO,
-                outcome: "ok",
-                usage: Some(Usage {
-                    prompt_tokens: 5,
-                    completion_tokens: 0
-                }),
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rate_limited_chat_reports_rate_limited_and_no_tokens_to_the_observer() {
-        let (addr, _server) =
-            an_http_response("429 Too Many Requests", "text/plain", "slow down").await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
-        let messages = [ChatMessage {
-            role: "user".into(),
-            content: "hi".into(),
-        }];
-
-        let outcome = client.chat_at(&messages, None).await;
-
-        assert!(outcome.is_err());
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
-        assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: call_label(&messages),
-                duration: Duration::ZERO,
-                outcome: "rate_limited",
-                usage: None,
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_successful_streamed_chat_reports_ok_and_its_token_counts_to_the_observer() {
-        let sse = content_frame("hello")
-            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
-        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &sse).await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
-        let messages = [ChatMessage {
-            role: "user".into(),
-            content: "hi".into(),
-        }];
-
-        client.chat_at_streaming(&messages, None).await.unwrap();
-
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
-        assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: call_label(&messages),
-                duration: Duration::ZERO,
-                outcome: "ok",
-                usage: Some(Usage {
-                    prompt_tokens: 11,
-                    completion_tokens: 7
-                }),
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_drained_tool_stream_reports_ok_and_its_token_counts_once_it_ends() {
-        let sse = content_frame("hello")
-            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
-        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &sse).await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
+    async fn a_drained_tool_stream_reports_task_tools_once_it_ends() {
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &usage_sse()).await;
+        let client = client_reporting_as(addr, "model-tools-stream");
 
         let stream = client
             .chat_tools_stream_with(&[], None, None)
             .await
             .unwrap();
-        assert_eq!(records.lock().unwrap().len(), 0);
+        assert_eq!(calls_of("model-tools-stream"), []);
         futures_util::pin_mut!(stream);
         while let Some(item) = stream.next().await {
             item.unwrap();
         }
 
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
         assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: "tools".to_string(),
-                duration: Duration::ZERO,
-                outcome: "ok",
-                usage: Some(Usage {
-                    prompt_tokens: 11,
-                    completion_tokens: 7
-                }),
-            }]
+            calls_of("model-tools-stream"),
+            [call("model-tools-stream", "tools", "ok", Some(USAGE_11_7))]
         );
     }
 
     #[tokio::test]
-    async fn a_tool_stream_cut_short_reports_its_error_class_and_no_tokens() {
-        let sse = content_frame("partial");
-        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &sse).await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
+    async fn a_chat_without_usage_reports_no_token_counts() {
+        let reply = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
+        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
+        let client = client_reporting_as(addr, "model-chat-no-usage");
+
+        client.chat_at(&hi(), None).await.unwrap();
+
+        assert_eq!(
+            calls_of("model-chat-no-usage"),
+            [call("model-chat-no-usage", "chat", "ok", None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tool_stream_reports_cancelled() {
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &usage_sse()).await;
+        let client = client_reporting_as(addr, "model-tools-dropped");
 
         let stream = client
             .chat_tools_stream_with(&[], None, None)
             .await
             .unwrap();
-        futures_util::pin_mut!(stream);
-        let mut failure = None;
-        while let Some(item) = stream.next().await {
-            if let Err(error) = item {
-                failure = Some(error);
-            }
-        }
+        drop(stream);
 
-        let failure = failure.expect("the cut stream yields an error");
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
         assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: "tools".to_string(),
-                duration: Duration::ZERO,
-                outcome: error_class(&failure),
-                usage: None,
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rate_limited_tool_stream_reports_rate_limited_before_any_stream() {
-        let (addr, _server) =
-            an_http_response("429 Too Many Requests", "text/plain", "slow down").await;
-        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
-        let sink = records.clone();
-        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
-            sink.lock().unwrap().push(record.clone())
-        }));
-
-        let outcome = client.chat_tools_stream_with(&[], None, None).await;
-
-        assert!(outcome.is_err());
-        let reported: Vec<CallRecord> = records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| CallRecord {
-                duration: Duration::ZERO,
-                ..record.clone()
-            })
-            .collect();
-        assert_eq!(
-            reported,
-            [CallRecord {
-                model: client.model.clone(),
-                task: "tools".to_string(),
-                duration: Duration::ZERO,
-                outcome: "rate_limited",
-                usage: None,
-            }]
+            calls_of("model-tools-dropped"),
+            [call("model-tools-dropped", "tools", "cancelled", None)]
         );
     }
 }

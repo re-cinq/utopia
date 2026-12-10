@@ -36,6 +36,7 @@ async fn a_paused_worker_claims_when_the_pool_has_a_connection() -> anyhow::Resu
                 Ok(())
             }
         },
+        |_, _, _| {},
         WorkerOptions {
             free_connections: |_| 0,
             ..WorkerOptions::default()

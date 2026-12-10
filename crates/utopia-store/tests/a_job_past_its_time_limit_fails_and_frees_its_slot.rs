@@ -49,6 +49,7 @@ async fn a_job_past_its_time_limit_fails_and_frees_its_slot() -> anyhow::Result<
                 Ok(())
             }
         },
+        |_, _, _| {},
         WorkerOptions {
             time_limit: |_| Duration::from_millis(300),
             ..WorkerOptions::default()

@@ -1118,14 +1118,13 @@ pub(crate) async fn embed_names_job(state: &AppState, kb_id: Uuid) -> anyhow::Re
     let Some(client) = crate::llm_util::embed_client(&settings) else {
         return Ok(());
     };
-    let (filled, skipped) = embed_pending_names(state, &settings, &client, kb_id).await?;
-    if filled > 0 || skipped > 0 {
-        tracing::info!(%kb_id, names = filled, skipped, "name vectors backfilled");
+    let filled = embed_pending_names(state, &settings, &client, kb_id).await?;
+    if filled > 0 {
+        tracing::info!(%kb_id, names = filled, "name vectors backfilled");
     }
     // After filling in names, queue another: while one is running, documents extracted meanwhile that hit "already running" do not queue (see the exclusion there),
     // and the names they wrote are filled by the next run; and a full batch means there may well be more. Only one is queued, so this runs at most one extra empty pass
-    // A batch of only skipped names is progress too: the next one starts after them (RC-017)
-    if filled > 0 || skipped > 0 {
+    if filled > 0 {
         utopia_store::jobs::enqueue_unless_queued(
             &state.pool,
             "embed_names",
@@ -1144,12 +1143,11 @@ async fn embed_pending_names(
     settings: &LlmSettings,
     client: &utopia_llm::LlmClient,
     kb_id: Uuid,
-) -> anyhow::Result<(usize, usize)> {
-    let batch =
-        utopia_store::name_vectors::next_batch(&state.pool, kb_id, NAME_VECTOR_PENDING).await?;
-    let pending = batch.names;
+) -> anyhow::Result<usize> {
+    let pending =
+        utopia_store::name_vectors::pending(&state.pool, kb_id, NAME_VECTOR_PENDING).await?;
     if pending.is_empty() {
-        return Ok((0, batch.skipped));
+        return Ok(0);
     }
     let mut items: Vec<(Uuid, Uuid, Vec<f32>)> = Vec::with_capacity(pending.len());
     for batch in pending.chunks(NAME_EMBED_BATCH) {
@@ -1172,7 +1170,7 @@ async fn embed_pending_names(
         );
     }
     utopia_store::name_vectors::set(&state.pool, kb_id, &items).await?;
-    Ok((items.len(), batch.skipped))
+    Ok(items.len())
 }
 
 /// Names written in statements → entities. Looks first at the list this chunk gave, then at the ones identified earlier in this document (the list in the prompt).
@@ -1309,7 +1307,6 @@ pub(crate) async fn run_open(
     // literal equality, and extraction proceeds as usual
     let embed = settings
         .and_then(crate::llm_util::embed_client)
-        .map(|client| state.observed(client, kb_id))
         .filter(|_| !identity);
     // Dates the document itself states (0064 decision 1): each chunk reports them, along with the heading path they sit under. Nothing is passed
     // between chunks: the scope of a date is read from the headings in its own chunk's text, which still holds when chunks are extracted in parallel (#588)

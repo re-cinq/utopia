@@ -22,7 +22,7 @@
 //!   the corrected and duplicate rows are found across the whole DB, and it can change rows that another test is materialising or rewriting.
 //! - `a_row_a_rule_implied_follows_its_statements`: runs migration 0101 verbatim; likewise does not filter by kb —
 //!   it recomputes the witnesses of typed rows across the whole DB by source, and can change rows that another test is materialising.
-//! - `a_document_waits_for_one_extraction`: runs migration 9011 verbatim; it deletes the duplicate extractions queued across the whole DB,
+//! - `a_statements_document_waits_for_one_queued_extraction`: runs migration 9027 verbatim; it deletes the duplicate statements extractions queued across the whole DB,
 //!   without filtering by kb, and would delete extractions another test has queued.
 //! - `pushed_statements_move_to_their_own_queue`: runs migration 9018's data statement verbatim; it moves queued extractions across the whole DB, without filtering by kb, and would move ones another test has queued.
 //! - `a_due_base_is_queued_once`: `queue_due_inferences` scans every KB that is due across the whole DB. KBs created since 0050 have inference switched on
@@ -35,6 +35,10 @@
 //! - `an_inference_run_leaves_the_runtime_free`: its runs take the process's one inference permit (RC-041), which a run of any other
 //!   test here would hold, so a run it starts could wait instead of being the one it measures or drops.
 //! - `a_worker_pauses_claiming_while_memory_is_short`, `an_idle_worker_claims_one_job_while_memory_is_short`, `the_reserved_lane_pauses_while_memory_is_short`: as above, with the headroom gate's memory reader driven by the test.
+//! - `a_document_waits_for_one_queued_extraction`: runs migration 0128 verbatim; it deletes the duplicate extractions queued across the whole DB,
+//!   without filtering by kb, and would delete extractions another test has queued; it also has to drop the unique index it built before duplicates can be queued.
+//! - `the_worker_reports_the_outcome_it_persists`: likewise starts a real `run_worker`, and likewise claims any queued job in the DB, erroring on
+//!   ones that are not its own; the panic and the expired deferral window share one test so they do not race for jobs.
 //! - `a_paused_worker_claims_when_the_pool_has_a_connection`, `a_probe_does_not_claim_while_memory_is_short`, `a_job_past_its_time_limit_fails_and_frees_its_slot`, `a_job_that_holds_a_lock_runs_past_its_time_limit`: as above, with the pool's counters, the probe's wait or the time limit injected by the test.
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.

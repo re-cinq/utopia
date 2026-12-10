@@ -159,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
             &base_names,
             chrono::Utc::now,
         );
+        let model_calls = telemetry::ModelCallMetrics::new(&telemetry.meter());
+        utopia_llm::set_call_hook(move |call| telemetry::record_model_call(&model_calls, call));
         let queue_pool = pool.clone();
         let base_names = base_names.clone();
         tokio::spawn(async move {
@@ -247,14 +249,8 @@ async fn main() -> anyhow::Result<()> {
         "interactive database connection pool established"
     );
 
-    let mut state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
+    let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
         .with_interactive_pool(interactive_pool);
-    state.model_calls = telemetry
-        .as_ref()
-        .map(|telemetry| telemetry::ModelCallMetrics::new(&telemetry.meter(), base_names.clone()));
-    state.jobs = telemetry
-        .as_ref()
-        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter(), base_names.clone()));
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
@@ -278,6 +274,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(telemetry) = &telemetry {
         telemetry::observe_worker(&telemetry.meter(), &pool, &worker_gauges);
     }
+    let job_metrics = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
     tokio::spawn(utopia_store::jobs::run_worker_with(
         pool,
         state.worker_concurrency.clone(),
@@ -285,7 +284,6 @@ async fn main() -> anyhow::Result<()> {
         move |job| {
             let st = worker_state.clone();
             async move {
-                let started = std::time::Instant::now();
                 // When a task fails, check whether the model endpoint is unreachable: that is a system-level failure,
                 // yet it would only stay in jobs.last_error, which no screen shows
                 //
@@ -297,28 +295,22 @@ async fn main() -> anyhow::Result<()> {
                         true => e.context(utopia_core::Terminal),
                         false => e,
                     });
-                let duration = started.elapsed();
                 if let Err(e) = &result {
                     alerting::observe_job_failure(&st, &job, e).await;
                 }
-                if let Some(metrics) = &st.jobs {
-                    let kb = utopia_store::jobs::base_of(&st.pool, &job)
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(error = %e, "job metrics: base lookup failed");
-                            None
-                        });
-                    telemetry::record_job_outcome(
-                        metrics,
-                        &telemetry::JobOutcome {
-                            kind: &job.kind,
-                            kb,
-                            outcome: utopia_store::jobs::outcome_label(&job, &result),
-                            duration,
-                        },
-                    );
-                }
                 result
+            }
+        },
+        move |job, outcome, duration| {
+            if let Some(metrics) = &job_metrics {
+                telemetry::record_job_outcome(
+                    metrics,
+                    &telemetry::JobOutcome {
+                        kind: &job.kind,
+                        outcome,
+                        duration,
+                    },
+                );
             }
         },
         utopia_store::jobs::WorkerOptions {

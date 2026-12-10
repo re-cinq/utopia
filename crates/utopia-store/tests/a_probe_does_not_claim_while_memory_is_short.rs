@@ -59,6 +59,7 @@ async fn a_probe_does_not_claim_while_memory_is_short() -> anyhow::Result<()> {
                 Ok(())
             }
         },
+        |_, _, _| {},
         WorkerOptions {
             free_connections: |_| 0,
             probe_after: Duration::ZERO,
