@@ -212,7 +212,7 @@ async fn an_untouched_typed_row_is_not_read_by_the_copy() -> anyhow::Result<()> 
             .execute(&mut *tx)
             .await?;
         let before = facts_read(&mut tx).await?;
-        let copied = copy_step(&mut tx, base.kb, 2_000, || async { Ok(()) }).await?;
+        let copied = copy_step(&mut tx, base.kb, 2_000, &mut 0, || async { Ok(()) }).await?;
         let read = facts_read(&mut tx).await? - before;
         tx.commit().await?;
 
@@ -259,7 +259,7 @@ async fn a_mark_written_while_a_batch_runs_is_not_lost() -> anyhow::Result<()> {
             .execute(&mut *tx)
             .await?;
         // A's transaction commits after the batch copied and before it deletes its marks
-        let copied = copy_step(&mut tx, base.kb, 2_000, || async move {
+        let copied = copy_step(&mut tx, base.kb, 2_000, &mut 0, || async move {
             late.commit().await?;
             Ok(())
         })
@@ -809,7 +809,7 @@ async fn a_batch_takes_the_oldest_marks_whose_rows_fit() -> anyhow::Result<()> {
         let mut seen = Vec::new();
         loop {
             let mut tx = pool.begin().await?;
-            let step = copy_step(&mut tx, base.kb, 3, || async { Ok(()) }).await?;
+            let step = copy_step(&mut tx, base.kb, 3, &mut 0, || async { Ok(()) }).await?;
             tx.commit().await?;
             if step.is_none() {
                 break;

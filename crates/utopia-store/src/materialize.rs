@@ -540,46 +540,64 @@ async fn materialize_in_tx(
 /// (RC-045).
 const PROVENANCE_BATCH: i64 = 2_000;
 
-/// How many of the base's oldest marks one copy batch looks at for marks whose statement nothing
-/// follows (RC-045).
+/// How many of the base's marks one copy batch looks at, oldest first after the run's cleanup cursor,
+/// for marks whose statement nothing follows (RC-045).
 const MARK_CLEANUP_WINDOW: i64 = 10_000;
 
-/// The statements of [`forget_marks_without_followers`]: the first picks, among the base's
-/// `window` oldest marks, those whose fact nothing follows; the second deletes them by primary key.
+/// The statements of [`forget_marks_without_followers`]: the first reads the base's `window` oldest
+/// marks after the cursor `$3`, each with whether nothing follows its fact; the second deletes those
+/// by primary key.
 /// Each follower check is a sublink with `OFFSET 0`, which the planner does not pull up into an
 /// anti-join (it drops a constant `LIMIT 1` from an `EXISTS` and pulls that up): it stays one key
 /// lookup per mark on `typed_fact_sources_statement_idx` / `implied_fact_sources_statement_idx`.
 /// Deleting by `seq` keeps the delete on `provenance_marks_pkey`; a `DELETE … USING` the picked
 /// rows could be planned as a join that reads every mark of the base.
-pub(crate) const FORGET_MARKS_PICK_SQL: &str = "SELECT o.seq
-       FROM (SELECT seq, statement_id FROM provenance_marks
-              WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2) o
-      WHERE NOT EXISTS (SELECT 1 FROM typed_fact_sources s
+pub(crate) const FORGET_MARKS_PICK_SQL: &str = "SELECT o.seq,
+            NOT EXISTS (SELECT 1 FROM typed_fact_sources s
                          WHERE s.statement_id = o.statement_id OFFSET 0)
         AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
-                         WHERE s.statement_id = o.statement_id OFFSET 0)";
+                         WHERE s.statement_id = o.statement_id OFFSET 0)
+       FROM (SELECT seq, statement_id FROM provenance_marks
+              WHERE kb_id = $1 AND seq > $3 ORDER BY kb_id, seq LIMIT $2) o";
 
 /// See [`FORGET_MARKS_PICK_SQL`].
 pub(crate) const FORGET_MARKS_DELETE_SQL: &str =
     "DELETE FROM provenance_marks WHERE kb_id = $1 AND seq = ANY($2)";
 
-/// Deletes, among the base's `window` oldest marks, those whose fact nothing follows (no
+/// Deletes, among the base's `window` oldest marks after `cleaned_to`, those whose fact nothing
+/// follows (no
 /// `typed_fact_sources` or `implied_fact_sources` row names it): they would be read and deleted
 /// without copying anything. Nothing is lost: the evidence or role word behind such a mark is
 /// committed, and a follower added later marks the fact through the link triggers, after which the
 /// copy reads all of the fact's evidence. Looks at `window` marks at most, so a batch stays short
 /// however many marks the base holds (RC-045). Runs in every copy batch once the base's walk is done.
+///
+/// `cleaned_to` is the copy run's cleanup cursor: it moves to the highest `seq` looked at, so the
+/// next batch of the run does not check again the followed marks that wait for the copy. A new run
+/// starts at 0. A mark that commits later with a lower `seq`, or loses its follower after it was
+/// looked at, is left to the copy, which consumes it.
 pub(crate) async fn forget_marks_without_followers(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
+    cleaned_to: &mut i64,
     window: i64,
 ) -> AppResult<u64> {
-    let seqs: Vec<i64> = sqlx::query_scalar(FORGET_MARKS_PICK_SQL)
+    let looked: Vec<(i64, bool)> = sqlx::query_as(FORGET_MARKS_PICK_SQL)
         .persistent(false)
         .bind(kb_id)
         .bind(window)
+        .bind(*cleaned_to)
         .fetch_all(&mut **tx)
         .await?;
+    let Some(last) = looked.iter().map(|&(seq, _)| seq).max() else {
+        return Ok(0);
+    };
+    *cleaned_to = last;
+    let seqs: Vec<i64> = looked
+        .iter()
+        .filter(|&&(_, unfollowed)| unfollowed)
+        .map(|&(seq, _)| seq)
+        .collect();
     if seqs.is_empty() {
         return Ok(0);
     }
@@ -721,6 +739,8 @@ where
 {
     let started = std::time::Instant::now();
     let mut copied = 0;
+    // The run's cleanup cursor, shared by its batches (see `forget_marks_without_followers`)
+    let mut cleaned_to = 0;
     loop {
         if run == CopyRun::Continuation && recompute_waits(pool, kb_id).await? {
             return Ok(CopyEnd::Yielded(copied));
@@ -736,7 +756,7 @@ where
             tx.rollback().await?;
             return Ok(CopyEnd::Busy);
         }
-        let step = copy_step(&mut tx, kb_id, batch, || async { Ok(()) }).await?;
+        let step = copy_step(&mut tx, kb_id, batch, &mut cleaned_to, || async { Ok(()) }).await?;
         tx.commit().await?;
         let Some(n) = step else {
             return Ok(CopyEnd::Finished(copied));
@@ -756,7 +776,7 @@ where
 /// One batch of [`copy_provenance`] in the caller's transaction, which holds the base's
 /// `typed_materialize` lock: a batch of the full walk while the base has not finished one, else
 /// at most `batch` typed rows that follow the oldest marks. `None` when there is nothing left to
-/// copy. `before_consume` runs after the batch copied and before it deletes or advances the marks
+/// copy. `cleaned_to` is the run's cleanup cursor. `before_consume` runs after the batch copied and before it deletes or advances the marks
 /// it worked on (a test commits a mark there).
 ///
 /// The batch takes the oldest marks, in order, as long as the rows that follow their statements
@@ -769,13 +789,22 @@ pub(crate) async fn copy_step<F, Fut>(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
     batch: i64,
+    cleaned_to: &mut i64,
     before_consume: F,
 ) -> AppResult<Option<u64>>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
 {
-    copy_step_paused(tx, kb_id, batch, || async { Ok(()) }, before_consume).await
+    copy_step_paused(
+        tx,
+        kb_id,
+        batch,
+        cleaned_to,
+        || async { Ok(()) },
+        before_consume,
+    )
+    .await
 }
 
 /// [`copy_step`], calling `after_cleanup` once the batch holds the base row and its cleanup ran (a
@@ -784,6 +813,7 @@ pub(crate) async fn copy_step_paused<G, GFut, F, Fut>(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
     batch: i64,
+    cleaned_to: &mut i64,
     after_cleanup: G,
     before_consume: F,
 ) -> AppResult<Option<u64>>
@@ -813,7 +843,7 @@ where
     }
     // Only once the walk is done: a walk batch consumes no mark, so a cleanup there would look at
     // the same oldest marks in every batch
-    forget_marks_without_followers(tx, kb_id, MARK_CLEANUP_WINDOW).await?;
+    forget_marks_without_followers(tx, kb_id, cleaned_to, MARK_CLEANUP_WINDOW).await?;
     after_cleanup().await?;
     let marks: Vec<(i64, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT seq, statement_id, copied_to FROM provenance_marks

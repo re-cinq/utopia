@@ -86,7 +86,7 @@ async fn the_copys_own_writes_on_a_typed_row_nothing_follows_write_no_mark() -> 
         add_role_word(&pool, says, c1).await?;
         // One batch, looked at right after it: a later batch's cleanup would hide a stray mark
         let mut tx = pool.begin().await?;
-        let copied = copy_step(&mut tx, base.kb, 2_000, || async { Ok(()) }).await?;
+        let copied = copy_step(&mut tx, base.kb, 2_000, &mut 0, || async { Ok(()) }).await?;
         tx.commit().await?;
         assert!(copied.is_some_and(|n| n > 0), "the batch copied");
         assert!(
@@ -172,7 +172,7 @@ async fn a_typed_row_only_an_implied_row_follows_is_marked_and_kept_until_copied
         add_evidence(&pool, &base, typed, c2).await?;
         assert_eq!(marks_of(&pool, &base, typed).await?, 1);
         let mut tx = pool.begin().await?;
-        forget_marks_without_followers(&mut tx, base.kb, 10_000).await?;
+        forget_marks_without_followers(&mut tx, base.kb, &mut 0, 10_000).await?;
         tx.commit().await?;
         assert_eq!(
             marks_of(&pool, &base, typed).await?,
@@ -238,7 +238,7 @@ async fn the_cleanup_forgets_only_marks_nothing_follows_a_window_at_a_time() -> 
         let mut deleted = Vec::new();
         for _ in 0..4 {
             let mut tx = pool.begin().await?;
-            deleted.push(forget_marks_without_followers(&mut tx, base.kb, 2).await?);
+            deleted.push(forget_marks_without_followers(&mut tx, base.kb, &mut 0, 2).await?);
             tx.commit().await?;
         }
         assert_eq!(deleted, vec![1, 1, 1, 0]);
@@ -280,6 +280,7 @@ async fn deleting_a_base_while_a_copy_batch_cleans_up_does_not_deadlock() -> any
             &mut tx,
             base.kb,
             2_000,
+            &mut 0,
             || {
                 let (pool, delete, kb) = (pool.clone(), delete.clone(), base.kb);
                 async move {
@@ -362,7 +363,8 @@ async fn the_cleanup_checks_followers_by_key_lookups_not_a_join() -> anyhow::Res
         for sql in [
             FORGET_MARKS_PICK_SQL
                 .replace("$1", &kb)
-                .replace("$2", "10000"),
+                .replace("$2", "10000")
+                .replace("$3", "0"),
             FORGET_MARKS_DELETE_SQL
                 .replace("$1", &kb)
                 .replace("$2", "ARRAY[1, 2, 3]::bigint[]"),
@@ -404,7 +406,7 @@ async fn the_cleanup_waits_until_the_walk_is_done() -> anyhow::Result<()> {
             .execute(&pool)
             .await?;
         let mut tx = pool.begin().await?;
-        let walked = copy_step(&mut tx, base.kb, 1, || async { Ok(()) }).await?;
+        let walked = copy_step(&mut tx, base.kb, 1, &mut 0, || async { Ok(()) }).await?;
         tx.commit().await?;
         assert!(walked.is_some(), "a walk batch ran");
         let done: bool = sqlx::query_scalar(
@@ -468,6 +470,81 @@ async fn a_write_after_a_copy_batch_in_the_same_transaction_still_writes_a_mark(
         tx.commit().await?;
         assert!(copied > 0, "the batch copied");
         assert_eq!(marks_of(&pool, &base, typed).await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+/// Within a copy run the cleanup goes on after the marks it already looked at: a followed mark the
+/// first batch's cleanup checked and left for the copy is not checked again by the next batch's
+/// cleanup. Here that mark loses its follower between the batches; the second batch's cleanup
+/// leaves it, and the copy consumes it.
+#[tokio::test]
+async fn the_next_batchs_cleanup_does_not_check_the_marks_already_looked_at() -> anyhow::Result<()>
+{
+    with_base("provenance-followers-cursor", 2, |pool, base| async move {
+        let [_, c1, _] = base.chunks;
+        let [(first, _), (second, second_row)] = [base.pairs[0], base.pairs[1]];
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        add_evidence(&pool, &base, first, c1).await?;
+        add_evidence(&pool, &base, second, c1).await?;
+        let mut cleaned_to = 0;
+
+        // Batch one: the cleanup looks at both followed marks; the copy takes the first (one row)
+        let mut tx = pool.begin().await?;
+        let one = copy_step(&mut tx, base.kb, 1, &mut cleaned_to, || async { Ok(()) }).await?;
+        tx.commit().await?;
+        assert!(
+            one.is_some_and(|n| n > 0),
+            "the first batch copied the first row"
+        );
+        assert_eq!(
+            marks_of(&pool, &base, second).await?,
+            1,
+            "the second mark waits"
+        );
+
+        sqlx::query("DELETE FROM typed_fact_sources WHERE statement_id = $1 AND fact_id = $2")
+            .bind(second)
+            .bind(second_row)
+            .execute(&pool)
+            .await?;
+
+        // Batch two: had its cleanup looked again, it would have deleted the mark and found nothing
+        let mut tx = pool.begin().await?;
+        let two = copy_step(&mut tx, base.kb, 1, &mut cleaned_to, || async { Ok(()) }).await?;
+        tx.commit().await?;
+        assert_eq!(
+            two,
+            Some(0),
+            "the copy consumed the mark the cleanup did not look at again"
+        );
+        assert_eq!(marks_of(&pool, &base, second).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+/// Once a base's delete has committed, a copy batch on it finds no base row and ends without
+/// writing: no walk, no mark, no evidence.
+#[tokio::test]
+async fn a_copy_batch_on_a_deleted_base_ends_without_writing() -> anyhow::Result<()> {
+    with_base("provenance-followers-deleted", 1, |pool, base| async move {
+        crate::kbs::delete(&pool, base.kb).await?;
+        let mut tx = pool.begin().await?;
+        let step = copy_step(&mut tx, base.kb, 2_000, &mut 0, || async { Ok(()) }).await?;
+        tx.commit().await?;
+        assert_eq!(step, None);
+        let written: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM typed_provenance_walks WHERE kb_id = $1),
+                    (SELECT count(*) FROM provenance_marks WHERE kb_id = $1),
+                    (SELECT count(*) FROM fact_evidence e JOIN facts f ON f.id = e.fact_id
+                      WHERE f.kb_id = $1)",
+        )
+        .bind(base.kb)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(written, (0, 0, 0));
         Ok(())
     })
     .await
