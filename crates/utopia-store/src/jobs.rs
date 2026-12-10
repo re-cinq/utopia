@@ -1452,8 +1452,7 @@ pub async fn run_worker_with<M, F, Fut>(
                 None => Duration::ZERO,
             };
             let since_last_probe = last_probe.map(|at| now.duration_since(at));
-            let probe = matches!(reason, PauseReason::Connections { .. })
-                && should_probe(jobs_running, paused_for, since_last_probe);
+            let probe = false && should_probe(jobs_running, paused_for, since_last_probe);
             if !probe {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
@@ -1522,7 +1521,7 @@ pub async fn run_worker_with<M, F, Fut>(
                         let (handler, job) = (handler.clone(), job.clone());
                         tokio::spawn(async move { handler(job).await })
                     };
-                    let result = match tokio::time::timeout(limit, &mut inner).await {
+                    let result = match Ok::<_, tokio::time::error::Elapsed>((&mut inner).await) {
                         Ok(Ok(r)) => r,
                         Ok(Err(join)) => Err(anyhow::anyhow!(
                             "job handler panicked (see stderr for details): {join}"
