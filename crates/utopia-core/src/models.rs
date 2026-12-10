@@ -666,33 +666,33 @@ pub struct EntityInstance {
     pub fact_count: i64,
 }
 
-/// 本体编辑器实例溯源：一个实例的几条事实（紧凑行）。证据不在这里——
-/// 由 [`crate::models::EvidenceView`] 按事实 id 批量另取，一次请求带一页。
+/// Instance provenance in the ontology editor: a few facts of one instance (compact rows). Evidence is not here:
+/// it is fetched separately in bulk by fact id as [`crate::models::EvidenceView`], one page per request.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct InstanceFact {
-    /// 所属实例。组装响应时分组用，不随行发出去
+    /// The instance it belongs to. Used to group rows when building the response, not sent with the row
     pub entity_id: Uuid,
-    /// 主语实例的名字。关系/属性面板（facts_by_predicate）才填；
-    /// 类面板（instance_facts）主语就是页面上的实例，为 NULL
+    /// Name of the subject instance. Filled only by the relation/attribute panel (facts_by_predicate);
+    /// in the class panel (instance_facts) the subject is the instance on the page, so it is NULL
     #[sqlx(default)]
     pub subject_name: Option<String>,
     pub id: Uuid,
-    /// out = 该实例为主语；in = 为宾语
+    /// out = the instance is the subject; in = it is the object
     pub direction: String,
     pub predicate_key: Option<String>,
     pub predicate_label: Option<String>,
-    /// 对端实体；属性事实没有对端时为 None
+    /// The entity at the other end; None for an attribute fact without one
     pub other_id: Option<Uuid>,
     pub other_name: Option<String>,
     pub other_type: Option<String>,
-    /// 字面值宾语（属性事实）：{"value":…,"unit":…} 或 {"summary":…}
+    /// Literal object (attribute fact): {"value":…,"unit":…} or {"summary":…}
     pub object_value: Option<serde_json::Value>,
-    /// 读出来的区间（0022），与实体面板同一口径
+    /// The interval as read (0022), measured the same way as the entity panel
     pub holds_from: Option<DateTime<Utc>>,
     pub holds_to: Option<DateTime<Utc>>,
     pub confidence: f32,
     pub evidence_count: i64,
-    /// 修正行：区间闭合来自引擎对账/人工裁决而非抽取原文
+    /// Correction row: the interval was closed by engine reconciliation or a human ruling, not by the extracted text
     pub corrected: bool,
 }
 

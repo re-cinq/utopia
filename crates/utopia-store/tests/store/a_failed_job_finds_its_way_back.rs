@@ -254,8 +254,8 @@ async fn a_failed_job_finds_its_way_back() -> anyhow::Result<()> {
     run
 }
 
-/// #1514：排着一份没动过的抽取时，同一篇文档、同一个提议人失败的抽取不再排回去，
-/// 一起失败的重复也只回来一份；否则唯一索引撞上，整批重排回滚
+/// #1514: while an untouched extraction is queued, a failed extraction of the same document and the same proposer is not put back,
+/// and duplicates that failed together come back only once; otherwise the unique index is hit and the whole requeue rolls back
 #[tokio::test]
 async fn failed_extractions_requeue_one_per_proposal() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
@@ -308,7 +308,7 @@ async fn failed_extractions_requeue_one_per_proposal() -> anyhow::Result<()> {
     run
 }
 
-/// #1514：older failed twin outside `failed_since` is not requeued, so it must not hold back the
+/// #1514: older failed twin outside `failed_since` is not requeued, so it must not hold back the
 /// newer one that is.
 #[tokio::test]
 async fn a_failed_extraction_requeues_when_its_older_twin_is_outside_the_since_window(

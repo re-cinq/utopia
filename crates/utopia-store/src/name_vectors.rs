@@ -25,8 +25,8 @@ pub const TOP_K: usize = 8;
 /// a cosine around 0.4 — so this threshold sits above the profile's `SIM_ATTACH`. Likewise a provisional value to be measured
 pub const SIM_FLOOR: f32 = 0.60;
 
-/// 名字事实 `$fact` 有身份来源的证据（0071 决定 4、5）。写下证据时由触发器记进
-/// `identity_names`（0129），读的一头只认那张表；这里只在证据被收回时核对还有没有
+/// Name fact `$fact` has evidence from an identity source (0071 decisions 4, 5). When evidence is written a trigger records it in
+/// `identity_names` (0129), and the reading side trusts only that table; this is only checked when evidence is taken back, whether any is left
 macro_rules! has_identity_evidence {
     ($fact:literal) => {
         concat!(
@@ -45,8 +45,8 @@ macro_rules! has_identity_evidence {
 /// `ORDER BY ... LIMIT` does no sort. Written as a JOIN, the planner walks the whole KB in id order along `facts_kb_id_key`,
 /// and the predicate can only filter row by row (#1296: on a KB with 200,000 facts it read 200,000 rows; this reads 20,000)
 ///
-/// 有身份来源证据的名字不补向量，哪怕散文也提到它（0071 决定 4、5）：`identity_names` 里有它
-/// 就跳过，主键反连接，不再逐条算证据（#1472）
+/// A name with identity-source evidence gets no vector, even if prose mentions it too (0071 decisions 4, 5): if it is in `identity_names`
+/// it is skipped, a primary-key anti-join, no longer evaluating evidence one by one (#1472)
 const PENDING_SQL: &str = "SELECT f.id, f.subject_id, f.object_value->>'value'
        FROM facts f
        LEFT JOIN name_vectors v ON v.fact_id = f.id
@@ -60,7 +60,7 @@ const PENDING_SQL: &str = "SELECT f.id, f.subject_id, f.object_value->>'value'
       LIMIT $3";
 
 /// Name facts with no vector yet: the current ones, on `known_as`, with no entry in `name_vectors`, and
-/// 不是身份名的。
+/// that are not identity names.
 /// Taken in write order (`facts.id` is a uuid v7, so ordering by it is ordering by write time; this table has no created_at —
 /// found by running end to end: ordering by a column that does not exist made backfill fail silently on every document), one batch at a time
 pub async fn pending(
@@ -102,8 +102,8 @@ const DROP_FOR_DOCUMENT_SQL: &str = "DELETE FROM name_vectors v
           WHERE v.fact_id = ANY (ARRAY(SELECT DISTINCT fe.fact_id FROM fact_evidence fe
                                         WHERE fe.document_id = $1))";
 
-/// 等这个来源上正在写身份名证据的事务提交，并挡住之后的，直到改开关的事务提交：与 0129 触发器
-/// 取的共享锁是同一把。只有翻转身份名开关时取，改名、改别的配置不等物化
+/// Waits for transactions writing identity-name evidence on this source to commit, and holds back later ones until the transaction changing the switch commits: the same shared lock
+/// the 0129 trigger takes. Taken only when the identity-name switch flips; a rename or another config change does not wait for materialization
 async fn lock_source_marks(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     source_id: Uuid,
@@ -115,7 +115,7 @@ async fn lock_source_marks(
     Ok(())
 }
 
-/// 来源刚开了身份名（0071 决定 6）：有它文档证据的名字记为身份名，向量删掉，与改配置同一个事务
+/// The source just turned identity names on (0071 decision 6): names with its document evidence are marked as identity names and their vectors deleted, in the same transaction as the config change
 pub async fn drop_for_source(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     source_id: Uuid,
@@ -133,8 +133,8 @@ pub async fn drop_for_source(
     Ok(())
 }
 
-/// 来源刚关了身份名（0071 决定 6）：有它文档证据、别的身份来源也没有证据的名字不再是身份名，
-/// 重新等着补向量。在改了配置的那个事务里调
+/// The source just turned identity names off (0071 decision 6): names with its document evidence and no evidence from another identity source are no longer identity names,
+/// and wait for a vector again. Called in the transaction that changed the config
 pub async fn clear_for_source(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     source_id: Uuid,
@@ -147,7 +147,7 @@ pub async fn clear_for_source(
     Ok(())
 }
 
-/// 证据被收回（撤回合并，#1426）：这些名字要是没有身份证据了，就不再是身份名
+/// Evidence taken back (undoing a merge, #1426): if these names have no identity evidence left, they are no longer identity names
 pub async fn clear_without_identity_evidence(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     facts: &[Uuid],
@@ -171,8 +171,8 @@ pub async fn drop_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<()
     Ok(())
 }
 
-/// 合并把重复名字的证据抄到了存活的名字上（#1426）：抄过去的证据若是身份证据，触发器已记下
-/// 这个名字，这里删它的向量
+/// A merge copied the duplicate names' evidence onto the surviving name (#1426): if the copied evidence is identity evidence, the trigger has already recorded
+/// the name, and here its vector is deleted
 pub async fn drop_with_identity_evidence(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     facts: &[Uuid],
@@ -192,7 +192,7 @@ pub async fn drop_with_identity_evidence(
 
 /// Writes a batch of name vectors: `(fact_id, entity_id, embedding)`. Rewriting the same fact overwrites (after a model change it is
 /// recomputed). The first time a vector of this dimension is written, the index should kick in (0035).
-/// 写的时候再查一次：补向量算到一半，来源开了身份名或身份文档抽完删过一轮，
+/// Checked again at write time: while a vector was being computed, the source may have turned identity names on or an identity document may have been extracted and cleared once,
 /// this must not write it back
 pub async fn set(pool: &PgPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -> AppResult<()> {
     if items.is_empty() {

@@ -1,7 +1,7 @@
-//! #1514: 一篇文档排着一份抽取时，同一个提议人再变一次不再多排一份。
+//! #1514: while a document has an extraction queued, another change by the same proposer does not queue one more.
 //!
-//! 抽取跑的时候才读文档当下的块，所以排着的第二份读到的和第一份一样。跑过一次失败、带着
-//! 退避和用掉的重试次数回到队里的那份不算：新版本不该继承它的处境。
+//! An extraction reads the document's current chunks only when it runs, so the second queued one would read the same as the first. One that ran once, failed and
+//! came back to the queue with backoff and used-up retries does not count: a new version should not inherit its situation.
 
 use sqlx::PgPool;
 use utopia_store::jobs;

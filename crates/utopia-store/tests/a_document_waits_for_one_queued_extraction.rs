@@ -1,6 +1,6 @@
-//! #1514: 迁移 0128 删掉同一篇文档、同一个提议人排着的重复抽取，留最早那份。
+//! #1514: migration 0128 deletes duplicate queued extractions of the same document and the same proposer, keeping the earliest.
 //!
-//! 这条 DELETE 不按 kb 过滤、看全库排着的抽取，所以自成一个二进制（为什么见 `store/main.rs`）。
+//! This DELETE does not filter by kb and looks at queued extractions of the whole database, so it is its own binary (why: see `store/main.rs`).
 
 use sqlx::PgPool;
 use uuid::Uuid;

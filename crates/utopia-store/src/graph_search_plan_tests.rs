@@ -1,9 +1,9 @@
-//! 子串搜索（`search_entities`，`exact = false`）不能把整张 `facts` 或整库的实体读一遍，生产库里别名那一半
-//! 每次搜索都把所有库的名字事实走一遍，一次要几十秒。规范名与别名两边都得由三元组索引（`LIKE` 的位图扫描）
-//! 按模式找出 id，而不是读完一个库再筛。
+//! A substring search (`search_entities`, `exact = false`) must not read all of `facts` or every entity of the database; in production the alias half
+//! walked the name facts of every base on each search, tens of seconds each time. Both canonical names and aliases must have their ids found by the
+//! trigram index (a bitmap scan for `LIKE`) by pattern, rather than reading a whole base and filtering.
 //!
-//! 规划器按统计选索引，别的测试又在同时写共享的表。所以把迁移出来的表连列带索引复制成临时表，统计只来自
-//! 这一个用例：被搜的库有两万个实体、两万条名字事实，另有五十个库各两千。
+//! The planner picks indexes by statistics, and other tests write the shared tables at the same time. So the migrated tables are copied with columns and indexes into temporary tables, and statistics come only from
+//! this case: the searched base has twenty thousand entities and twenty thousand name facts, and fifty other bases have two thousand each.
 use super::search_count_sql;
 use uuid::Uuid;
 
@@ -85,8 +85,8 @@ async fn a_substring_search_reads_names_through_the_trigram_indexes() -> anyhow:
     Ok(())
 }
 
-/// 同一条连接上连搜七次：sqlx 会缓存预备语句，第六次起 Postgres 可能改用忽略模式的通用计划，
-/// 所以每次搜索都得按自己的文本重新规划（`persistent(false)`）。
+/// Seven searches in a row on the same connection: sqlx caches prepared statements, and from the sixth on Postgres may switch to a generic plan that ignores the pattern,
+/// so each search must be planned again for its own text (`persistent(false)`).
 #[tokio::test]
 async fn a_short_search_is_planned_for_its_text_on_every_run() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {

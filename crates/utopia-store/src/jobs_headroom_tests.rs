@@ -1,4 +1,4 @@
-//! 认领前的闸：池子里空闲连接够、内存没逼近上限，worker 才再认领一个任务；手上没有任务时内存这一道闸放行一个。
+//! The gate before a claim: a worker claims one more job only with enough free pool connections and memory not near the limit; with no job in hand the memory gate lets one through.
 
 use super::{may_claim, pause_for, Headroom, MemoryUse, PauseReason};
 

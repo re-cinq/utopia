@@ -299,7 +299,7 @@ pub fn error_class(err: &anyhow::Error) -> &'static str {
     "other"
 }
 
-/// `Retry-After` 的整数秒形态。
+/// The whole-seconds form of `Retry-After`.
 ///
 /// The spec also allows HTTP-date, but this **does not parse it**: pulling in a date library for a header few people send is not worth it.
 /// Treating a parse failure as absent is exactly right. Callers need backoff anyway, and one more guessed number would only make things harder to debug.
@@ -775,7 +775,7 @@ fn same_origin_redirects() -> reqwest::redirect::Policy {
     })
 }
 
-/// 建连多久算失败。
+/// How long connecting may take before it counts as a failure.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// **How long without new bytes before the request counts as dead.**

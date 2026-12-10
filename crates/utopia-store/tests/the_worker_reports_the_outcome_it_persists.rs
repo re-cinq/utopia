@@ -1,9 +1,9 @@
-//! worker 报给 `on_outcome` 的结果，要和它写进库里的一致：处理器 panic 写成失败就报失败，
-//! 推迟窗口已过、又没有剩余重试次数的推迟任务也写成失败，不能报成重试。
+//! The outcome the worker reports to `on_outcome` must match what it writes to the database: a handler panic written as failed is reported as failed,
+//! and a deferred job past its deferral window with no retries left is also written as failed, and must not be reported as a retry.
 //!
-//! 起真实的 `run_worker`，它会认领库里任何排队任务，所以自成一个二进制（见
-//! `tests/store/main.rs`）。两种情形放在同一个测试里，分开会并行跑、互相抢任务。处理器只认带本
-//! 测试标记的任务，别人的任务一概报错，不替人干活。
+//! Starts the real `run_worker`, which claims any queued job in the database, so it is its own binary (see
+//! `tests/store/main.rs`). Both cases are in one test, since separate tests would run in parallel and steal each other's jobs. The handler only accepts jobs carrying
+//! this test's marker; other jobs all error out, it does no one else's work.
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -47,8 +47,8 @@ async fn the_worker_reports_the_outcome_it_persists() -> anyhow::Result<()> {
     ));
     let result = async {
         let deferred_since = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
-        // 优先级 0 的 kind、放在一百年前，排在别的测试剩下的任务前面：那些任务报错后马上重排队，
-        // 排在它们后面就等不到
+        // A priority 0 kind put a hundred years in the past, ahead of other tests' leftover jobs: those jobs are requeued right after erroring,
+        // and behind them it would never come up
         sqlx::query(
             "INSERT INTO jobs (kind, payload, max_attempts, run_at)
              SELECT 'noop', payload, 1, now() - interval '100 years' FROM unnest($1::jsonb[]) payload",

@@ -1,9 +1,9 @@
-//! 0070 决定 4：每次物化都把来源陈述的证据与角色词补到活着的类型化行上，不只在建行/并行时。
+//! 0070 decision 4: every materialization fills the evidence and role words of the source statements onto live typed rows, not only when a row is built or merged.
 //!
-//! 一条绑定的陈述说 `lines: 40-52`，物化成类型化行；来源重推同一个 external_id，
-//! 旧块被取代、新块说 `lines: 58-70`；再物化一遍，类型化行读出来只有 58-70。
+//! A bound statement says `lines: 40-52` and is materialized into a typed row; the source re-pushes the same external_id,
+//! the old chunk is superseded and the new one says `lines: 58-70`; after materializing again, the typed row reads only 58-70.
 //!
-//! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
+//! Skips rather than fails without `UTOPIA_DATABASE_URL`. Builds and tears down its own data, never touches an existing base.
 
 use sqlx::PgPool;
 use utopia_store::materialize::materialize;
@@ -99,7 +99,7 @@ async fn a_re_push_that_moves_lines_moves_the_typed_rows_lines_too() -> anyhow::
         .execute(&pool)
         .await?;
 
-        // 一份文档的一块：陈述在这块上说 lines
+        // A chunk of a document: the statement says lines on this chunk
         let doc = Uuid::now_v7();
         sqlx::query("INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'ci.json', 'ci')")
             .bind(doc)
@@ -151,7 +151,7 @@ async fn a_re_push_that_moves_lines_moves_the_typed_rows_lines_too() -> anyhow::
         .fetch_one(&pool)
         .await?;
 
-        // 重推：旧块被取代，新块说 58-70
+        // Re-push: the old chunk is superseded, the new one says 58-70
         sqlx::query("UPDATE chunks SET superseded_at = now() WHERE id = $1")
             .bind(old_chunk)
             .execute(&pool)
@@ -206,7 +206,7 @@ async fn a_re_push_that_moves_lines_moves_the_typed_rows_lines_too() -> anyhow::
             )
         );
 
-        // 再重推：新块被取代，第三块带 mood——来源不再算数，类型化行下一轮就退休
+        // Re-push again: the new chunk is superseded, the third carries mood; the source no longer counts, and the typed row retires next round
         let mood_chunk = Uuid::now_v7();
         sqlx::query("UPDATE chunks SET superseded_at = now() WHERE id = $1")
             .bind(new_chunk)

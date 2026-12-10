@@ -127,10 +127,10 @@ pub async fn list_entity_instances(
     Ok(Json(body))
 }
 
-/// 实例列表 + 每条实例前几条事实 + 各自的第一条有效证据（本体编辑器实例溯源）。
+/// Instance list + the first few facts of each instance + the first live evidence of each (instance provenance in the ontology editor).
 ///
-/// 列表本身复用 [`list_entity_instances`] 的分页与 `missing_predicate` 口径；事实与
-/// 证据在一个 handler 里拼好，一次请求带回一页——界面展开每一行都不再逐条拉。
+/// The list itself reuses the paging and `missing_predicate` rules of [`list_entity_instances`]; facts and
+/// evidence are put together in one handler, one page per request, so expanding a row in the UI no longer fetches one by one.
 #[derive(Deserialize)]
 pub struct InstancesEvidenceQuery {
     #[serde(default)]
@@ -141,7 +141,7 @@ pub struct InstancesEvidenceQuery {
     pub missing_predicate: Option<String>,
     #[serde(default)]
     pub missing_direction: Option<String>,
-    /// 每个实例带几条事实。默认 3——列表要一眼扫得完，想多看进图谱页
+    /// How many facts each instance carries. Default 3: the list should be readable at a glance; to see more, go to the graph page
     #[serde(default = "default_facts")]
     pub facts: i64,
 }
@@ -156,7 +156,7 @@ pub async fn list_entity_instances_evidence(
     Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<InstancesEvidenceQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    // 复用实例列表的 missing 口径：先落成绑定，missing_link 返回的 &str 借它的字段
+    // Reuse the missing rule of the instance list: bind it first, the &str returned by missing_link borrows its field
     let iq = InstancesQuery {
         page: q.page,
         per: q.per,
@@ -189,13 +189,13 @@ pub async fn list_entity_instances_evidence(
     )
     .await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    // 两步都只各走一次 SQL：先按实例取各自的前几条事实，再按事实批量取每条的第一条证据
+    // Each step is one SQL query: first the first few facts per instance, then the first evidence of each fact in bulk
     let facts = utopia_store::graph::instance_facts(&state.pool, kb_id, &ids, facts_per).await?;
     let fact_ids: Vec<Uuid> = facts.iter().map(|f| f.id).collect();
     let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
     let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
         evidence.iter().map(|(id, ev)| (*id, ev)).collect();
-    // 按实例分组：列表顺序就是 rows 的顺序，前端直接渲染
+    // Group by instance: the list order is the order of rows, the front end renders it directly
     let entities: Vec<serde_json::Value> = rows
         .iter()
         .map(|e| {
@@ -240,7 +240,7 @@ pub async fn list_entity_instances_evidence(
     Ok(Json(body))
 }
 
-/// 一条关系的实例页 + 各事实第一条有效证据（关系/属性面板实例溯源）。
+/// The instance page of one relation + the first live evidence of each fact (instance provenance in the relation/attribute panel).
 #[derive(Deserialize)]
 pub struct RelationFactsQuery {
     #[serde(default)]

@@ -2033,7 +2033,7 @@ export const en = {
       "This class takes part in no relationships. Its inheritance is shown under Definition.",
     schemaNoInstances: "No instances yet.",
     schemaNoFacts: "No facts recorded.",
-    // 实例溯源（实例行展开）：事实与证据行内展开；跳图谱的动作收进行尾角标
+    // Instance provenance (expanding an instance row): facts and evidence expand inline; the jump to the graph sits in the badge at the row's end
     schemaInstanceMore: "Open in graph",
     schemaConnectHint: "Connect using an existing relationship",
     schemaConnectPlaceholder: "Search relationships…",

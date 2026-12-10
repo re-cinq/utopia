@@ -17,7 +17,7 @@ struct Fixture {
     other_kb: Uuid,
     reader: Uuid,
     person: Uuid,
-    /// person→peer 的关系（kind = relation）
+    /// The person→peer relation (kind = relation)
     knows: Uuid,
     entity: Uuid,
     fact: Uuid,
@@ -168,7 +168,7 @@ impl Fixture {
         Ok(json!({ "status": status, "body": body }))
     }
 
-    /// GET 一个读路径并取回 JSON（内容断言用，`send` 只看状态码）
+    /// GETs a read path and returns the JSON (for content assertions; `send` only looks at the status code)
     async fn get_json(&self, path: &str, token: &str) -> anyhow::Result<serde_json::Value> {
         let request = Request::builder()
             .method("GET")
@@ -182,8 +182,8 @@ impl Fixture {
         Ok(json!({ "status": status, "body": body }))
     }
 
-    /// 给 fixture 那条 knows 事实补一块现行分块、一个文档版本与一条证据引文。
-    /// 块带 doc_version=1、版本表也记 1，所以证据不算 stale。
+    /// Gives the fixture's knows fact a current chunk, a document version and an evidence quote.
+    /// The chunk has doc_version=1 and the version table also records 1, so the evidence is not stale.
     async fn seed_evidence(&self) -> anyhow::Result<()> {
         let chunk = Uuid::now_v7();
         let version = Uuid::now_v7();
@@ -518,8 +518,8 @@ async fn an_exact_name_search_by_a_read_token_returns_only_that_entity() -> anyh
     result
 }
 
-/// 实例溯源端点：一页实例各带前几条事实，每条事实带第一条有效证据。
-/// 证据要可读（引文、出处文档、版本判定），不是有号没内容。
+/// Instance provenance endpoint: a page of instances, each with its first few facts, each fact with its first live evidence.
+/// The evidence must be readable (quote, source document, version verdict), not an id without content.
 #[tokio::test]
 async fn the_entity_type_evidence_endpoint_returns_instances_with_facts_and_evidence(
 ) -> anyhow::Result<()> {
@@ -532,7 +532,7 @@ async fn the_entity_type_evidence_endpoint_returns_instances_with_facts_and_evid
         let path = format!("/kbs/{}/ontology/entity-types/{}/evidence", f.kb, f.person);
         let out = f.get_json(&path, &token).await?;
         anyhow::ensure!(out["status"] == 200, "{out:?}");
-        // 两个人（Zhang San、Li Si）都是 person
+        // Both people (Zhang San, Li Si) are person
         anyhow::ensure!(out["body"]["total"] == 2, "{out:?}");
         let entities = out["body"]["entities"].as_array().unwrap();
         let zhang = entities
@@ -552,7 +552,7 @@ async fn the_entity_type_evidence_endpoint_returns_instances_with_facts_and_evid
         );
         anyhow::ensure!(fact["evidence"]["filename"] == "spec.md", "{fact:?}");
         anyhow::ensure!(fact["evidence"]["stale"] == false, "{fact:?}");
-        // 另一端（Li Si 为宾语）也读得到同一事实，方向相反
+        // The other end (Li Si as object) also reads the same fact, in the opposite direction
         let lisi = entities
             .iter()
             .find(|e| e["name"] == "Li Si")
@@ -568,8 +568,8 @@ async fn the_entity_type_evidence_endpoint_returns_instances_with_facts_and_evid
     result
 }
 
-/// 关系事实端点：以该关系为谓词的事实，主语名 + 对端/值，带证据；
-/// 属性（宾语是字面值）同一条路，没证据时 evidence 为 null。
+/// Relation facts endpoint: facts with this relation as predicate, subject name + other end/value, with evidence;
+/// an attribute (literal object) goes the same way, and evidence is null when there is none.
 #[tokio::test]
 async fn the_relation_facts_endpoint_lists_its_facts_with_evidence() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
@@ -591,7 +591,7 @@ async fn the_relation_facts_endpoint_lists_its_facts_with_evidence() -> anyhow::
             "{facts:?}"
         );
 
-        // 属性：宾语是字面值，没有证据行时 evidence 为 null
+        // Attribute: the object is a literal; with no evidence row, evidence is null
         let attr = Uuid::now_v7();
         let afact = Uuid::now_v7();
         sqlx::query(

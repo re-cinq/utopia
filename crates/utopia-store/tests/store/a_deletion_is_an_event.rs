@@ -552,8 +552,8 @@ async fn restoring_a_document_requeues_its_stopped_extraction() -> anyhow::Resul
             Some("queued"),
             "the restore puts the document back in line"
         );
-        // 一份新的抽取任务排上了。不限 attempts、也认 running：连着测试库的
-        // worker 可能在事务一提交就把任务领走，被领过不是没排
+        // A new extraction job was queued. No limit on attempts, and running counts too: a worker connected to the test database
+        // may claim the job as soon as the transaction commits, and having been claimed is not the same as not queued
         let queued: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM jobs
               WHERE kind = 'extract_document' AND payload->>'document_id' = $1::text
