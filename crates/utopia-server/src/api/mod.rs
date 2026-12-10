@@ -7,6 +7,7 @@ mod chat;
 mod chat_context;
 mod datasource_routes;
 pub(crate) mod documents_routes;
+mod edge_sets_routes;
 mod events_routes;
 mod export_routes;
 mod google_drive_routes;
@@ -532,6 +533,21 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             post(sources_routes::push_statements).layer(DefaultBodyLimit::max(
                 4 * sources_routes::STATEMENTS_MAX_BYTES,
             )),
+        )
+        // A source writes machine-made edges as typed facts, one whole set per request (RC-055). The 256 KiB bound is a
+        // 422 at the door; this limit only blocks what is clearly not a set, before the key is checked
+        .route(
+            "/sources/{source_id}/edge-sets",
+            axum::routing::put(edge_sets_routes::put)
+                .delete(edge_sets_routes::delete)
+                .layer(DefaultBodyLimit::max(
+                    4 * utopia_store::edge_sets::MAX_BYTES,
+                )),
+        )
+        // The edges of a source that touch one entity, by its name (RC-055)
+        .route(
+            "/kbs/{id}/sources/{source_id}/edges",
+            get(edge_sets_routes::by_name),
         )
         .route(
             "/kbs/{id}/sources/{source_id}/google-drive/connect",

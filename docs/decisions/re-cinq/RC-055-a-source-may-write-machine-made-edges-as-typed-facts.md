@@ -1,6 +1,6 @@
 # RC-055 · A source may write machine-made edges as typed facts
 
-> re:cinq fork only. Status: proposed (draft, not built). Upstream: not yet proposed.
+> re:cinq fork only. Status: proposed. Built ahead of the two open points on the recommendation of each, for review on re-cinq/utopia#212; not merged. Upstream: not yet proposed.
 > Revision 2 (10 Dec 2026): reshaped after review on re-cinq/utopia#212. One request is one whole set, edges carry optional line ranges, names are resolved before the transaction, no job follows a write, and edges are read by name. Two points wait for agreement: the relation rule and the node level (below).
 
 ## Context
@@ -97,6 +97,39 @@ Lore's runner measures coverage per test file: every test of a file is given the
 
 **Recommendation (not decided):** B for coverage now, set key `test:<test file>><covered file>`; definitions stay the nodes of `references` and `defines` until `callers` can map lines to definitions itself; C when a runner reports per-test coverage. Numbers for re-cinq/lore-security (local full run: 2,146 test files, 18,116 tests, 2,438 covered files): per (test file, covered file) A gives p50 11, p99 191, max 873 edges, but 68 of 116,138 sets pass 256 KiB on long test names; B gives p50 3, p99 26, max 59 member rows, 494,181 in all; C gives p99 403, max 6,876, 43 sets over 2,000. Today's item route carries 4.8 million range values.
 
+## As built (11 Dec 2026)
+
+The route is built as decided above: migration `9029`, `utopia_store::edge_sets`, `api/edge_sets_routes.rs`. The two open points are each in one place, so either can change without touching the rest: the relation rule is `edge_sets::check_relation_rule`, and the route names no node level (any kind word bound to a class is an end; `classes_of_kinds`). Where the code is more exact than the text above, or had to differ:
+
+**The door.**
+- The two bounds meet: at 2,000 edges, 256 KiB leaves about 130 bytes an edge. A coverage edge with two full names is about 150 bytes, so for such a set the byte bound comes first, near 1,700 edges.
+- Refusals are `422` with a code: `payload_too_large`, `too_many_edges`, `bad_payload` (not JSON, or a key the contract has no slot for, `part` included), `bad_lines`, `missing_field`, `field_too_long` (set key 1,024 bytes, revision 256, a name 2,048), `unknown_predicate`, `predicate_not_a_relation`, `predicate_not_eternal`, `predicate_phrase_bound`, `unknown_kind`, `outside_domain`, `outside_range`. One bad edge refuses the whole set, before any name is created.
+- The same edge twice in one request (same triple, same ranges) is one member row; `edge_count` and the answer's `edges` count distinct edges.
+
+**Domain and range.** Not in the text above: an edge's ends must fit the relation's declared domain and range, read as the reasoning run reads them (`reasoning::signature_breaks`: the class or one of its ancestors; a relation that declares none takes any class). Without the check the route would write facts that the next reasoning run reports as signature violations. For the node level this matters: `SourceFile covers SourceFile` (option B) is refused while `covers` declares the domain `Test`, so moving a relation to files means declaring the file class in its domain and range first (`edge_sets::check_signatures`, one place).
+
+**Names.** A pushed name is spelled as every other writer spells it (`normalize_name`) and matched exactly under the class of its kind word. An entity of the same name with no class is not taken over (the statements route would give it the class); a second entity is created under the class. The mark in `identity_names` is written in a short transaction of its own under the shared lock the 0129 trigger takes, the source's switch is read under it, and a vector the name already had is deleted.
+
+**The transaction.** Two things beyond the six steps:
+- *Step 3 takes the fact rows.* Two sets of different keys run under different set locks and may keep or drop the same fact at once. A write locks every fact it keeps or may retract (`FOR UPDATE`, in id order, one statement) before it retracts, so the retraction reads the other writer's committed member rows, and a fact another writer voided meanwhile is written again instead of kept.
+- *New triples queue per base and relation.* A write that has to insert a fact takes `pg_advisory_xact_lock(hashtext('edge-facts:' || kb_id), hashtext(predicate_id))` and looks the triple up again under it, so two sets bringing the same new triple write one fact. A write that brings no new triple never waits there.
+- `unchanged` also needs the request's own edge count to equal the recorded one.
+- The ranges are stored as `int4range`; a line is at most 2,147,483,646.
+
+**The answers.** A write answers `{ "result", "edges", "names_created", "facts_created", "facts_retracted" }`, `result` being `created`, `updated`, `unchanged` or `deleted`. A write with no edges is the delete. A delete removes the `edge_sets` row (so `edge_count` is always above zero) and answers `deleted`, or `unchanged` for a set the source does not hold.
+
+**No run, no job.** A write records no `source_sync_runs` row and does not touch the source row: one request per set would put the source row back under the load RC-013 took off it. Nothing in the source's run history shows an edge write; `edge_sets.written_at` does.
+
+**The read.** `GET /kbs/{kb}/sources/{source_id}/edges?name=&after=&limit=` answers `{ "edges": [...], "next" }`; each end is `{ "id", "name", "kind" }` where `kind` is the key of the entity's class, not the kind word that was pushed (several words may be bound to one class). The name is matched exactly, after the same normalization, among live entities of any class. Pages follow the order the member rows were written; `next` is absent on the last page. A set replaced between two pages may show an edge twice or not at all.
+
+**Source deletion** retracts in the transaction that deletes the source (`sources::delete`). It is one transaction over all the source's member rows, not bounded.
+
+**The protection rules** are three added conditions: the recompute's retire step and the document deletion's void each gain `NOT EXISTS` a member row, and `temporal::correct_interval` refuses a fact a set holds (`422 edge_fact`).
+
+**Measured** (debug build, Postgres 16 in Docker with `fsync` off, one set of 2,000 edges whose names the base holds): first write 152 ms, the same revision again 49 ms, every range moved by one line 109 ms. The test `a_set_of_two_thousand_edges_with_known_names_is_one_short_write` prints the three numbers.
+
+**Tests.** `crates/utopia-store/tests/store/a_source_writes_its_edge_sets.rs` (replace, unchanged, shrink, what holds a fact, a damaged set, the door and the relation rule, two writers of one set, two sets with one new triple, a fact handed from one set to another, never adopting a statement's row, the retire step, document deletion, the interval correction, source deletion, the read by name, the identity marks, the measurement) and `crates/utopia-server/src/api/edge_sets_routes_tests.rs` (the key, `404` for another source, the `422`s over HTTP, write, read and delete end to end, no run and no job).
+
 ## Consequences
 
 - A full coverage import is one bounded request per (test file, covered file) pair, a few hundred milliseconds each, with no job behind it.
@@ -108,3 +141,6 @@ Lore's runner measures coverage per test file: every test of a file is given the
 - Whether a person's edit of an edge fact (retype, rename the entity) should be refused or allowed and healed by the next push.
 - The page size and order of the read by name.
 - Whether the derivation opt-in is wanted at all.
+- A source that turns identity names off keeps the marks of names only its edges pushed (they have no evidence for `clear_for_source` to find), and its edge route answers `404` from then on while its sets stay. Whether turning the switch off should retract the sets.
+- An entity created for an edge name whose spelling another class already holds gets no disambiguator refresh (`refresh_disambiguators`), which the statements route does on that path.
+- Whether deleting a source with hundreds of thousands of member rows should retract in bounded steps.

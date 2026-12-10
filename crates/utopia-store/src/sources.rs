@@ -425,14 +425,20 @@ pub async fn patch_config(
 }
 
 /// Deletes a source; its documents are kept (source_id set to NULL, falling back to the Uploads group).
+///
+/// Its edge sets are retracted first, in the same transaction (RC-055): the cascade alone would drop the
+/// member rows and leave the facts live with no owner.
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    crate::edge_sets::retract_source(&mut tx, id).await?;
     let res = sqlx::query("DELETE FROM sources WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    tx.commit().await?;
     Ok(())
 }
 

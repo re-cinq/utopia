@@ -14,6 +14,7 @@ pub mod datasources;
 pub mod db;
 pub mod decay;
 pub mod documents;
+pub mod edge_sets;
 pub mod errata;
 pub mod execution_gate;
 pub mod exploration_runs;

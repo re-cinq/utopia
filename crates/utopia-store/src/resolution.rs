@@ -1321,7 +1321,7 @@ async fn resolve_type_drift(
 /// each creating another and queuing another review pair, so one corpus run split into four.
 /// Here an advisory lock is taken per (library, name) at transaction level, and the lookup is repeated under the lock: if someone else just created it, use theirs.
 /// Same-name entities of different types are not covered by this -- that is a disambiguation matter, not a race.
-async fn create_entity(
+pub(crate) async fn create_entity(
     pool: &PgPool,
     kb_id: Uuid,
     // None = the type the extractor gave is not in the ontology, or the library has no class at all (0009)
