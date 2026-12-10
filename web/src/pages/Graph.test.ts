@@ -376,4 +376,29 @@ describe("canvasOverlay", () => {
     const result = observer.getCurrentResult();
     expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("empty");
   });
+
+  it("returns loading while a retry of a failed first load is in flight, then no overlay once it answers with 12 nodes", async () => {
+    const client = new QueryClient();
+    let failing = true;
+    let answer: (graph: { nodes: null[] }) => void = () => {};
+    const queryFn = () =>
+      failing
+        ? fail()
+        : new Promise<{ nodes: null[] }>((resolve) => {
+            answer = resolve;
+          });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn, retry: false });
+    const unsubscribe = observer.subscribe(() => {});
+    await observer.refetch();
+    expect(canvasOverlay({ ...observer.getCurrentResult(), nodeCount: 0 })).toBe("failed");
+
+    failing = false;
+    const retry = observer.refetch();
+    expect(canvasOverlay({ ...observer.getCurrentResult(), nodeCount: 0 })).toBe("loading");
+
+    answer({ nodes: new Array(12).fill(null) });
+    await retry;
+    expect(canvasOverlay({ ...observer.getCurrentResult(), nodeCount: 12 })).toBe(null);
+    unsubscribe();
+  });
 });
