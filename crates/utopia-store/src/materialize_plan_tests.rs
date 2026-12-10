@@ -39,9 +39,10 @@ const CLEANUP_PREDICATES: u32 = 45;
 /// The base's other bindings: undecided phrases carry no direction, so the planner, reading
 /// `status` and `direction` as independent, sees few rows that are both bound and directed.
 const CLEANUP_UNBOUND: u32 = 34_000;
-const CLEANUP_ROWS: u32 = 20_000;
-const CLEANUP_ENTITIES: u32 = 2_000;
-const CLEANUP_OTHER_FACTS: u32 = 60_000;
+/// Small enough that the seed stays a few seconds when the whole suite shares the database.
+const CLEANUP_ROWS: u32 = 5_000;
+const CLEANUP_ENTITIES: u32 = 1_000;
+const CLEANUP_OTHER_FACTS: u32 = 15_000;
 
 /// On the internal cluster the planner estimated 34 bound bindings for a base with 1,767 and
 /// drove the holding set from them: for each, every live row of its predicate, the row's
@@ -132,9 +133,14 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
                 FROM facts WHERE kb_id = '{other}';
          INSERT INTO typed_fact_sources (fact_id, statement_id)
               SELECT id, from_statement_id FROM facts WHERE kb_id = '{other}' AND layer = 'typed';
+         -- statistics from every row, not a random sample, and the cluster's planner settings, so
+         -- the plan is the same on every run and every server
+         SET LOCAL default_statistics_target = 1000;
          ANALYZE pg_temp.facts; ANALYZE pg_temp.typed_fact_sources; ANALYZE pg_temp.phrase_bindings;
          ANALYZE pg_temp.entities; ANALYZE pg_temp.statement_qualifiers; ANALYZE pg_temp.chunks;
-         ANALYZE pg_temp.documents; ANALYZE pg_temp.fact_evidence"
+         ANALYZE pg_temp.documents; ANALYZE pg_temp.fact_evidence;
+         SET LOCAL random_page_cost = 1.1; SET LOCAL work_mem = '32MB'; SET LOCAL jit = off;
+         SET LOCAL max_parallel_workers_per_gather = 0"
     ))
     .execute(&mut *tx)
     .await?;
@@ -213,6 +219,14 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The index condition of a scan; a bitmap heap scan has it on its bitmap index scan.
+fn index_cond(node: &serde_json::Value) -> &str {
+    node["Index Cond"]
+        .as_str()
+        .or_else(|| node["Plans"][0]["Index Cond"].as_str())
+        .unwrap_or("")
+}
+
 /// For every scan of the statements (`facts` read as `s`): whether it runs inside a subplan, and
 /// its index condition.
 fn statement_scans<'a>(
@@ -222,7 +236,7 @@ fn statement_scans<'a>(
 ) {
     let in_subplan = in_subplan || node["Parent Relationship"].as_str() == Some("SubPlan");
     if node["Relation Name"].as_str() == Some("facts") && node["Alias"].as_str() == Some("s") {
-        out.push((in_subplan, node["Index Cond"].as_str().unwrap_or("")));
+        out.push((in_subplan, index_cond(node)));
     }
     for child in node["Plans"].as_array().into_iter().flatten() {
         statement_scans(child, in_subplan, out);
@@ -238,7 +252,7 @@ fn binding_probes<'a>(
 ) {
     let in_subplan = in_subplan || node["Parent Relationship"].as_str() == Some("SubPlan");
     if node["Relation Name"].as_str() == Some("phrase_bindings") {
-        out.push((in_subplan, node["Index Cond"].as_str().unwrap_or("")));
+        out.push((in_subplan, index_cond(node)));
     }
     for child in node["Plans"].as_array().into_iter().flatten() {
         binding_probes(child, in_subplan, out);
