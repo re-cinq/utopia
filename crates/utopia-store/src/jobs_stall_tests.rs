@@ -11,9 +11,18 @@ use std::time::{Duration, Instant};
 fn a_pause_is_reported_again_once_a_minute_has_passed() {
     let paused_at = Instant::now();
     assert!(!still_paused_report_due(paused_at, paused_at));
-    assert!(!still_paused_report_due(paused_at, paused_at + Duration::from_secs(59)));
-    assert!(still_paused_report_due(paused_at, paused_at + STILL_PAUSED_EVERY));
-    assert!(still_paused_report_due(paused_at, paused_at + Duration::from_secs(61)));
+    assert!(!still_paused_report_due(
+        paused_at,
+        paused_at + Duration::from_secs(59)
+    ));
+    assert!(still_paused_report_due(
+        paused_at,
+        paused_at + STILL_PAUSED_EVERY
+    ));
+    assert!(still_paused_report_due(
+        paused_at,
+        paused_at + Duration::from_secs(61)
+    ));
 }
 
 #[test]

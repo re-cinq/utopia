@@ -39,13 +39,13 @@ seconds of the current pause, 0 while the worker claims.** ([validated by the_wo
 
 **The regular slots are clamped to what the pool can serve: at most the pool's maximum, less the
 connections kept free and the no-chat lane, and at least one (`jobs::claim_cap`); 64 on a pool of
-44 runs 40.** ([validated by concurrency_64_on_a_pool_of_44_is_clamped_to_40](crates/utopia-store/src/jobs_stall_tests.rs#L20), [a_concurrency_the_pool_can_serve_is_kept](crates/utopia-store/src/jobs_stall_tests.rs#L27), [a_pool_too_small_for_the_reserve_still_runs_one_job](crates/utopia-store/src/jobs_stall_tests.rs#L33))
+44 runs 40.** ([validated by concurrency_64_on_a_pool_of_44_is_clamped_to_40](crates/utopia-store/src/jobs_stall_tests.rs#L29), [a_concurrency_the_pool_can_serve_is_kept](crates/utopia-store/src/jobs_stall_tests.rs#L36), [a_pool_too_small_for_the_reserve_still_runs_one_job](crates/utopia-store/src/jobs_stall_tests.rs#L42))
 The clamp is applied every round, where the worker reads `concurrency`, so a change in the system
 settings is clamped too; each clamped value is logged once.
 
 **A pause for connections is checked against the pool itself, not only its counters: at once when
 nothing of ours is running, otherwise once the pause has lasted 30 s, and at most once every 5 s.**
-([validated by a_pause_with_nothing_of_ours_running_is_checked_against_the_pool_at_once](crates/utopia-store/src/jobs_stall_tests.rs#L39), [a_pause_while_jobs_run_is_checked_against_the_pool_after_30_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L44), [the_pool_is_checked_at_most_once_every_5_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L50))
+([validated by a_pause_with_nothing_of_ours_running_is_checked_against_the_pool_at_once](crates/utopia-store/src/jobs_stall_tests.rs#L48), [a_pause_while_jobs_run_is_checked_against_the_pool_after_30_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L53), [the_pool_is_checked_at_most_once_every_5_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L59))
 **The check is a real `acquire` with a 2 s timeout. If a connection comes, it goes straight back and
 the worker claims one job; if not, the pause goes on.** ([validated by a_paused_worker_claims_when_the_pool_has_a_connection](crates/utopia-store/tests/a_paused_worker_claims_when_the_pool_has_a_connection.rs#L16))
 A memory pause is not checked this way: memory has no such counter to doubt.
@@ -59,7 +59,7 @@ alignment decided is left unprojected. The blocking `materialize::materialize` s
 job calls it.
 
 **Each job runs within a time limit by kind (`jobs::time_limit_for`): 6 h for work over a whole base
-or source, 3 h for everything else.** ([validated by whole_base_work_gets_6_hours_and_other_work_3](crates/utopia-store/src/jobs_stall_tests.rs#L56))
+or source, 3 h for everything else.** ([validated by whole_base_work_gets_6_hours_and_other_work_3](crates/utopia-store/src/jobs_stall_tests.rs#L65))
 **Past it, the worker aborts the handler's task and waits until its future is dropped, so a
 connection it held goes back to the pool and its transaction rolls back. The job is recorded as
 failed with "job exceeded its time limit of N s", the ordinary backoff and attempt budget apply, and

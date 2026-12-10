@@ -98,7 +98,11 @@ pub fn observe_worker(
     meter: &Meter,
     pool: &sqlx::PgPool,
     gauges: &WorkerGauges,
-) -> (ObservableGauge<i64>, ObservableGauge<i64>, ObservableGauge<f64>) {
+) -> (
+    ObservableGauge<i64>,
+    ObservableGauge<i64>,
+    ObservableGauge<f64>,
+) {
     let pool = pool.clone();
     let connections = meter
         .i64_observable_gauge("utopia.db.pool.connections")
