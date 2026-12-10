@@ -1042,8 +1042,7 @@ pub fn free_connections(pool: &PgPool) -> u32 {
 pub fn claim_cap(concurrency: usize, max_connections: u32) -> usize {
     let reserved = MIN_FREE_CONNECTIONS as usize + NO_CHAT_LANE;
     let room = (max_connections as usize).saturating_sub(reserved);
-    let _ = room;
-    concurrency.max(1)
+    concurrency.min(room).max(1)
 }
 
 /// While claiming stays paused, how often the worker says so again (RC-051). The pause and the resume are logged when they happen; without
@@ -1064,8 +1063,7 @@ const ABORT_WAIT: Duration = Duration::from_secs(10);
 
 /// Whether the "still paused" line is due: [`STILL_PAUSED_EVERY`] has passed since the pause, or since that line, was last logged.
 pub fn still_paused_report_due(last_report: Instant, now: Instant) -> bool {
-    let _ = (last_report, now, STILL_PAUSED_EVERY);
-    false
+    now.saturating_duration_since(last_report) >= STILL_PAUSED_EVERY
 }
 
 /// Whether a pause for connections should be checked against the pool with a real acquire (RC-051).
@@ -1079,8 +1077,8 @@ pub fn should_probe(
     paused_for: Duration,
     since_last_probe: Option<Duration>,
 ) -> bool {
-    let _ = (jobs_running, paused_for, since_last_probe, PROBE_AFTER, PROBE_EVERY);
-    false
+    (jobs_running == 0 || paused_for >= PROBE_AFTER)
+        && since_last_probe.is_none_or(|since| since >= PROBE_EVERY)
 }
 
 /// Whether the pool hands out a connection within `wait`. The connection goes straight back to the pool.
@@ -1524,7 +1522,7 @@ pub async fn run_worker_with<M, F, Fut>(
                         let (handler, job) = (handler.clone(), job.clone());
                         tokio::spawn(async move { handler(job).await })
                     };
-                    let result = match Ok::<_, tokio::time::error::Elapsed>((&mut inner).await) {
+                    let result = match tokio::time::timeout(limit, &mut inner).await {
                         Ok(Ok(r)) => r,
                         Ok(Err(join)) => Err(anyhow::anyhow!(
                             "job handler panicked (see stderr for details): {join}"
