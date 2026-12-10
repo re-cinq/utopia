@@ -1,9 +1,9 @@
-//! 0070 决定 4：规则算出的行读出触发它的那条陈述的角色词，不只证据。
+//! 0070 decision 4: a row derived by a rule reads the role words of the statement that triggered it, not only the evidence.
 //!
-//! 一条陈述在它的块上说 `lines 40-52`，触发一条批准的蕴含规则；物化之后隐含行读出来
-//! 也是 `lines 40-52`。
+//! A statement says `lines 40-52` on its chunk and triggers an approved implication rule; after materialization the implied row reads
+//! `lines 40-52` too.
 //!
-//! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
+//! Skips rather than fails without `UTOPIA_DATABASE_URL`. Builds and tears down its own data, never touches an existing base.
 
 use sqlx::PgPool;
 use utopia_store::materialize::materialize;

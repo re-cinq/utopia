@@ -388,8 +388,8 @@ pub fn parse_proposal_response(
             reply.bad(format!("binds no shape: {key}"));
             continue;
         }
-        // 属性必须挂类：与采纳端 attr_needs_class 同一把尺，坏提案在生成端就拦下，
-        // 不等用户点采纳才发现
+        // An attribute must hang on a class: the same yardstick as attr_needs_class on the adopting side, so a bad proposal is stopped where it is generated,
+        // rather than found only when the user clicks adopt
         if value && domains.iter().all(|d| d.is_empty()) {
             reply.bad(format!("attribute has no domain: {key}"));
             continue;
@@ -505,8 +505,8 @@ mod tests {
 
     #[test]
     fn an_attribute_without_a_domain_is_malformed() {
-        // value=true 但 domains 为空的属性提案在生成端就拒收，
-        // 与采纳端的 attr_needs_class 同一把尺
+        // An attribute proposal with value=true but empty domains is refused where it is generated,
+        // the same yardstick as attr_needs_class on the adopting side
         let raw = r#"{"p":[{"kind":"property","key":"top_depth","label":"top depth","definition":"the top depth of a well section","value":true,"datatype":"number","domains":[],"s":[0],"k":[],"q":[]},{"kind":"property","key":"permeability","label":"permeability","definition":"how permeable the rock is","value":true,"datatype":"number","domains":["rock_material"],"s":[1],"k":[],"q":[]}]}"#;
         let r = parse_proposal_response(raw, &ids_of(&[0, 1]), &ids_of(&[]), &ids_of(&[])).unwrap();
         assert_eq!(r.malformed, 1, "the domain-less attribute is rejected");

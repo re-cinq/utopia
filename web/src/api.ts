@@ -1275,22 +1275,22 @@ export interface OntologyRegressionCase {
   created_by_label: string | null;
 }
 
-/** 本体页实例溯源：一个实例的几条事实（紧凑行）。证据随行内嵌，见 [`Evidence`] */
+/** Instance provenance on the ontology page: a few facts of one instance (compact rows). Evidence is inlined per row, see [`Evidence`] */
 export interface InstanceFact {
   id: string;
-  /** 主语实例的名字。关系/属性面板才填；类面板主语就是页面上的实例，为 null */
+  /** Name of the subject instance. Filled only by the relation/attribute panel; in the class panel the subject is the instance on the page, so it is null */
   subject_name?: string | null;
-  /** out = 该实例为主语；in = 为宾语 */
+  /** out = the instance is the subject; in = it is the object */
   direction: "out" | "in";
   predicate_key: string | null;
   predicate_label: string | null;
-  /** 对端实体；属性事实没有对端时为 null */
+  /** The entity at the other end; null for an attribute fact without one */
   other_id: string | null;
   other_name: string | null;
   other_type: string | null;
-  /** 字面值宾语（属性事实）：{"value":…} 或 {"summary":…} */
+  /** Literal object (attribute fact): {"value":…} or {"summary":…} */
   object_value: Record<string, unknown> | null;
-  /** 读出来的区间（0022）：「此刻成立」按它判 */
+  /** The interval as read (0022): "holds now" is judged by it */
   holds_from: string | null;
   holds_to: string | null;
   confidence: number;
@@ -2394,8 +2394,8 @@ export const api = {
     }>(
       `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/entities?page=${page}&per=${per}`,
     ),
-  /** 实例列表 + 每实例前几条事实 + 各事实第一条有效证据（本体页实例溯源）。
-   *  一次请求带回一页——展开哪一行都不用再逐条拉 */
+  /** Instance list + first few facts per instance + the first live evidence of each fact (instance provenance on the ontology page).
+   *  One request brings back a page, so expanding any row needs no further fetches */
   typeEntityEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
     request<{
       entities: {
@@ -2408,8 +2408,8 @@ export const api = {
     }>(
       `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/evidence?page=${page}&per=${per}`,
     ),
-  /** 一条关系的实例页 + 各事实第一条有效证据（关系/属性面板实例溯源）。
-   *  属性与关系同表：关系返回主语→宾语对，属性返回主语→值 */
+  /** The instance page of one relation + the first live evidence of each fact (instance provenance in the relation/attribute panel).
+   *  Attributes and relations share the table: a relation returns subject→object pairs, an attribute subject→value */
   relationFactsEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
     request<{
       facts: (InstanceFact & { evidence: Evidence | null })[];

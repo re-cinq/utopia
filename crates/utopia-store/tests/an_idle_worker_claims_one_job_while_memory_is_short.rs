@@ -1,7 +1,7 @@
-//! 内存逼近上限时，没有任务在跑的 worker 照样认领一个，之后在手上有任务期间不再认领；内存降下来，同一个排队任务就被认领。
+//! With memory near the limit, a worker with no job running still claims one, then claims no more while it has a job in hand; once memory drops, the same queued job is claimed.
 //!
-//! 起真实的 `run_worker`，它会认领库里任何排队任务，所以自成一个二进制（见 `tests/store/main.rs`）。
-//! 处理器只接带本测试标记的任务。
+//! Starts the real `run_worker`, which claims any queued job in the database, so it is its own binary (see `tests/store/main.rs`).
+//! The handler only accepts jobs carrying this test's marker.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ const LIMIT_BYTES: u64 = 1000;
 const SHORT_WORKING_SET: u64 = 900;
 const ROOMY_WORKING_SET: u64 = 500;
 
-// 优先级 0 的任务、放在一百年前，排在库里别的一切前面：内存紧时一次只认领一个，排在别的测试剩下的任务后面就等不到
+// A priority 0 job put a hundred years in the past, ahead of everything else in the database: with memory short only one is claimed at a time, and behind other tests' leftover jobs it would never come up
 async fn queue(pool: &sqlx::PgPool, mark: &str, kind: &str) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
         "INSERT INTO jobs (kind, payload, run_at) VALUES ($1, $2, now() - interval '100 years') RETURNING id",

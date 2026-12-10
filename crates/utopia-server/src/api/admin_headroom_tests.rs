@@ -1,4 +1,4 @@
-//! 系统部署页上的 `headroom`：worker 认领前的闸看到的数，运维读的那一份。
+//! `headroom` on the system deployment page: the numbers the gate before a worker claim sees, the copy operators read.
 use super::headroom_json;
 use serde_json::json;
 use utopia_store::jobs::{Headroom, MemoryUse};

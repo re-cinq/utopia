@@ -1,9 +1,9 @@
-//! 容器内存，读 cgroup v2，给 job worker 认领前的闸用。读不到就是没有这道闸：笔记本和 compose 里照旧。
+//! Container memory, read from cgroup v2, for the job worker's gate before a claim. If it cannot be read there is no gate: laptops and compose behave as before.
 
 use utopia_store::jobs::MemoryUse;
 
-/// 工作集 = `memory.current` 减去 `memory.stat` 里的 `inactive_file`，Kubernetes 按这个数杀。
-/// `memory.max` 是 `max`（不设限）或读不出数字时返回 `None`
+/// Working set = `memory.current` minus `inactive_file` in `memory.stat`; this is the number Kubernetes kills by.
+/// Returns `None` when `memory.max` is `max` (no limit) or does not read as a number
 pub fn parse(memory_max: &str, memory_current: &str, memory_stat: &str) -> Option<MemoryUse> {
     let limit_bytes = memory_max.trim().parse::<u64>().ok()?;
     let current = memory_current.trim().parse::<u64>().ok()?;

@@ -1349,9 +1349,9 @@ async fn delete_settling(
     if hit.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
-    // 排着的抽取任务直接停下：文档已删，认领后也只会空转到结束，白占 worker 名额。
-    // 跑着的不动——worker 手里那份到下一个 chunk 才发现文档没了，自己会结束，
-    // 这里改了行也停不住它。用 failed 而不是 DELETE：失败任务留痕、看得见停因
+    // Queued extraction jobs stop right away: the document is deleted, a claim would only spin to the end and hold a worker slot.
+    // Running ones are left alone: the worker's copy notices the document is gone at the next chunk and ends by itself,
+    // changing the row here would not stop it. Use failed rather than DELETE: a failed job leaves a trace and shows why it stopped
     sqlx::query(
         "UPDATE jobs SET status = 'failed', last_error = 'document deleted', updated_at = now()
           WHERE kind = 'extract_document' AND payload->>'document_id' = $1
@@ -2349,8 +2349,8 @@ async fn restore_tx(
     if hit.rows_affected() == 0 {
         return Err(AppError::Conflict("Document is not deleted".into()));
     }
-    // 删除时被停下的抽取，恢复后要重新排上：不然文档停在 queued/extracting、
-    // 任务却已 failed，再也没有人抽它。别的状态（没有抽取、抽完了）不凭空排一份
+    // An extraction stopped by the deletion must be queued again on restore: otherwise the document stays queued/extracting
+    // while its job has failed, and nobody extracts it again. Other states (no extraction, extraction done) do not queue one out of nothing
     let graph_status: Option<String> =
         sqlx::query_scalar("SELECT graph_status FROM documents WHERE id = $1")
             .bind(id)

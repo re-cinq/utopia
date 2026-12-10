@@ -1,9 +1,9 @@
-//! `exact = false`：规范名或现行别名的一段能找到实体，只在本库里找，别的都找不到：
-//! 别的库的名字、被合并掉的实体、已失效的别名、`known_as` 以外谓词下的字面值。
+//! `exact = false`: a fragment of a canonical name or a current alias finds the entity, only in this base, and nothing else is found:
+//! names in other bases, merged entities, invalidated aliases, literals under predicates other than `known_as`.
 //!
-//! 守着子串那一支的过滤条件改写成 id 集合之后的行为。
+//! Guards the behaviour of the substring branch's filter after it was rewritten into an id set.
 //!
-//! 没有 `UTOPIA_DATABASE_URL` 就跳过。每个用例自己建、自己清。
+//! Skipped without `UTOPIA_DATABASE_URL`. Each case builds and cleans up its own data.
 
 use sqlx::PgPool;
 use std::future::Future;

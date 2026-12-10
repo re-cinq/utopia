@@ -760,7 +760,7 @@ export function Ontology() {
                 />
               }
             >
-              {/* 两段用 hidden 藏：实例页翻到的第几页，切回定义页时还在 */}
+              {/* Both sections are hidden with hidden: the page reached in the instance list is still there when switching back to definitions */}
               <div className={relTab === "definition" ? "" : "hidden"}>
                 <PropertyDefinition
                   rel={selectedProp}
@@ -976,7 +976,7 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
           const open = openId === e.id;
           return (
             <div key={e.id} className="-mx-2">
-              {/* 一行两段：整行点名字跳图谱（旧行为保留），行尾小把手展开事实与证据 */}
+              {/* One row, two parts: clicking the name anywhere on the row jumps to the graph (old behaviour kept), the small handle at the end expands facts and evidence */}
               <div
                 role="button"
                 tabIndex={0}
@@ -1007,7 +1007,7 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
                   {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                 </span>
               </div>
-              {/* 展开的事实与证据：一个实例几条事实，每条一张证据卡 */}
+              {/* Expanded facts and evidence: a few facts per instance, one evidence card each */}
               {open && (
                 <div className="ml-4 border-l border-line py-1 pl-2 pr-1">
                   {e.facts.length === 0 && (
@@ -1054,7 +1054,7 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
   );
 }
 
-/* ---------- 关系实例列表：以它为谓词的事实（服务端分页，行内展开证据） ---------- */
+/* ---------- Relation instance list: facts with it as predicate (server-side paging, evidence expands inline) ---------- */
 
 function RelationInstancesCard({
   kbId,
@@ -1074,7 +1074,7 @@ function RelationInstancesCard({
   });
   const total = q.data?.total ?? 0;
   const rows = q.data?.facts ?? [];
-  // 没有实例就说一句，不顶同名的标题
+  // With no instances, say so in one line rather than repeating the heading of the same name
   if (!q.isPending && total === 0)
     return <p className="text-small text-ink-2">{S.ontology.schemaNoInstances}</p>;
 
@@ -2518,8 +2518,8 @@ function ImportPanel({
   const pick = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
-  // 导出本体要 Admin 起步（与整库导出同一道门，任务 13）。列表接口不带
-  // my_role，这里单拉一次详情——本体页本来就要知道自己能不能导出
+  // Exporting the ontology needs at least Admin (the same gate as exporting a whole base, task 13). The list endpoint does not carry
+  // my_role, so the detail is fetched once here: the ontology page needs to know whether it may export anyway
   const kbDetail = useQuery({
     queryKey: ["kbOne", kbId],
     queryFn: () => api.kbDetail(kbId),
@@ -2736,8 +2736,8 @@ function ImportPanel({
         </div>
       )}
 
-      {/* 本体导出（任务 5）：与导入同一份契约的两端。admin/owner 才看得到
-          这张卡，后端同一道门（Role::Admin 起步，任务 13） */}
+      {/* Ontology export (task 5): the two ends of the same contract as import. Only admin/owner see
+          this card, the backend has the same gate (Role::Admin and up, task 13) */}
       {canExport && (
         <div className="mt-4">
           <SettingsCard

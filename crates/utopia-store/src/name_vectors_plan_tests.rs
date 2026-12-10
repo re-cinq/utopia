@@ -81,9 +81,9 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
     Ok(())
 }
 
-/// 0071 的清向量每篇身份文档都走一次，不能读完别的文档的证据才挑中这一篇（#1408）。
-/// 临时表复制迁移后的列和索引，统计只来自本例，避免别的测试的写入改变查询计划。
-/// 这里约束选择性高的小来源；一次覆盖很多文档时，顺扫可能更便宜，应由规划器选择。
+/// 0071's vector clearing runs once per identity document, and must not read other documents' evidence before picking this one (#1408).
+/// Temporary tables copy the migrated columns and indexes, and statistics come only from this case, so other tests' writes do not change the plan.
+/// This constrains a selective small source; when one pass covers many documents a sequential scan may be cheaper, and the planner should choose.
 #[tokio::test]
 async fn dropping_vectors_reads_only_the_selected_documents_evidence() -> anyhow::Result<()> {
     let Some(url) = crate::test_db::url() else {

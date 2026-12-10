@@ -4,11 +4,11 @@ import type { Evidence } from "../api";
 import { S } from "../i18n";
 import { originHint, originLabel } from "../origin";
 
-/** 一条证据卡：quote + 跳原文 + 版本/来源角标 + 置信与修正说明。
+/** One evidence card: quote + jump to source + version/source badge + confidence and correction notes.
  *
- *  自图谱页 EvidenceList 抽出（Graph.tsx），本体页实例溯源复用同一副壳。
- *  卡本身不是链接：想读原文，跳转收进末尾那个小角标，点它才走。
- *  会响应的只有那个角标，它自己有 `u-hover-ink` */
+ *  Extracted from EvidenceList on the graph page (Graph.tsx); instance provenance on the ontology page reuses the same shell.
+ *  The card itself is not a link: to read the source, the jump sits in the small badge at the end, and only clicking it navigates.
+ *  The only thing that responds is that badge, which has its own `u-hover-ink` */
 export function EvidenceCard({
   kbId,
   fact,
@@ -21,13 +21,13 @@ export function EvidenceCard({
   const ev = evidence;
   return (
     <div className="rounded-cell bg-surface px-2 py-2 text-small text-ink-2">
-      {/* 原文说的谓词，只在它与事实行上显示的不同时才写出来 */}
+      {/* The predicate the source used, written only when it differs from the one shown on the fact row */}
       {ev.proposed_predicate && ev.proposed_predicate !== fact.predicate_key && (
         <div className="mb-1 text-fine text-ink-2">
           {S.graph.proposedPredicate(ev.proposed_predicate)}
         </div>
       )}
-      {/* 不截断：想看全的唯一办法不是跳去文档页——展开这一档就是为了读 */}
+      {/* Not truncated: jumping to the document page is not the only way to see it all; this level is expanded precisely to be read */}
       <div className="whitespace-pre-wrap italic text-ink">
         {ev.quote ? `“${ev.quote}”` : S.graph.noQuote}
       </div>

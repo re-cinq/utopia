@@ -1,4 +1,4 @@
-//! worker 的闸读的 cgroup v2 数字：工作集 = `memory.current` 减 `inactive_file`。
+//! The cgroup v2 numbers the worker's gate reads: working set = `memory.current` minus `inactive_file`.
 
 use super::parse;
 use utopia_store::jobs::MemoryUse;

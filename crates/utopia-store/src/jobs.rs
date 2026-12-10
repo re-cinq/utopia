@@ -326,10 +326,10 @@ pub async fn enqueue_with_max_attempts_tx(
     Ok(id)
 }
 
-/// 排一份 `extract_document`，返回排着的那份的 id。同一篇文档、同一个提议人已经有一份没动过的
-/// 排着，就并进那一份：`DO UPDATE` 锁住它直到提交，worker 认领时跳过它；它已被认领走，
-/// 唯一索引里就没有它，照常另排一份。唯一索引 `jobs_one_queued_extraction_per_proposal`
-/// 挡着，两处同时排也不会各插一份。
+/// Queues one `extract_document` and returns the id of the queued one. If the same document and the same proposer already have an untouched one
+/// queued, this joins it: `DO UPDATE` locks it until commit, and a worker claim skips it; once it has been claimed,
+/// it is no longer in the unique index and another one is queued as usual. The unique index `jobs_one_queued_extraction_per_proposal`
+/// stands in the way, so two places queueing at once do not each insert one.
 pub async fn enqueue_extraction(pool: &PgPool, payload: serde_json::Value) -> AppResult<i64> {
     let mut tx = pool.begin().await?;
     let id = enqueue_extraction_tx(&mut tx, payload).await?;
@@ -385,8 +385,8 @@ pub async fn enqueue_extractions_tx(
     Ok(ids)
 }
 
-/// 同 [`enqueue_with_max_attempts_tx`]，但 `after` 之后才到期。从插入这一刻
-/// （`clock_timestamp()`）算起：`now()` 是事务开始的时刻，事务长了，提交时延迟已经用掉
+/// Like [`enqueue_with_max_attempts_tx`], but due only after `after`. Counted from the moment of insertion
+/// (`clock_timestamp()`): `now()` is when the transaction started, and in a long transaction the delay would be used up by commit
 pub async fn enqueue_with_max_attempts_after_tx(
     tx: &mut Transaction<'_, Postgres>,
     kind: &str,
@@ -530,8 +530,8 @@ pub async fn requeue_failed(pool: &PgPool, scope: RequeueScope<'_>) -> AppResult
         KB_SCOPE.replace("$KB", "$3"),
         EXTRACTION_ALREADY_COVERED
     );
-    // 这条 UPDATE 取了快照之后一次推送排了同一份抽取，排回去的那份就撞上唯一索引。
-    // 重来一遍：新快照看得见它，那份留在 failed
+    // A push after this UPDATE took its snapshot queued the same extraction, and the one put back hits the unique index.
+    // Go again: the new snapshot sees it, and that one stays failed
     let res = loop {
         match sqlx::query(&sql)
             .bind(scope.kind)
@@ -1028,7 +1028,7 @@ pub async fn prune_done(pool: &PgPool, older_than: Duration) -> AppResult<u64> {
 /// so `worker_concurrency` governs everything else, plus at most two more running at once
 pub const NO_CHAT_LANE: usize = 2;
 
-/// 容器的内存，按编排器的口径：工作集对着它会被杀的上限
+/// The container's memory, as the orchestrator counts it: the working set against the limit at which it gets killed
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct MemoryUse {
     pub working_set_bytes: u64,
@@ -1048,18 +1048,18 @@ pub enum PauseReason {
     Memory(MemoryUse),
 }
 
-/// 少于这么多空闲连接就不再认领：留给 API 与已在跑的任务
+/// Below this many free connections, stop claiming: they are left for the API and jobs already running
 const MIN_FREE_CONNECTIONS: u32 = 2;
-/// 暂停之后，空闲连接回到这么多才恢复：比暂停的线高一格，读数在线上来回时不会一停一起
+/// After a pause, resume only when free connections are back to this many: one above the pause line, so a reading hovering at the line does not stop and start
 const RESUME_FREE_CONNECTIONS: u32 = 3;
-/// 工作集超过上限的这个百分比就不再认领
+/// Stop claiming when the working set is above this percentage of the limit
 const MAX_MEMORY_PERCENT: u128 = 85;
-/// 暂停之后，工作集降到上限的这个百分比以下才恢复
+/// After a pause, resume only when the working set is below this percentage of the limit
 const RESUME_MEMORY_PERCENT: u128 = 80;
 
-/// worker 还能不能再认领一个任务。`paused` 时用恢复的那两条线（更严），不然用暂停的线。
-/// 监听通知的那个连接一直占着池子里的一个，所以要求的空闲数最多是池子大小减一：
-/// 两个连接的池子里有一个空闲就够，不然永远认领不了。不知道内存上限（`None`）就不设内存这一道闸
+/// Whether the worker may claim one more job. When `paused`, the two resume lines apply (stricter), otherwise the pause lines.
+/// The connection listening for notifications always holds one of the pool's, so the free count asked for is at most the pool size minus one:
+/// in a pool of two connections one free is enough, or it could never claim. With the memory limit unknown (`None`) there is no memory gate
 pub fn may_claim(paused: bool, headroom: Headroom) -> Result<(), PauseReason> {
     let (free_needed, memory_percent) = match paused {
         false => (MIN_FREE_CONNECTIONS, MAX_MEMORY_PERCENT),
@@ -1082,7 +1082,7 @@ pub fn may_claim(paused: bool, headroom: Headroom) -> Result<(), PauseReason> {
     }
 }
 
-/// 内存紧张时，手上一个任务都没有的 worker 照样认领一个：内存被别处占着，等下去永远等不到，队列就冻住了
+/// When memory is short, a worker with no job in hand still claims one: the memory is held elsewhere, waiting would never end, and the queue would freeze
 fn pause_for(shortage: Option<PauseReason>, jobs_running: usize) -> Option<PauseReason> {
     match shortage {
         Some(PauseReason::Memory(_)) if jobs_running == 0 => None,
@@ -1090,7 +1090,7 @@ fn pause_for(shortage: Option<PauseReason>, jobs_running: usize) -> Option<Pause
     }
 }
 
-/// 池子还能再给出的连接：空闲的，加上还没开出来的
+/// Connections the pool can still give: the idle ones, plus those not opened yet
 pub fn free_connections(pool: &PgPool) -> u32 {
     pool.options()
         .get_max_connections()
@@ -1283,7 +1283,7 @@ pub async fn run_worker<M, F, Fut, O>(
             },
         )
         .err();
-        // 一次暂停只在开头与结尾各记一行，不是每跳过一次认领就记
+        // A pause logs one line at its start and one at its end, not one for every skipped claim
         match (paused, shortage) {
             (false, Some(PauseReason::Connections { free })) => {
                 tracing::warn!(free, "job claiming paused: too few free database connections")

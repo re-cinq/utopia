@@ -1487,7 +1487,7 @@ async fn a_memory_that_cannot_be_embedded_does_not_hold_back_the_others() -> any
     f.cleanup().await
 }
 
-/// #1514：同一个提议人的两条记忆只排一份抽取；换了提议人，审核记到谁头上不能变，各排各的
+/// #1514: two memories from the same proposer queue only one extraction; with a different proposer, whom the review is credited to must not change, so each queues its own
 #[tokio::test]
 async fn a_memory_extraction_folds_only_for_the_same_proposer() -> anyhow::Result<()> {
     let Some(f) = fixture(FakeEmbed::new(Duration::ZERO)).await? else {

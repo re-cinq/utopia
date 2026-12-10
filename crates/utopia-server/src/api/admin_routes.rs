@@ -48,7 +48,7 @@ pub async fn get_deployment(
     })))
 }
 
-/// worker 认领前的闸此刻看到的数；`memory` 为 null 表示不知道上限，没有内存这一道闸
+/// The numbers the gate before a worker claim sees right now; `memory` null means the limit is unknown, so there is no memory gate
 fn headroom_json(headroom: Headroom) -> serde_json::Value {
     let claiming = match may_claim(false, headroom) {
         Ok(()) => "ok",

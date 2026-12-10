@@ -1814,7 +1814,7 @@ pub async fn search_entities(
         visible = visible(6),
         matches = search_matches_sql(exact, replay, 5),
     );
-    // 子串搜索不复用预备语句：通用计划不看模式，一两个字的片段也会把三元组索引整个走一遍
+    // A substring search does not reuse a prepared statement: a generic plan ignores the pattern, and a fragment of one or two characters would walk the whole trigram index
     let mut nodes_query = sqlx::query_as::<_, GraphNode>(&sql)
         .persistent(exact)
         .bind(kb_id)
@@ -2113,12 +2113,12 @@ pub async fn entity_neighbours(
         .await?)
 }
 
-/// 本体编辑器实例溯源：一页实例里每个实例的前 `limit` 条事实（紧凑行）。
+/// Instance provenance in the ontology editor: the first `limit` facts of each instance on a page of instances (compact rows).
 ///
-/// 口径与实体面板的 [`entity_detail`] 同一套：名字事实不列（`not_a_name`）、
-/// 开放陈述照原文说法显示（`fact_surface_predicate`）、区间按世界轴读。
-/// 一页 12 个实例 × 每人 3 条 = 36 行，一个查询带出；
-/// 证据不在这里，由调用方拿 fact_id 批量走 [`first_live_evidence`]。
+/// The same rules as [`entity_detail`] for the entity panel: name facts are not listed (`not_a_name`),
+/// open statements show the wording of the source (`fact_surface_predicate`), intervals are read on the world axis.
+/// A page of 12 instances × 3 each = 36 rows, brought out by one query;
+/// evidence is not here: the caller takes each fact_id to [`first_live_evidence`] in bulk.
 pub async fn instance_facts(
     pool: &PgPool,
     kb_id: Uuid,
@@ -2175,13 +2175,13 @@ pub async fn instance_facts(
     Ok(rows)
 }
 
-/// 一条关系的实例：以它为谓词的事实页（本体编辑器关系面板实例溯源）。
+/// The instances of one relation: a page of facts with it as predicate (instance provenance in the ontology editor's relation panel).
 ///
-/// 关系（宾语是实体）与属性（宾语是字面值）同表，两者通吃——前者是主语→宾语对，
-/// 后者是主语→值。口径与 [`instance_facts`] 同一套（活断言、世界轴区间、
-/// 排除已被类型化行代表的开放陈述与名字事实），另加一档 `layer` 判断：
-/// 开放陈述（谓词是文档原话）只算"开放谓词"关系；类型化事实（谓词是本体关系）
-/// 才真挂在本体关系下。
+/// Relations (object is an entity) and attributes (object is a literal) share the table and both are served: the former as subject→object pairs,
+/// the latter as subject→value. The same rules as [`instance_facts`] (live assertions, world-axis intervals,
+/// excluding open statements already represented by a typed row and name facts), plus a `layer` check:
+/// open statements (the predicate is the document's own words) count only as "open predicate" relations; typed facts (the predicate is an ontology relation)
+/// really hang under the ontology relation.
 pub async fn facts_by_predicate(
     pool: &PgPool,
     kb_id: Uuid,
@@ -2599,12 +2599,12 @@ pub async fn first_live_evidence(
         .collect())
 }
 
-/// 一批事实各自的第一条有效证据，完整 [`EvidenceView`] 形状（本体编辑器实例溯源用）。
+/// The first live evidence of each of a batch of facts, in the full [`EvidenceView`] shape (for instance provenance in the ontology editor).
 ///
-/// 与单条 [`fact_evidence`] 的投影一致（引文、块、文档、版本、stale、origin），
-/// 但「一条只取第一条」：实例列表一页几十行，每行展开几张卡就够读的，
-/// 全量回放是单条路径的职责。没有活证据的事实不在结果里——与对话引用的
-/// [`first_live_evidence`] 同一收法，UI 对缺失的事实显示「无证据」。
+/// Matches the projection of the single-fact [`fact_evidence`] (quote, chunk, document, version, stale, origin),
+/// but takes only the first per fact: a page of the instance list has dozens of rows, and a few cards per expanded row are enough to read;
+/// the full replay is the single-fact path's job. Facts without live evidence are not in the result: the same rule as
+/// [`first_live_evidence`] for chat citations, and the UI shows "no evidence" for the missing facts.
 pub async fn evidence_for_facts(
     pool: &PgPool,
     kb_id: Uuid,
