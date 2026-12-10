@@ -1,6 +1,8 @@
 # RC-030 · Later lanes keep a slot
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+>
+> *Revised 2026-12-10 by [RC-051](RC-051-a-paused-worker-checks-the-pool-and-a-job-has-a-time-limit.md): the target concurrency the kept slots are counted from is first clamped to what the connection pool can serve (40 of 64 on a pool of 44, so 5 kept slots each).*
 
 ## Context
 

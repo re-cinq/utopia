@@ -269,10 +269,15 @@ async fn main() -> anyhow::Result<()> {
 
     // Task dispatch: new task kinds are registered here
     let worker_state = state.clone();
+    // What the claim loop sees, exported with the pool's counts (RC-051)
+    let worker_gauges = utopia_store::jobs::WorkerGauges::default();
+    if let Some(telemetry) = &telemetry {
+        telemetry::observe_worker(&telemetry.meter(), &pool, &worker_gauges);
+    }
     let job_metrics = telemetry
         .as_ref()
         .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
-    tokio::spawn(utopia_store::jobs::run_worker(
+    tokio::spawn(utopia_store::jobs::run_worker_with(
         pool,
         state.worker_concurrency.clone(),
         memory_use::read,
@@ -307,6 +312,10 @@ async fn main() -> anyhow::Result<()> {
                     },
                 );
             }
+        },
+        utopia_store::jobs::WorkerOptions {
+            gauges: worker_gauges,
+            ..Default::default()
         },
     ));
 

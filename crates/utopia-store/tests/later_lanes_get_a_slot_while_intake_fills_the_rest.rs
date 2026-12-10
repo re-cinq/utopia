@@ -13,7 +13,11 @@ async fn later_lanes_get_a_slot_while_intake_fills_the_rest() -> anyhow::Result<
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let pool = sqlx::PgPool::connect(&url).await?;
+    // A pool with room for eight regular slots, the no-chat lane and the connections kept free: the worker clamps its slots to the pool (RC-051)
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&url)
+        .await?;
     // lanes 1 and 2 each take the slot kept for them, and lane 0 the rest. Only this test's tasks are claimed: they are the oldest in every
     // lane they are in, and every claim holds its slot, so the worker stops before it reaches anyone else's (the case of an empty lane 1,
     // which would reach them, is in `jobs_claim_tests`)
