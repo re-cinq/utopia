@@ -1621,3 +1621,96 @@ async fn a_base_with_no_properties_queues_propose_ontology_once_twenty_signature
     f.cleanup().await?;
     run
 }
+
+/// One judgment binds at most `BIND_AT_ONCE_LIMIT` statements (RC-052). The aligner's two agreeing votes are kept and the
+/// signature goes to a person; a person who binds it is told why it cannot be bound; one that already stands bound the
+/// same way may be judged again, since that projects nothing new.
+#[tokio::test]
+async fn a_signature_too_large_to_bind_at_once_is_left_to_a_person_who_is_told_why(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let grow = "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
+                    SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
+                      FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
+                           generate_series(1, $2)";
+        sqlx::query(grow)
+            .bind(f.kb)
+            .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+            .execute(&f.pool)
+            .await?;
+        f.script(bound());
+        f.run().await?;
+        let b = f.binding().await?;
+        assert_eq!(b.status, "undecided");
+        assert_eq!(b.decided_by, "agent");
+        assert_eq!(f.reason().await?.as_deref(), Some("too_many_statements"));
+        let (first, statements): (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT votes->'first'->>'property', (votes->>'statements')::bigint
+               FROM phrase_bindings WHERE kb_id=$1",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(
+            first.as_deref(),
+            Some("based_in"),
+            "the votes stay for the person"
+        );
+        assert_eq!(statements, Some(phrase_bindings::BIND_AT_ONCE_LIMIT + 1));
+        assert_eq!(f.typed().await?, 0);
+
+        // Recorded with its fingerprint: an unchanged base does not ask the model again
+        let asked = f.requests().len();
+        f.run().await?;
+        assert_eq!(f.requests().len(), asked);
+
+        let person = |votes| Decision {
+            relation_type_id: Some(f.based_in),
+            direction: Some("forward"),
+            status: "bound",
+            votes,
+            decided_by: "person",
+            basis: None,
+            marks: None,
+            marks_asked: false,
+        };
+        let votes = json!({ "person": { "property": "based_in", "direction": "forward" } });
+        let sig = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
+        let refused = phrase_bindings::decide(&f.pool, f.kb, &sig, person(&votes)).await;
+        let Err(utopia_core::AppError::Validation(why)) = refused else {
+            anyhow::bail!(
+                "a person bound {} statements at once: {refused:?}",
+                sig.count
+            );
+        };
+        assert!(why.contains("100001 statements"), "{why}");
+        assert_eq!(f.binding().await?.status, "undecided");
+
+        // Bound while it was small, then grown past the limit: judging it the same way again is allowed
+        sqlx::query(
+            "DELETE FROM facts WHERE kb_id=$1 AND layer='open'
+               AND id <> (SELECT min(id::text)::uuid FROM facts WHERE kb_id=$1 AND layer='open')",
+        )
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+        let small = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
+        assert!(phrase_bindings::decide(&f.pool, f.kb, &small, person(&votes)).await?);
+        sqlx::query(grow)
+            .bind(f.kb)
+            .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+            .execute(&f.pool)
+            .await?;
+        let grown = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
+        assert_eq!(grown.count, phrase_bindings::BIND_AT_ONCE_LIMIT + 1);
+        assert!(phrase_bindings::decide(&f.pool, f.kb, &grown, person(&votes)).await?);
+        assert_eq!(f.binding().await?.status, "bound");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

@@ -315,6 +315,33 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     .await?)
 }
 
+/// The most statements one judgment may bind at once.
+///
+/// Binding a signature queues a recompute that projects every statement under it, one statement at a time, in one
+/// transaction. On the internal cluster the aligner bound a signature of three million statements in a single judgment
+/// (2026-12-09): the recompute loaded them all, the worker stopped claiming for memory, and no recompute of that base
+/// finished again, because every restart lost the whole transaction. The projection writes about fifty statements a
+/// second there, so this limit keeps one judgment's share of a recompute near half an hour. A signature above it is
+/// left to a person, and a person is told why it cannot be bound yet.
+pub const BIND_AT_ONCE_LIMIT: i64 = 100_000;
+
+/// Whether binding `sig` to this property and direction would project more than [`BIND_AT_ONCE_LIMIT`] statements at once.
+/// A signature that already stands bound the same way projects nothing new, however many statements it has grown to,
+/// so judging it again the same way is always allowed.
+pub fn binds_too_many(
+    sig: &PhraseSignature,
+    standing: Option<&Binding>,
+    relation_type_id: Uuid,
+    direction: &str,
+) -> bool {
+    sig.count > BIND_AT_ONCE_LIMIT
+        && !standing.is_some_and(|b| {
+            b.status == "bound"
+                && b.relation_type_id == Some(relation_type_id)
+                && b.direction.as_deref() == Some(direction)
+        })
+}
+
 /// What a judgment writes.
 pub struct Decision<'a> {
     pub relation_type_id: Option<Uuid>,
@@ -450,6 +477,40 @@ pub async fn decide_on(
     d: Decision<'_>,
 ) -> AppResult<bool> {
     let phrase = validate_decision(sig, &d)?;
+    // The last line for every decider, a person included: the aligner and the ontology step aside before they get here
+    // (`binds_too_many`), so what reaches this is a person's click or a path added later.
+    if let (Some(relation_type_id), Some(direction)) = (d.relation_type_id, d.direction) {
+        if sig.count > BIND_AT_ONCE_LIMIT {
+            let stands: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM phrase_bindings
+                                 WHERE kb_id = $1 AND phrase = $2
+                                   AND subject_type_id IS NOT DISTINCT FROM $3
+                                   AND object_type_id IS NOT DISTINCT FROM $4
+                                   AND object_is_value = $5 AND status = 'bound'
+                                   AND relation_type_id = $6 AND direction = $7)",
+            )
+            .bind(kb_id)
+            .bind(&phrase)
+            .bind(sig.subject_type_id)
+            .bind(if sig.object_is_value {
+                None
+            } else {
+                sig.object_type_id
+            })
+            .bind(sig.object_is_value)
+            .bind(relation_type_id)
+            .bind(direction)
+            .fetch_one(&mut *connection)
+            .await?;
+            if !stands {
+                return Err(AppError::Validation(format!(
+                    "this signature has {} statements; binding more than {BIND_AT_ONCE_LIMIT} at once is not supported, \
+                     because their projection runs as one transaction",
+                    sig.count
+                )));
+            }
+        }
+    }
     let res = sqlx::query(
         "INSERT INTO phrase_bindings
              (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,

@@ -519,3 +519,51 @@ async fn a_signature_the_ontology_cannot_bind_is_not_undecided() -> anyhow::Resu
     );
     rig.cleanup().await
 }
+
+/// The ontology binds a declared relation without a model, but not more statements than one judgment may bind at once
+/// (RC-052): such a signature gets no row from it, and the aligner records it for a person.
+#[tokio::test]
+async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyhow::Result<()> {
+    let Some(rig) = Rig::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let doc = rig
+            .push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
+            .await?;
+        // Start over from an unjudged signature that has grown past the limit
+        sqlx::query("DELETE FROM phrase_bindings WHERE kb_id=$1")
+            .bind(rig.kb)
+            .execute(&rig.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
+             SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', s.phrase
+               FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
+                    generate_series(1, $2)",
+        )
+        .bind(rig.kb)
+        .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+        .execute(&rig.pool)
+        .await?;
+        assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 0);
+        assert!(rig.bindings().await?.is_empty());
+
+        // At the limit it binds as before
+        sqlx::query(
+            "DELETE FROM facts WHERE id = (SELECT id FROM facts WHERE kb_id=$1 AND layer='open'
+                                            AND id NOT IN (SELECT fact_id FROM fact_evidence) LIMIT 1)",
+        )
+        .bind(rig.kb)
+        .execute(&rig.pool)
+        .await?;
+        assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 1);
+        let bound = rig.bindings().await?;
+        assert_eq!(bound[0].status, "bound");
+        assert_eq!(bound[0].decided_by, "ontology");
+        anyhow::Ok(())
+    }
+    .await;
+    rig.cleanup().await?;
+    run
+}
