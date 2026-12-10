@@ -206,12 +206,12 @@ jobs:
             echo "Expected temp_file_limit to be 4GB, got ${limit:-<missing>}"
             exit 1
           fi
-      - name: The internal cluster gives Utopia a pool of 44 database connections
+      - name: The internal cluster gives Utopia a pool of 64 database connections
         run: |
           got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
             --show-only templates/deployment.yaml | ruby -ryaml -e 'd = YAML.load_stream(STDIN.read).find { |x| x && x["kind"] == "Deployment" }; e = d.dig("spec", "template", "spec", "containers", 0, "env"); puts e.find { |v| v["name"] == "UTOPIA_DB_MAX_CONNECTIONS" }&.dig("value")')
-          if [ "$got" != "44" ]; then
-            echo "Expected UTOPIA_DB_MAX_CONNECTIONS to be 44, got ${got:-<missing>}"
+          if [ "$got" != "64" ]; then
+            echo "Expected UTOPIA_DB_MAX_CONNECTIONS to be 64, got ${got:-<missing>}"
             exit 1
           fi
       - name: The chart's database defaults limit WAL growth and temporary files
