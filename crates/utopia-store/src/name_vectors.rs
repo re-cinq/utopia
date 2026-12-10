@@ -25,19 +25,16 @@ pub const TOP_K: usize = 8;
 /// a cosine around 0.4 — so this threshold sits above the profile's `SIM_ATTACH`. Likewise a provisional value to be measured
 pub const SIM_FLOOR: f32 = 0.60;
 
-/// Name fact `$fact` has identity-source evidence (0071 decisions 4, 5): such a name stores no vector.
-/// `$kb` is the KB the fact lives in: the evidence document and the fact must be in the same KB (the (kb_id, document_id) foreign key of 0070),
-/// so search only within this KB; without it the anti-join spreads over every KB's identity evidence (the internal cluster: 64 names took 143 seconds, 9.3 million buffers)
+/// 名字事实 `$fact` 有身份来源的证据（0071 决定 4、5）。写下证据时由触发器记进
+/// `identity_names`（0129），读的一头只认那张表；这里只在证据被收回时核对还有没有
 macro_rules! has_identity_evidence {
-    ($fact:literal, $kb:literal) => {
+    ($fact:literal) => {
         concat!(
             "EXISTS (SELECT 1 FROM fact_evidence fe
                        JOIN documents d ON d.id = fe.document_id
                        JOIN sources s ON s.id = d.source_id
                       WHERE fe.fact_id = ",
             $fact,
-            " AND d.kb_id = ",
-            $kb,
             " AND s.kind = 'statements' AND s.config->>'names' = 'identity')"
         )
     };
@@ -48,9 +45,9 @@ macro_rules! has_identity_evidence {
 /// `ORDER BY ... LIMIT` does no sort. Written as a JOIN, the planner walks the whole KB in id order along `facts_kb_id_key`,
 /// and the predicate can only filter row by row (#1296: on a KB with 200,000 facts it read 200,000 rows; this reads 20,000)
 ///
-/// A name with identity-source evidence is not backfilled with a vector, even if prose mentions it (0071 decisions 4, 5)
-const PENDING_SQL: &str = concat!(
-    "SELECT f.id, f.subject_id, f.object_value->>'value'
+/// 有身份来源证据的名字不补向量，哪怕散文也提到它（0071 决定 4、5）：`identity_names` 里有它
+/// 就跳过，主键反连接，不再逐条算证据（#1472）
+const PENDING_SQL: &str = "SELECT f.id, f.subject_id, f.object_value->>'value'
        FROM facts f
        LEFT JOIN name_vectors v ON v.fact_id = f.id
       WHERE f.kb_id = $1
@@ -58,15 +55,12 @@ const PENDING_SQL: &str = concat!(
                                WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $2)
         AND f.invalidated_at IS NULL AND f.object_value IS NOT NULL
         AND v.fact_id IS NULL
-        AND NOT ",
-    has_identity_evidence!("f.id", "f.kb_id"),
-    "
+        AND NOT EXISTS (SELECT 1 FROM identity_names m WHERE m.fact_id = f.id)
       ORDER BY f.id
-      LIMIT $3"
-);
+      LIMIT $3";
 
 /// Name facts with no vector yet: the current ones, on `known_as`, with no entry in `name_vectors`, and
-/// without identity-source evidence.
+/// 不是身份名的。
 /// Taken in write order (`facts.id` is a uuid v7, so ordering by it is ordering by write time; this table has no created_at —
 /// found by running end to end: ordering by a column that does not exist made backfill fail silently on every document), one batch at a time
 pub async fn pending(
@@ -83,80 +77,23 @@ pub async fn pending(
     Ok(rows)
 }
 
-/// [`PENDING_SQL`] for the backfill job, which also writes down what it skips (RC-017).
-///
-/// A name with identity evidence goes into `name_vector_skips` with the evidence row that showed it
-/// (the witness). A later batch passes the name over while the witness stands, three key lookups,
-/// instead of reading its whole evidence again; when the witness is gone the name is a candidate
-/// again and is checked in full. The evidence is checked in the select list, a lookup by the name's
-/// key and not an anti-join over every identity document of the base.
-const NEXT_BATCH_SQL: &str = "WITH candidates AS MATERIALIZED (
-         SELECT f.id, f.kb_id, f.subject_id, f.object_value->>'value' AS name
-           FROM facts f
-           LEFT JOIN name_vectors v ON v.fact_id = f.id
-          WHERE f.kb_id = $1
-            AND f.predicate_id = (SELECT nr.id FROM relation_types nr
-                                   WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $2)
-            AND f.invalidated_at IS NULL AND f.object_value IS NOT NULL
-            AND v.fact_id IS NULL
-            AND NOT EXISTS (SELECT 1 FROM name_vector_skips k
-                              JOIN fact_evidence fe ON fe.fact_id = k.fact_id AND fe.chunk_id = k.chunk_id
-                              JOIN documents d ON d.id = fe.document_id
-                              JOIN sources s ON s.id = d.source_id
-                             WHERE k.fact_id = f.id AND d.kb_id = f.kb_id
-                               AND s.kind = 'statements' AND s.config->>'names' = 'identity')
-          ORDER BY f.id
-          LIMIT $3
-     ),
-     checked AS MATERIALIZED (
-         SELECT c.id, c.kb_id, c.subject_id, c.name,
-                (SELECT fe.chunk_id FROM fact_evidence fe
-                   JOIN documents d ON d.id = fe.document_id
-                   JOIN sources s ON s.id = d.source_id
-                  WHERE fe.fact_id = c.id AND d.kb_id = c.kb_id
-                    AND s.kind = 'statements' AND s.config->>'names' = 'identity'
-                  LIMIT 1) AS witness
-           FROM candidates c
-     ),
-     skipped AS (
-         INSERT INTO name_vector_skips (fact_id, kb_id, chunk_id)
-         SELECT id, kb_id, witness FROM checked WHERE witness IS NOT NULL
-         ON CONFLICT (fact_id) DO UPDATE SET chunk_id = EXCLUDED.chunk_id, created_at = now()
-     )
-     SELECT id, subject_id, name, witness IS NOT NULL FROM checked ORDER BY id";
-
-/// One batch of the backfill job: the names to embed, and how many it found with identity evidence
-/// and wrote down as skipped.
-#[derive(Debug, Default)]
-pub struct Batch {
-    pub names: Vec<(Uuid, Uuid, String)>,
-    pub skipped: usize,
-}
-
-/// The next `limit` names of the base that have neither a vector nor a standing skip row, in write
-/// order. The ones with identity evidence are recorded as skipped in the same statement (RC-017); the
-/// others come back to be embedded.
-pub async fn next_batch(pool: &PgPool, kb_id: Uuid, limit: i64) -> AppResult<Batch> {
-    let rows: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(NEXT_BATCH_SQL)
-        .bind(kb_id)
-        .bind(crate::names::KNOWN_AS)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?;
-    let mut batch = Batch::default();
-    for (fact_id, entity_id, name, identity) in rows {
-        if identity {
-            batch.skipped += 1;
-        } else {
-            batch.names.push((fact_id, entity_id, name));
-        }
-    }
-    Ok(batch)
-}
-
 const DROP_FOR_SOURCE_SQL: &str = "DELETE FROM name_vectors v
           USING fact_evidence fe JOIN documents d ON d.id = fe.document_id
           WHERE fe.fact_id = v.fact_id AND d.source_id = $1";
+
+const MARK_FOR_SOURCE_SQL: &str = "INSERT INTO identity_names (fact_id)
+          SELECT DISTINCT fe.fact_id FROM fact_evidence fe
+            JOIN documents d ON d.id = fe.document_id
+            JOIN facts f ON f.id = fe.fact_id
+            JOIN relation_types r ON r.id = f.predicate_id AND r.builtin AND r.key = $2
+           WHERE d.source_id = $1
+          ON CONFLICT DO NOTHING";
+
+const CLEAR_FOR_SOURCE_SQL: &str = concat!(
+    "DELETE FROM identity_names m USING fact_evidence fe JOIN documents d ON d.id = fe.document_id
+      WHERE fe.fact_id = m.fact_id AND d.source_id = $1 AND NOT ",
+    has_identity_evidence!("m.fact_id")
+);
 
 /// Runs once per extracted identity document, so it looks up the document's few thousand evidence facts by the primary key instead of joining:
 /// as a join the planner hashes the whole `name_vectors` table for every document (internal cluster, 199k vectors: 395 ms against 4 ms for the same rows).
@@ -165,15 +102,63 @@ const DROP_FOR_DOCUMENT_SQL: &str = "DELETE FROM name_vectors v
           WHERE v.fact_id = ANY (ARRAY(SELECT DISTINCT fe.fact_id FROM fact_evidence fe
                                         WHERE fe.document_id = $1))";
 
-/// The source has just enabled identity names (0071 decision 6): delete name vectors that have document evidence for it, in the same transaction as the config change
+/// 等这个来源上正在写身份名证据的事务提交，并挡住之后的，直到改开关的事务提交：与 0129 触发器
+/// 取的共享锁是同一把。只有翻转身份名开关时取，改名、改别的配置不等物化
+async fn lock_source_marks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('identity_names:' || $1::text, 0))")
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// 来源刚开了身份名（0071 决定 6）：有它文档证据的名字记为身份名，向量删掉，与改配置同一个事务
 pub async fn drop_for_source(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     source_id: Uuid,
 ) -> AppResult<()> {
+    lock_source_marks(tx, source_id).await?;
+    sqlx::query(MARK_FOR_SOURCE_SQL)
+        .bind(source_id)
+        .bind(crate::names::KNOWN_AS)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(DROP_FOR_SOURCE_SQL)
         .bind(source_id)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// 来源刚关了身份名（0071 决定 6）：有它文档证据、别的身份来源也没有证据的名字不再是身份名，
+/// 重新等着补向量。在改了配置的那个事务里调
+pub async fn clear_for_source(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+) -> AppResult<()> {
+    lock_source_marks(tx, source_id).await?;
+    sqlx::query(CLEAR_FOR_SOURCE_SQL)
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// 证据被收回（撤回合并，#1426）：这些名字要是没有身份证据了，就不再是身份名
+pub async fn clear_without_identity_evidence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    facts: &[Uuid],
+) -> AppResult<()> {
+    sqlx::query(concat!(
+        "DELETE FROM identity_names m WHERE m.fact_id = ANY($1) AND NOT ",
+        has_identity_evidence!("m.fact_id")
+    ))
+    .bind(facts)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -186,7 +171,8 @@ pub async fn drop_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<()
     Ok(())
 }
 
-/// A merge copied duplicate names' evidence onto the surviving name (#1426): where that gave it identity evidence, delete the vector
+/// 合并把重复名字的证据抄到了存活的名字上（#1426）：抄过去的证据若是身份证据，触发器已记下
+/// 这个名字，这里删它的向量
 pub async fn drop_with_identity_evidence(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     facts: &[Uuid],
@@ -194,10 +180,10 @@ pub async fn drop_with_identity_evidence(
     if facts.is_empty() {
         return Ok(());
     }
-    sqlx::query(concat!(
-        "DELETE FROM name_vectors v WHERE v.fact_id = ANY($1) AND ",
-        has_identity_evidence!("v.fact_id", "v.kb_id")
-    ))
+    sqlx::query(
+        "DELETE FROM name_vectors v USING identity_names m
+          WHERE v.fact_id = ANY($1) AND m.fact_id = v.fact_id",
+    )
     .bind(facts)
     .execute(&mut **tx)
     .await?;
@@ -206,7 +192,7 @@ pub async fn drop_with_identity_evidence(
 
 /// Writes a batch of name vectors: `(fact_id, entity_id, embedding)`. Rewriting the same fact overwrites (after a model change it is
 /// recomputed). The first time a vector of this dimension is written, the index should kick in (0035).
-/// Re-check the identity evidence at write time: if backfill was midway when the source enabled identity names, or identity documents finished extraction and a deletion round ran,
+/// 写的时候再查一次：补向量算到一半，来源开了身份名或身份文档抽完删过一轮，
 /// this must not write it back
 pub async fn set(pool: &PgPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -> AppResult<()> {
     if items.is_empty() {
@@ -214,12 +200,12 @@ pub async fn set(pool: &PgPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -
     }
     let mut tx = pool.begin().await?;
     for (fact_id, entity_id, emb) in items {
-        sqlx::query(concat!(
+        sqlx::query(
             "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-                 SELECT $1::uuid, $2::uuid, $3::uuid, $4::vector WHERE NOT ",
-            has_identity_evidence!("$1", "$2"),
-            " ON CONFLICT (fact_id) DO UPDATE SET embedding = EXCLUDED.embedding"
-        ))
+                 SELECT $1::uuid, $2::uuid, $3::uuid, $4::vector
+                  WHERE NOT EXISTS (SELECT 1 FROM identity_names m WHERE m.fact_id = $1)
+                 ON CONFLICT (fact_id) DO UPDATE SET embedding = EXCLUDED.embedding",
+        )
         .bind(fact_id)
         .bind(kb_id)
         .bind(entity_id)

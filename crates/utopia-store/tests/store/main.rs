@@ -35,6 +35,10 @@
 //! - `an_inference_run_leaves_the_runtime_free`: its runs take the process's one inference permit (RC-041), which a run of any other
 //!   test here would hold, so a run it starts could wait instead of being the one it measures or drops.
 //! - `a_worker_pauses_claiming_while_memory_is_short`, `an_idle_worker_claims_one_job_while_memory_is_short`, `the_reserved_lane_pauses_while_memory_is_short`: as above, with the headroom gate's memory reader driven by the test.
+//! - `a_document_waits_for_one_queued_extraction`: runs migration 0128 verbatim; it deletes the duplicate extractions queued across the whole DB,
+//!   without filtering by kb, and would delete extractions another test has queued; it also has to drop the unique index it built before duplicates can be queued.
+//! - `the_worker_reports_the_outcome_it_persists`: likewise starts a real `run_worker`, and likewise claims any queued job in the DB, erroring on
+//!   ones that are not its own; the panic and the expired deferral window share one test so they do not race for jobs.
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.
 mod a_batch_decides_like_a_person;

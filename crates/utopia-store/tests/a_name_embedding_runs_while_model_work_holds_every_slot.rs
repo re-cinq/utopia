@@ -40,6 +40,7 @@ async fn a_name_embedding_runs_while_model_work_holds_every_slot() -> anyhow::Re
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let queue = |kind: &'static str| {
         sqlx::query("INSERT INTO jobs (kind, payload, run_at) VALUES ($1, $2, now() - interval '100 years')")
