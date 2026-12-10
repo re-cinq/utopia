@@ -270,12 +270,11 @@ const FADE_MS = 320;
 export function canvasOverlay(query: {
   isPending: boolean;
   isLoadingError: boolean;
-  isSuccess: boolean;
   nodeCount: number;
 }): "loading" | "failed" | "empty" | null {
   if (query.isPending) return "loading";
   if (query.isLoadingError) return "failed";
-  if (query.isSuccess && query.nodeCount === 0) return "empty";
+  if (query.nodeCount === 0) return "empty";
   return null;
 }
 
@@ -1393,7 +1392,6 @@ export function Graph() {
   const overlay = canvasOverlay({
     isPending: data.isPending,
     isLoadingError: data.isLoadingError,
-    isSuccess: data.isSuccess,
     nodeCount,
   });
   const edgeCount = data.data?.edges.length ?? 0;

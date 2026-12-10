@@ -343,4 +343,37 @@ describe("canvasOverlay", () => {
     const result = observer.getCurrentResult();
     expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("failed");
   });
+
+  it("returns loading when the first load has not answered yet", () => {
+    const client = new QueryClient();
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, enabled: false });
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("loading");
+  });
+
+  it("returns empty when the load succeeded with 0 nodes", async () => {
+    const client = new QueryClient();
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: () => Promise.resolve({ nodes: [] }) });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("empty");
+  });
+
+  it("returns no overlay when the load succeeded with 12 nodes", async () => {
+    const client = new QueryClient();
+    const nodes = new Array(12).fill(null);
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: () => Promise.resolve({ nodes }) });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 12 })).toBe(null);
+  });
+
+  it("returns empty when a refetch failed over a graph that had 0 nodes", async () => {
+    const client = new QueryClient();
+    client.setQueryData(key, { nodes: [] });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, retry: false, staleTime: 0 });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("empty");
+  });
 });
