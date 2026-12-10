@@ -16,6 +16,7 @@ struct Model {
     replies: Arc<Mutex<Vec<Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     embeds: Arc<AtomicUsize>,
+    reply_gate: Arc<tokio::sync::Semaphore>,
 }
 /// The embedding endpoint only counts calls: adoption should not call it in the request
 async fn embed(State(m): State<Model>) -> Json<Value> {
@@ -24,6 +25,7 @@ async fn embed(State(m): State<Model>) -> Json<Value> {
 }
 async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> impl IntoResponse {
     m.requests.lock().unwrap().push(body);
+    let _permit = m.reply_gate.acquire().await.unwrap();
     let text = {
         let mut replies = m.replies.lock().unwrap();
         if replies.is_empty() {
@@ -100,6 +102,7 @@ impl Fx {
             replies: Arc::new(Mutex::new(replies)),
             requests: Arc::new(Mutex::new(Vec::new())),
             embeds: Arc::new(AtomicUsize::new(0)),
+            reply_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
@@ -352,6 +355,8 @@ async fn ontology_word_backlog_continues_in_bounded_rounds() -> anyhow::Result<(
     });
     replies[0] = new_class.clone();
     replies[calls] = new_class;
+    replies[calls]["p"][0]["definition"] = json!("later definition");
+    replies[calls]["p"][0]["parents"] = json!(["place"]);
     let Some(f) = Fx::new(replies).await? else {
         return Ok(());
     };
@@ -393,6 +398,66 @@ async fn a_failed_ontology_round_uses_the_job_retry_budget() -> anyhow::Result<(
     assert_eq!(f.requests().await, 10);
     assert!(f.queued().await?.is_empty());
     assert!(agent_reviews::list(&f.pool, f.kb).await?.is_empty());
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_partial_final_round_notifies_before_retrying_its_failed_batch() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![
+        json!({"p":[], "existing":[{"key":"place","k":[0]}]}),
+        json!("invalid response"),
+        json!({"p":[],"existing":[]}),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    f.seed_question().await?;
+    f.seed_review_words(7).await?;
+    let mut events = f.state.events.subscribe();
+    assert!(propose(&f.state, f.kb).await.is_err());
+    let event = events.try_recv()?;
+    assert_eq!(
+        (event.kb_id, event.kind),
+        (Some(f.kb), "ontology_proposals")
+    );
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 6);
+    propose(&f.state, f.kb).await?;
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 7);
+    assert_eq!(f.requests().await, 3);
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn cancelling_an_ontology_round_returns_its_lock() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({"p":[],"existing":[]})]).await? else {
+        return Ok(());
+    };
+    f.decide_none().await?;
+    f.seed_question().await?;
+    // Hold a separate connection so the proof cannot re-enter its own advisory lock.
+    let mut observer = f.pool.begin().await?;
+    let hold = f.model.reply_gate.acquire().await?;
+    let kb = f.kb;
+    let state = f.state.clone();
+    let task = tokio::spawn(async move { propose(&state, kb).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.requests().await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *observer)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('propose_ontology'), hashtext($1))")
+        .bind(kb.to_string())
+        .execute(&mut *observer)
+        .await?;
+    observer.rollback().await?;
+    drop(hold);
     f.cleanup().await
 }
 

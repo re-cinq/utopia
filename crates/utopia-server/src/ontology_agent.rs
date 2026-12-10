@@ -42,7 +42,7 @@ const GLOSSARY_NEAREST_ANYWAY: usize = 5;
 pub(crate) const SIGNATURES_PER_CALL: usize = 12;
 /// Each batch carries at most this many category words
 pub(crate) const KIND_WORDS_PER_CALL: usize = 6;
-/// Ask at most this many shapes per round, most statements first; the rest wait for the next round. Even clicking once in the UI spends only this much
+/// Ask at most this many shapes per job, most statements first. A committed continuation handles the rest.
 pub(crate) const SIGNATURES_PER_ROUND: usize = 120;
 const CALLS_PER_ROUND: usize = SIGNATURES_PER_ROUND.div_ceil(SIGNATURES_PER_CALL);
 const WORDS_PER_ROUND: usize = CALLS_PER_ROUND * KIND_WORDS_PER_CALL;
@@ -83,6 +83,9 @@ pub async fn propose_with(
     let client = llm_util::chat_client(&settings)
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose ontology"))?;
     let mut guard = pool.acquire().await?;
+    // A cancelled task must not return a session that still owns this lock to the pool.
+    // Close the dedicated connection even if cancellation lands during acquisition.
+    guard.close_on_drop();
     let locked: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_lock(hashtext('propose_ontology'), hashtext($1))",
     )
@@ -97,10 +100,7 @@ pub async fn propose_with(
         );
     }
     let result = propose_locked(state, &kb, &settings, &client, full_glossary).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('propose_ontology'), hashtext($1))")
-        .bind(kb_id.to_string())
-        .execute(&mut *guard)
-        .await;
+    guard.close().await?;
     result
 }
 
@@ -776,14 +776,14 @@ async fn propose_locked(
         utopia_store::jobs::enqueue_unless_queued_tx(&mut tx, "propose_ontology", payload).await?;
     }
     tx.commit().await?;
-    // A round that made no progress uses the job's normal bounded retry budget.
-    // Creating a fresh continuation here could repeat the same failed calls forever.
-    if failed > 0 && (!more || reviews.is_empty()) {
-        anyhow::bail!("{failed} of {calls} ontology proposal batches failed");
+    if !items.is_empty() {
+        state.emit_ontology_proposals(kb_id);
     }
     tracing::info!(%kb_id, proposals = items.len(), failed, malformed, skipped_existing, calls, glossary = if full_glossary { "full" } else { "trimmed" }, "本体代理结束");
-    if !items.is_empty() {
-        state.emit_pending(kb_id);
+    // A round with no progress and a partial final round use the normal retry budget.
+    // Successful reviews committed above won't be offered on the retry.
+    if failed > 0 && (!more || reviews.is_empty()) {
+        anyhow::bail!("{failed} of {calls} ontology proposal batches failed");
     }
     Ok(())
 }
@@ -917,6 +917,11 @@ fn merge_previous_proposal(
         if !it.serves.contains(id) {
             it.serves.push(*id);
         }
+    }
+    // A key proposed twice within one round keeps its first definition. Splitting
+    // a large round must keep that definition and its type constraints as well.
+    if it.section != "map_to" {
+        it.payload = prev.payload.clone();
     }
     it.payload["forms"] = json!(forms);
     it.payload["kind_words"] = json!(words);

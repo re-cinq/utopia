@@ -90,6 +90,7 @@ export function useKbEvents(kbId: string | undefined) {
         review: () => push(["review", kbId], ["mappings", kbId], ["ontologyRegressions", kbId]),
         // A sentence extracted a fact awaiting a person's nod (0015): the confirmation card in the chat grows along with it
         pending: () => push(["pending", kbId], ["review", kbId]),
+        ontology_proposals: () => push(["storedProposals", kbId]),
         source: () => push(["sources", kbId], ["documents", kbId]),
         // Alerts come in on this stream (#1028): a page with a base open no longer opens a separate alerts stream
         alert: () => push(["alerts"]),

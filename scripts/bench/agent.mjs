@@ -72,8 +72,10 @@ async function arm(name) {
     if (st !== "queued" && st !== "running") { if (st !== "done") log(`job ended as ${st}`); break; }
   }
   const text = logWindow(from);
-  const started = /本体代理开始 .*shapes=(\d+) kind_words=(\d+) questions=(\d+) calls=(\d+)/.exec(text);
-  const ended = /本体代理结束 .*proposals=(\d+) failed=(\d+) malformed=(\d+) skipped_existing=(\d+)/.exec(text);
+  const roundLogs = text.split("\n").filter((line) => line.includes(`kb_id=${KB}`)).join("\n");
+  const starts = [...roundLogs.matchAll(/本体代理开始 .*shapes=(\d+) kind_words=(\d+) questions=(\d+) calls=(\d+)/g)];
+  const ends = [...roundLogs.matchAll(/本体代理结束 .*proposals=(\d+) failed=(\d+) malformed=(\d+) skipped_existing=(\d+)/g)];
+  const sumField = (matches, field) => matches.reduce((n, m) => n + Number(m[field]), 0);
   // 坏项各是为什么坏的（按原因归并，键去掉）
   const why = {};
   for (const m of text.matchAll(/本体代理：坏项 .*why=(.*)$/gm)) {
@@ -132,8 +134,8 @@ async function arm(name) {
   }
   return {
     arm: name, seconds: Math.round((Date.now() - t0) / 1000),
-    offered: started ? { shapes: +started[1], kind_words: +started[2], questions: +started[3], calls: +started[4] } : null,
-    run: ended ? { proposals_and_maps: +ended[1], failed_batches: +ended[2], malformed_items: +ended[3], proposed_existing_key: +ended[4] } : null,
+    offered: starts.length ? { shapes: sumField(starts, 1), kind_words: sumField(starts, 2), questions: +starts[0][3], calls: sumField(starts, 4) } : null,
+    run: ends.length ? { proposals_and_maps: rows.length, failed_batches: sumField(ends, 2), malformed_items: sumField(ends, 3), proposed_existing_key: sumField(ends, 4) } : null,
     tokens: { calls: usage.length, prompt, completion, total: prompt + completion, prompt_per_call: usage.length ? Math.round(prompt / usage.length) : 0 },
     malformed_reasons: why,
     proposals: proposals.length, map_to: maps.length, map_to_shapes: shapes.length, reviews, duplicates: dup, existing: exist,
