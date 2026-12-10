@@ -728,7 +728,13 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             // A copy-only continuation: the copy for the base without a recompute (RC-045)
             if utopia_store::materialize::is_provenance_only(&job.payload) {
                 let copy = utopia_store::materialize::copy_provenance_job(&st.pool, kb_id).await;
-                return provenance_follow_up(&st.pool, kb_id, copy).await;
+                return utopia_store::materialize::follow_up_job(
+                    &st.pool,
+                    kb_id,
+                    copy,
+                    utopia_store::materialize::JobRun::CopyOnly,
+                )
+                .await;
             }
             // The run after one that stopped at its limit takes the statements it left, without the cleanup (RC-054)
             let recompute = if utopia_store::materialize::is_rest_only(&job.payload) {
@@ -768,7 +774,13 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     // The queue card shows status by binding; only once the recompute is done is this decision "landed"
                     st.emit_review(kb_id);
                     // The recompute committed and was reported above; what the copy for the rest of the base left decides what follows (RC-019, RC-045)
-                    provenance_follow_up(&st.pool, kb_id, typed.provenance).await
+                    utopia_store::materialize::follow_up_job(
+                        &st.pool,
+                        kb_id,
+                        typed.provenance,
+                        utopia_store::materialize::JobRun::Recompute,
+                    )
+                    .await
                 }
                 None => Err(utopia_store::materialize::busy_error()),
             }
@@ -1000,26 +1012,4 @@ fn secret_key_file(data_dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
         path.display()
     );
     Ok(key)
-}
-
-/// What a `materialize_typed` job does once the copy for the rest of its base stopped: the
-/// decision is [`utopia_store::materialize::job_follow_up`] (RC-019, RC-045).
-async fn provenance_follow_up(
-    pool: &sqlx::PgPool,
-    kb_id: Uuid,
-    copy: utopia_store::materialize::ProvenanceCopy,
-) -> anyhow::Result<()> {
-    use utopia_store::materialize::CopyFollowUp;
-    match utopia_store::materialize::job_follow_up(copy) {
-        CopyFollowUp::End => Ok(()),
-        CopyFollowUp::QueueContinuation => {
-            utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
-            Ok(())
-        }
-        CopyFollowUp::Defer(retry_in) => Err(anyhow::anyhow!("provenance copy waits for the base")
-            .context(utopia_core::Deferred::new(retry_in))),
-        CopyFollowUp::Retry => {
-            anyhow::bail!("provenance copy failed after the recompute committed")
-        }
-    }
 }

@@ -1778,6 +1778,10 @@ mod orphan_tests;
 mod typed_wait_tests;
 
 #[cfg(test)]
+#[path = "jobs_copy_wait_tests.rs"]
+mod copy_wait_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{deferred_retry_secs, outcome_label, retry_delay, Job};
     use std::time::Duration;

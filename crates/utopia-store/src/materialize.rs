@@ -95,7 +95,8 @@ pub enum CopyFollowUp {
     End,
     /// The job ends after queuing a copy-only continuation ([`enqueue_provenance_copy`])
     QueueContinuation,
-    /// The job is parked and comes back after this long, like a busy recompute
+    /// The job is parked behind the base's lock and comes back after this long, like a busy recompute: it spends no attempts
+    /// while the lock is held (`Deferred::behind_lock`)
     Defer(std::time::Duration),
     /// The job fails, to be retried within its attempts
     Retry,
@@ -103,14 +104,53 @@ pub enum CopyFollowUp {
 
 /// The job's follow-up for how its copy ended: a copy out of time queues a continuation, so a
 /// recompute queued for the base meanwhile is claimed in between; one that stopped for a queued
-/// recompute leaves the rest to it; a busy base parks the job for ten seconds; a failed batch is
-/// retried (RC-019, RC-045).
-pub fn job_follow_up(copy: ProvenanceCopy) -> CopyFollowUp {
-    match copy {
-        ProvenanceCopy::Done | ProvenanceCopy::Yielded => CopyFollowUp::End,
-        ProvenanceCopy::More => CopyFollowUp::QueueContinuation,
-        ProvenanceCopy::Busy => CopyFollowUp::Defer(std::time::Duration::from_secs(10)),
-        ProvenanceCopy::Failed => CopyFollowUp::Retry,
+/// recompute leaves the rest to it; a failed batch is retried (RC-019, RC-045).
+///
+/// A busy base: after the job's own recompute, which committed, the job ends and queues a copy-only continuation, as when
+/// its time ran out. Parking it would run the whole recompute again only for the copy, and it would spend attempts once
+/// its wait window was over: job 6056553 (10 Dec 2026) waited behind the lock for over an hour before it ran, and failed
+/// on its copy. A copy-only job parks for ten seconds behind the lock: queuing a continuation of itself would be claimed
+/// at once and meet the lock again.
+pub fn job_follow_up(copy: ProvenanceCopy, run: JobRun) -> CopyFollowUp {
+    match (copy, run) {
+        (ProvenanceCopy::Done | ProvenanceCopy::Yielded, _) => CopyFollowUp::End,
+        (ProvenanceCopy::More, _) | (ProvenanceCopy::Busy, JobRun::Recompute) => {
+            CopyFollowUp::QueueContinuation
+        }
+        (ProvenanceCopy::Busy, JobRun::CopyOnly) => {
+            CopyFollowUp::Defer(std::time::Duration::from_secs(10))
+        }
+        (ProvenanceCopy::Failed, _) => CopyFollowUp::Retry,
+    }
+}
+
+/// Which `materialize_typed` run a copy followed: the copy right after the job's own recompute, or a copy-only continuation
+/// ([`is_provenance_only`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobRun {
+    Recompute,
+    CopyOnly,
+}
+
+/// What a `materialize_typed` job returns once the copy for the rest of its base stopped: the
+/// decision is [`job_follow_up`] (RC-019, RC-045).
+pub async fn follow_up_job(
+    pool: &PgPool,
+    kb_id: Uuid,
+    copy: ProvenanceCopy,
+    run: JobRun,
+) -> anyhow::Result<()> {
+    match job_follow_up(copy, run) {
+        CopyFollowUp::End => Ok(()),
+        CopyFollowUp::QueueContinuation => {
+            enqueue_provenance_copy(pool, kb_id).await?;
+            Ok(())
+        }
+        CopyFollowUp::Defer(retry_in) => Err(anyhow::anyhow!("provenance copy waits for the base")
+            .context(utopia_core::Deferred::behind_lock(retry_in))),
+        CopyFollowUp::Retry => {
+            anyhow::bail!("provenance copy failed after the recompute committed")
+        }
     }
 }
 
