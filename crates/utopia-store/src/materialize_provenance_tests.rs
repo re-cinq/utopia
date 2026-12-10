@@ -257,7 +257,7 @@ async fn the_provenance_copy_holds_no_lock_between_its_batches() -> anyhow::Resu
         .await?;
         assert_eq!(copied, Some(3));
         // One check after each batch: the three statements' marks, one mark a batch (the evidence
-        // the copy writes onto the typed rows marks nothing: no row follows them, migration 9027)
+        // the copy writes onto the typed rows marks nothing: no row follows them, migration 9028)
         assert_eq!(*checks.lock().unwrap(), vec![String::new(); 3]);
         assert_eq!(evidence_of_typed().await?, 6);
 

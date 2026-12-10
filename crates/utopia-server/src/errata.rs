@@ -56,7 +56,6 @@ pub async fn review(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot review errata"))?;
     let client = llm_util::chat_client(&settings)
-        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot review errata"))?;
     let props = utopia_store::ontology::relation_type_views(pool, kb_id).await?;
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
@@ -84,7 +83,7 @@ pub async fn review(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
     let mut failed = 0usize;
     let (mut applied, mut held) = (0usize, 0usize);
     for document_id in &due {
-        match review_document(state, &settings, &client, kb_id, *document_id, &glossary).await {
+        match review_document(state, &settings, &client, &kb, *document_id, &glossary).await {
             Ok(o) => {
                 applied += o.applied;
                 held += o.held;
@@ -128,10 +127,11 @@ pub async fn review_document(
     state: &AppState,
     settings: &utopia_core::models::LlmSettings,
     client: &utopia_llm::LlmClient,
-    kb_id: Uuid,
+    kb: &utopia_core::models::KnowledgeBase,
     document_id: Uuid,
     glossary: &[ErrataProperty<'_>],
 ) -> anyhow::Result<DocumentOutcome> {
+    let kb_id = kb.id;
     let pool = &state.pool;
     let all = errata::candidates(pool, kb_id, document_id).await?;
     let chosen = choose(&all);
@@ -180,7 +180,7 @@ pub async fn review_document(
                 quote: c.quote.as_deref(),
             })
             .collect();
-        let messages = build_errata_messages(document, glossary, &items);
+        let messages = build_errata_messages(document, glossary, &items, &kb.ontology_lang);
         outcome.requests += 1;
         let reply =
             match chat_retrying_rate_limits_at(state, settings, client, &messages, Some(0.0)).await
@@ -332,9 +332,7 @@ async fn shortlist_glossary<'a>(
     all: &[ErrataProperty<'a>],
     chosen: &[Candidate],
 ) -> Vec<ErrataProperty<'a>> {
-    let Some(client) =
-        crate::llm_util::embed_client(settings).map(|client| state.observed(client, kb_id))
-    else {
+    let Some(client) = crate::llm_util::embed_client(settings) else {
         return all.to_vec();
     };
     let vector = {

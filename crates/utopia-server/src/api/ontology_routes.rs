@@ -127,6 +127,169 @@ pub async fn list_entity_instances(
     Ok(Json(body))
 }
 
+/// Instance list + the first few facts of each instance + the first live evidence of each (instance provenance in the ontology editor).
+///
+/// The list itself reuses the paging and `missing_predicate` rules of [`list_entity_instances`]; facts and
+/// evidence are put together in one handler, one page per request, so expanding a row in the UI no longer fetches one by one.
+#[derive(Deserialize)]
+pub struct InstancesEvidenceQuery {
+    #[serde(default)]
+    pub page: i64,
+    #[serde(default = "default_per")]
+    pub per: i64,
+    #[serde(default)]
+    pub missing_predicate: Option<String>,
+    #[serde(default)]
+    pub missing_direction: Option<String>,
+    /// How many facts each instance carries. Default 3: the list should be readable at a glance; to see more, go to the graph page
+    #[serde(default = "default_facts")]
+    pub facts: i64,
+}
+
+fn default_facts() -> i64 {
+    3
+}
+
+pub async fn list_entity_instances_evidence(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<InstancesEvidenceQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // Reuse the missing rule of the instance list: bind it first, the &str returned by missing_link borrows its field
+    let iq = InstancesQuery {
+        page: q.page,
+        per: q.per,
+        missing_predicate: q.missing_predicate,
+        missing_direction: q.missing_direction,
+    };
+    let missing = missing_link(&iq)?;
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let per = q.per.clamp(1, 100);
+    let page = q.page.max(0);
+    let facts_per = q.facts.clamp(1, 10);
+    let predicate = match missing {
+        Some((p, end)) => Some((
+            utopia_store::ontology::link_predicate(&state.pool, kb_id, p).await?,
+            end,
+        )),
+        None => None,
+    };
+    let lacking = predicate.as_ref().map(|(predicate, end)| Lacking {
+        predicate,
+        end: *end,
+    });
+    let (rows, total) = utopia_store::ontology::entity_instances(
+        &state.pool,
+        kb_id,
+        type_id,
+        lacking,
+        per,
+        page * per,
+    )
+    .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    // Each step is one SQL query: first the first few facts per instance, then the first evidence of each fact in bulk
+    let facts = utopia_store::graph::instance_facts(&state.pool, kb_id, &ids, facts_per).await?;
+    let fact_ids: Vec<Uuid> = facts.iter().map(|f| f.id).collect();
+    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
+        evidence.iter().map(|(id, ev)| (*id, ev)).collect();
+    // Group by instance: the list order is the order of rows, the front end renders it directly
+    let entities: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|e| {
+            let fact_rows: Vec<serde_json::Value> = facts
+                .iter()
+                .filter(|f| f.entity_id == e.id)
+                .map(|f| {
+                    json!({
+                        "id": f.id,
+                        "direction": f.direction,
+                        "predicate_key": f.predicate_key,
+                        "predicate_label": f.predicate_label,
+                        "subject_name": f.subject_name,
+                        "other_id": f.other_id,
+                        "other_name": f.other_name,
+                        "other_type": f.other_type,
+                        "object_value": f.object_value,
+                        "holds_from": f.holds_from,
+                        "holds_to": f.holds_to,
+                        "confidence": f.confidence,
+                        "evidence_count": f.evidence_count,
+                        "corrected": f.corrected,
+                        "evidence": evidence_by_fact.get(&f.id).copied(),
+                    })
+                })
+                .collect();
+            json!({
+                "id": e.id,
+                "name": e.name,
+                "fact_count": e.fact_count,
+                "facts": fact_rows,
+            })
+        })
+        .collect();
+    let mut body = json!({ "entities": entities, "total": total });
+    if let Some((p, _)) = &predicate {
+        body["missing"] = json!({
+            "relation_type_id": p.relation_type_id,
+            "phrases": p.phrases(),
+        });
+    }
+    Ok(Json(body))
+}
+
+/// The instance page of one relation + the first live evidence of each fact (instance provenance in the relation/attribute panel).
+#[derive(Deserialize)]
+pub struct RelationFactsQuery {
+    #[serde(default)]
+    pub page: i64,
+    #[serde(default = "default_per")]
+    pub per: i64,
+}
+
+pub async fn list_relation_facts_evidence(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<RelationFactsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let per = q.per.clamp(1, 100);
+    let page = q.page.max(0);
+    let (rows, total) =
+        utopia_store::graph::facts_by_predicate(&state.pool, kb_id, type_id, per, page * per)
+            .await?;
+    let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
+    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
+        evidence.iter().map(|(id, ev)| (*id, ev)).collect();
+    let facts: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "direction": f.direction,
+                "predicate_key": f.predicate_key,
+                "predicate_label": f.predicate_label,
+                "subject_name": f.subject_name,
+                "other_id": f.other_id,
+                "other_name": f.other_name,
+                "other_type": f.other_type,
+                "object_value": f.object_value,
+                "holds_from": f.holds_from,
+                "holds_to": f.holds_to,
+                "confidence": f.confidence,
+                "evidence_count": f.evidence_count,
+                "corrected": f.corrected,
+                "evidence": evidence_by_fact.get(&f.id).copied(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "facts": facts, "total": total })))
+}
+
 #[derive(Deserialize)]
 pub struct EntityTypeReq {
     pub key: Option<String>,

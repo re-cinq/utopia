@@ -1,4 +1,4 @@
-//! Fewer useless marks (RC-045, migration 9027): the copy's own writes onto a typed row nothing
+//! Fewer useless marks (RC-045, migration 9028): the copy's own writes onto a typed row nothing
 //! follows write no mark, every other writer marks as before, and the copy forgets marks of facts
 //! nothing follows in bounded batches.
 

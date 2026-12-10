@@ -326,50 +326,67 @@ pub async fn enqueue_with_max_attempts_tx(
     Ok(id)
 }
 
-/// Queue one extraction (`extract_document` or `extract_statements`, by the document's source) unless the same document already has one queued (RC-009).
-///
-/// Extraction carries only the document id and reads the current chunks when it runs, so a second queued copy reads the same as the first; match by
-/// `document_id` rather than the whole payload, since the two enqueue sites have different payloads. A running one does not count: it may have finished reading before
-/// the new version was written. Returns `None` = merged into the queued one.
-pub async fn enqueue_extraction(
-    pool: &PgPool,
-    payload: serde_json::Value,
-    max_attempts: i32,
-) -> AppResult<Option<i64>> {
+/// Queues one `extract_document` and returns the id of the queued one. If the same document and the same proposer already have an untouched one
+/// queued, this joins it: `DO UPDATE` locks it until commit, and a worker claim skips it; once it has been claimed,
+/// it is no longer in the unique index and another one is queued as usual. The unique index `jobs_one_queued_extraction_per_proposal`
+/// stands in the way, so two places queueing at once do not each insert one.
+pub async fn enqueue_extraction(pool: &PgPool, payload: serde_json::Value) -> AppResult<i64> {
     let mut tx = pool.begin().await?;
-    let id = enqueue_extraction_tx(&mut tx, payload, max_attempts).await?;
+    let id = enqueue_extraction_tx(&mut tx, payload).await?;
     tx.commit().await?;
     Ok(id)
 }
 
-/// Same as [`enqueue_extraction`], but queued inside the caller's transaction.
 pub async fn enqueue_extraction_tx(
     tx: &mut Transaction<'_, Postgres>,
     payload: serde_json::Value,
-    max_attempts: i32,
-) -> AppResult<Option<i64>> {
-    let kind = extraction_kind_sql("($1->>'document_id')::uuid");
-    let row: Option<(i64,)> = sqlx::query_as(&format!(
-        "INSERT INTO jobs (kind, payload, max_attempts)
-         SELECT {kind}, $1, $2
-          WHERE NOT EXISTS (SELECT 1 FROM jobs
-                             WHERE kind = ANY($3) AND status = 'queued'
-                               AND payload->>'document_id' = $1->>'document_id')
-         RETURNING id"
-    ))
-    .bind(payload)
-    .bind(max_attempts)
-    .bind(&EXTRACTION_KINDS[..])
-    .fetch_optional(&mut **tx)
-    .await?;
-    if row.is_some() {
-        notify_worker_tx(tx).await?;
-    }
-    Ok(row.map(|(id,)| id))
+) -> AppResult<i64> {
+    Ok(enqueue_extractions_tx(tx, &[payload]).await?[0])
 }
 
-/// Same as [`enqueue_with_max_attempts_tx`], but due only after `after`. It is counted from the moment of insertion
-/// (`clock_timestamp()`): `now()` is the transaction start time; if the transaction is long, the commit-time delay has already used up
+/// Same as [`enqueue_extraction_tx`], several documents at once; no two of `payloads` may fold into the same row.
+///
+/// Each document is queued under its extraction kind ([`extraction_kind_sql`]): a `statements` source's document as
+/// `extract_statements`, any other as `extract_document`. Each kind folds into its own untouched queued job, through
+/// `jobs_one_queued_extraction_per_proposal` (0128) and `jobs_one_queued_statements_extraction` (9027).
+pub async fn enqueue_extractions_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    payloads: &[serde_json::Value],
+) -> AppResult<Vec<i64>> {
+    let kind = extraction_kind_sql("(p->>'document_id')::uuid");
+    let ids = sqlx::query_scalar(&format!(
+        "WITH incoming AS (
+             SELECT p, {kind} AS kind FROM unnest($1::jsonb[]) AS t(p)
+         ),
+         statements AS (
+             INSERT INTO jobs (kind, payload)
+             SELECT kind, p FROM incoming WHERE kind = '{EXTRACT_STATEMENTS}'
+             ON CONFLICT ((payload->>'document_id'), (coalesce(payload->>'proposed_by', '')),
+                          (coalesce(payload->>'proposed_token', '')))
+                WHERE kind = '{EXTRACT_STATEMENTS}' AND status = 'queued' AND attempts = 0
+             DO UPDATE SET payload = jobs.payload
+             RETURNING id
+         ),
+         documents AS (
+             INSERT INTO jobs (kind, payload)
+             SELECT kind, p FROM incoming WHERE kind = '{EXTRACT_DOCUMENT}'
+             ON CONFLICT ((payload->>'document_id'), (coalesce(payload->>'proposed_by', '')),
+                          (coalesce(payload->>'proposed_token', '')))
+                WHERE kind = '{EXTRACT_DOCUMENT}' AND status = 'queued' AND attempts = 0
+             DO UPDATE SET payload = jobs.payload
+             RETURNING id
+         )
+         SELECT id FROM statements UNION ALL SELECT id FROM documents"
+    ))
+    .bind(payloads)
+    .fetch_all(&mut **tx)
+    .await?;
+    notify_worker_tx(tx).await?;
+    Ok(ids)
+}
+
+/// Like [`enqueue_with_max_attempts_tx`], but due only after `after`. Counted from the moment of insertion
+/// (`clock_timestamp()`): `now()` is when the transaction started, and in a long transaction the delay would be used up by commit
 pub async fn enqueue_with_max_attempts_after_tx(
     tx: &mut Transaction<'_, Postgres>,
     kind: &str,
@@ -483,6 +500,18 @@ const KB_SCOPE: &str = "(
             SELECT 1 FROM sources s
              WHERE s.id::text = j.payload->>'source_id' AND s.kb_id = $KB)))";
 
+/// A failed extraction put back would collide with its kind's untouched queued job (`jobs_one_queued_extraction_per_proposal`,
+/// `jobs_one_queued_statements_extraction`): the same document and proposer already has one queued, or an earlier failure,
+/// also inside `since`, goes back first. Such a job stays failed: the queued one reads the same chunks, so no work is lost.
+const EXTRACTION_ALREADY_COVERED: &str = "j.kind IN ('extract_document', 'extract_statements') AND EXISTS (
+       SELECT 1 FROM jobs o
+        WHERE o.kind = j.kind
+          AND o.payload->>'document_id' = j.payload->>'document_id'
+          AND coalesce(o.payload->>'proposed_by', '') = coalesce(j.payload->>'proposed_by', '')
+          AND coalesce(o.payload->>'proposed_token', '') = coalesce(j.payload->>'proposed_token', '')
+          AND ((o.status = 'queued' AND o.attempts = 0) OR (o.status = 'failed' AND o.id < j.id
+                AND ($2::timestamptz IS NULL OR o.updated_at >= $2))))";
+
 /// Put the failed tasks in scope back on the queue: `attempts` reset to zero, due immediately.
 ///
 /// RSS hydration is excluded: its source admission policy owns retries.
@@ -496,15 +525,35 @@ pub async fn requeue_failed(pool: &PgPool, scope: RequeueScope<'_>) -> AppResult
           WHERE j.status = 'failed' AND j.kind <> 'hydrate_rss_entry'
             AND ($1::text IS NULL OR j.kind = $1)
             AND ($2::timestamptz IS NULL OR j.updated_at >= $2)
-            AND ($3::uuid IS NULL OR {})",
-        KB_SCOPE.replace("$KB", "$3")
+            AND ($3::uuid IS NULL OR {})
+            AND NOT ({})",
+        KB_SCOPE.replace("$KB", "$3"),
+        EXTRACTION_ALREADY_COVERED
     );
-    let res = sqlx::query(&sql)
-        .bind(scope.kind)
-        .bind(scope.failed_since)
-        .bind(scope.kb_id)
-        .execute(&mut *tx)
-        .await?;
+    // A push after this UPDATE took its snapshot queued the same extraction, and the one put back hits the unique index.
+    // Go again: the new snapshot sees it, and that one stays failed
+    let res = loop {
+        match sqlx::query(&sql)
+            .bind(scope.kind)
+            .bind(scope.failed_since)
+            .bind(scope.kb_id)
+            .execute(&mut *tx)
+            .await
+        {
+            Err(e)
+                if matches!(
+                    e.as_database_error().and_then(|d| d.constraint()),
+                    Some(
+                        "jobs_one_queued_extraction_per_proposal"
+                            | "jobs_one_queued_statements_extraction"
+                    )
+                ) =>
+            {
+                tx = pool.begin().await?
+            }
+            res => break res?,
+        }
+    };
     let count = res.rows_affected();
     if count > 0 {
         notify_worker_tx(&mut tx).await?;
@@ -809,13 +858,13 @@ impl JobOutcome {
     }
 }
 
-/// true = this write; false = already finished or claim invalid. Either way, this write-back ends.
+/// Some(label) = the result of this write ("ok", "retry", "failed"); None = already finished or the claim went stale, nothing written. Either way, this write-back ends.
 async fn persist_outcome(
     pool: &PgPool,
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
-) -> AppResult<bool> {
+) -> AppResult<Option<&'static str>> {
     let JobOutcome::Failed {
         error,
         backoff_secs,
@@ -831,12 +880,14 @@ async fn persist_outcome(
         .bind(job.locked_at)
         .execute(pool)
         .await?;
-        return Ok(res.rows_affected() > 0);
+        return Ok((res.rows_affected() > 0).then_some("ok"));
     };
 
     if let Some(secs) = deferred_secs {
         // Deferred gives back the attempts consumed by claiming; only once the wait window is exhausted does the normal failure budget apply.
         // The wait window and next run time are fixed when the handler finishes, and do not slide with write-back retries.
+        // An extract_document whose attempts go back to 0 would collide with `jobs_one_queued_extraction_per_proposal`
+        // if the same one is already queued; extraction is never Deferred, and if it ever is, this has to guard first
         let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', last_error = $2,
                     attempts = GREATEST(0, attempts - 1),
@@ -857,15 +908,15 @@ async fn persist_outcome(
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
-            return Ok(true);
+            return Ok(Some("retry"));
         }
         // Zero rows may also mean a stale claim; the normal failure branch keeps the same guard and must not overwrite a new execution.
     }
 
-    let status = if backoff_secs.is_some() {
-        "queued"
+    let (status, label) = if backoff_secs.is_some() {
+        ("queued", "retry")
     } else {
-        "failed"
+        ("failed", "failed")
     };
     let res = sqlx::query(
         "UPDATE jobs SET status = $3, last_error = $4,
@@ -882,7 +933,7 @@ async fn persist_outcome(
     .bind(completed_at)
     .execute(pool)
     .await?;
-    Ok(res.rows_affected() > 0)
+    Ok((res.rows_affected() > 0).then_some(label))
 }
 
 /// The single write-back entry point for integration tests; in the worker, persist_with_retry writes back after the result is saved.
@@ -897,7 +948,7 @@ async fn persist_with_retry(
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
-) {
+) -> Option<&'static str> {
     let mut delay = Duration::from_secs(1);
     loop {
         if pool.is_closed() {
@@ -905,25 +956,25 @@ async fn persist_with_retry(
                 job_id = job.id,
                 "数据库连接池已关闭，未确认的任务留待启动回收"
             );
-            return;
+            return None;
         }
         let result = tokio::select! {
             _ = pool.close_event() => {
                 tracing::warn!(job_id = job.id, "database connection pool closed, unacknowledged jobs left for startup recovery");
-                return;
+                return None;
             }
             result = persist_outcome(pool, job, outcome, completed_at) => result,
         };
         match result {
-            Ok(updated) => {
-                if !updated {
+            Ok(written) => {
+                if written.is_none() {
                     tracing::debug!(
                         job_id = job.id,
                         claimed_at = %job.locked_at,
                         "任务已结束或领取已失效，停止写回旧结果"
                     );
                 }
-                return;
+                return written;
             }
             Err(e) => {
                 tracing::error!(job_id = job.id, error = %e, retry_in_secs = delay.as_secs(), "failed to write back job status, will retry the same result");
@@ -977,7 +1028,7 @@ pub async fn prune_done(pool: &PgPool, older_than: Duration) -> AppResult<u64> {
 /// so `worker_concurrency` governs everything else, plus at most two more running at once
 pub const NO_CHAT_LANE: usize = 2;
 
-/// A container's memory as the orchestrator judges it: the working set against the limit it is killed at.
+/// The container's memory, as the orchestrator counts it: the working set against the limit at which it gets killed
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct MemoryUse {
     pub working_set_bytes: u64,
@@ -986,6 +1037,7 @@ pub struct MemoryUse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Headroom {
+    pub max_connections: u32,
     pub free_connections: u32,
     pub memory: Option<MemoryUse>,
 }
@@ -996,12 +1048,24 @@ pub enum PauseReason {
     Memory(MemoryUse),
 }
 
+/// Below this many free connections, stop claiming: they are left for the API and jobs already running
 const MIN_FREE_CONNECTIONS: u32 = 2;
+/// After a pause, resume only when free connections are back to this many: one above the pause line, so a reading hovering at the line does not stop and start
+const RESUME_FREE_CONNECTIONS: u32 = 3;
+/// Stop claiming when the working set is above this percentage of the limit
 const MAX_MEMORY_PERCENT: u128 = 85;
+/// After a pause, resume only when the working set is below this percentage of the limit
+const RESUME_MEMORY_PERCENT: u128 = 80;
 
-/// Whether the worker may claim another job: the pool must keep connections free for the API and memory must stay under the limit's share.
-pub fn may_claim(headroom: Headroom) -> Result<(), PauseReason> {
-    if headroom.free_connections < MIN_FREE_CONNECTIONS {
+/// Whether the worker may claim one more job. When `paused`, the two resume lines apply (stricter), otherwise the pause lines.
+/// The connection listening for notifications always holds one of the pool's, so the free count asked for is at most the pool size minus one:
+/// in a pool of two connections one free is enough, or it could never claim. With the memory limit unknown (`None`) there is no memory gate
+pub fn may_claim(paused: bool, headroom: Headroom) -> Result<(), PauseReason> {
+    let (free_needed, memory_percent) = match paused {
+        false => (MIN_FREE_CONNECTIONS, MAX_MEMORY_PERCENT),
+        true => (RESUME_FREE_CONNECTIONS, RESUME_MEMORY_PERCENT),
+    };
+    if headroom.free_connections < free_needed.min(headroom.max_connections.saturating_sub(1)) {
         return Err(PauseReason::Connections {
             free: headroom.free_connections,
         });
@@ -1010,7 +1074,7 @@ pub fn may_claim(headroom: Headroom) -> Result<(), PauseReason> {
         Some(memory)
             if memory.limit_bytes > 0
                 && u128::from(memory.working_set_bytes) * 100
-                    > u128::from(memory.limit_bytes) * MAX_MEMORY_PERCENT =>
+                    > u128::from(memory.limit_bytes) * memory_percent =>
         {
             Err(PauseReason::Memory(memory))
         }
@@ -1018,7 +1082,7 @@ pub fn may_claim(headroom: Headroom) -> Result<(), PauseReason> {
     }
 }
 
-/// A memory shortage is no reason to wait when nothing of ours is running: the memory is held elsewhere, and waiting would never end.
+/// When memory is short, a worker with no job in hand still claims one: the memory is held elsewhere, waiting would never end, and the queue would freeze
 fn pause_for(shortage: Option<PauseReason>, jobs_running: usize) -> Option<PauseReason> {
     match shortage {
         Some(PauseReason::Memory(_)) if jobs_running == 0 => None,
@@ -1026,7 +1090,7 @@ fn pause_for(shortage: Option<PauseReason>, jobs_running: usize) -> Option<Pause
     }
 }
 
-/// Connections the pool could still hand out: the ones idle plus the ones it has not opened yet.
+/// Connections the pool can still give: the idle ones, plus those not opened yet
 pub fn free_connections(pool: &PgPool) -> u32 {
     pool.options()
         .get_max_connections()
@@ -1151,15 +1215,19 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
 /// Before every claim [`may_claim`] checks free connections and memory; while either is short the worker pauses, for the regular slots and the reserved lane alike.
 /// `concurrency` is hot-read every round: changing the concurrency count in system settings takes effect immediately.
 /// Task dispatch logic is injected by the caller as a handler (the store does not depend on upper-layer crates).
-pub async fn run_worker<M, F, Fut>(
+/// `on_outcome` receives the result label each job actually wrote back ("ok", "retry", "failed", as written to the database,
+/// a handler panic included) and how long the handler ran; it is not called when the claim went stale or the job had already ended and nothing was written.
+pub async fn run_worker<M, F, Fut, O>(
     pool: PgPool,
     concurrency: Arc<AtomicUsize>,
     memory_use: M,
     handler: F,
+    on_outcome: O,
 ) where
     M: Fn() -> Option<MemoryUse> + Send + 'static,
     F: Fn(Job) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    O: Fn(&Job, &'static str, Duration) + Clone + Send + Sync + 'static,
 {
     let running = Arc::new(AtomicUsize::new(0));
     let in_lane = Arc::new(AtomicUsize::new(0));
@@ -1190,7 +1258,7 @@ pub async fn run_worker<M, F, Fut>(
     );
     let mut listener = listen_for_jobs(&pool).await;
     let mut last_prune: Option<std::time::Instant> = None;
-    let mut paused: Option<PauseReason> = None;
+    let mut paused = false;
     loop {
         if pool.is_closed() {
             return;
@@ -1206,31 +1274,31 @@ pub async fn run_worker<M, F, Fut>(
                 }
             });
         }
-        let shortage = pause_for(
-            may_claim(Headroom {
+        let shortage = may_claim(
+            paused,
+            Headroom {
+                max_connections: pool.options().get_max_connections(),
                 free_connections: free_connections(&pool),
                 memory: memory_use(),
-            })
-            .err(),
-            running.load(Ordering::Relaxed) + in_lane.load(Ordering::Relaxed),
-        );
+            },
+        )
+        .err();
+        // A pause logs one line at its start and one at its end, not one for every skipped claim
         match (paused, shortage) {
-            (None, Some(PauseReason::Connections { free })) => {
-                tracing::warn!(
-                    free,
-                    "job claiming paused: too few free database connections"
-                )
+            (false, Some(PauseReason::Connections { free })) => {
+                tracing::warn!(free, "job claiming paused: too few free database connections")
             }
-            (None, Some(PauseReason::Memory(memory))) => tracing::warn!(
+            (false, Some(PauseReason::Memory(memory))) => tracing::warn!(
                 working_set_bytes = memory.working_set_bytes,
                 limit_bytes = memory.limit_bytes,
-                "job claiming paused: memory use is close to the limit"
+                "job claiming paused: memory use is close to the limit (an idle worker still claims one)"
             ),
-            (Some(_), None) => tracing::info!("job claiming resumed"),
+            (true, None) => tracing::info!("job claiming resumed"),
             _ => {}
         }
-        paused = shortage;
-        if shortage.is_some() {
+        paused = shortage.is_some();
+        let jobs_running = running.load(Ordering::Relaxed) + in_lane.load(Ordering::Relaxed);
+        if pause_for(shortage, jobs_running).is_some() {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
@@ -1269,6 +1337,7 @@ pub async fn run_worker<M, F, Fut>(
                 let per_lane = per_lane.clone();
                 let pool = pool.clone();
                 let handler = handler.clone();
+                let on_outcome = on_outcome.clone();
                 tokio::spawn(async move {
                     // **Handler panics must also be cleaned up.** If we call `handler(job).await` directly,
                     // a panic would take down this spawned future with it: `mark_failed`
@@ -1280,6 +1349,7 @@ pub async fn run_worker<M, F, Fut>(
                         let (handler, job) = (handler.clone(), job.clone());
                         tokio::spawn(async move { handler(job).await })
                     };
+                    let dispatch_started = std::time::Instant::now();
                     let result = match inner.await {
                         Ok(r) => r,
                         Err(join) => Err(anyhow::anyhow!(
@@ -1291,8 +1361,12 @@ pub async fn run_worker<M, F, Fut>(
                         tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "job execution failed");
                     }
                     let outcome = JobOutcome::of(&job, &result);
-                    persist_with_retry(&pool, &job, &outcome, completed_at).await;
-                    // the lane first: once the claim loop sees the free slot, the lane count already says who left it
+                    let elapsed = dispatch_started.elapsed();
+                    if let Some(label) =
+                        persist_with_retry(&pool, &job, &outcome, completed_at).await
+                    {
+                        on_outcome(&job, label, elapsed);
+                    }
                     if is_reattest {
                         reattest.fetch_sub(1, Ordering::Release);
                     }

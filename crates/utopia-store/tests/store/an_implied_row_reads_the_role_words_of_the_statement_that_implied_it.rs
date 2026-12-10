@@ -1,9 +1,9 @@
-//! 0070 decision 4: a row a rule derived reads the role words of the statement that triggered it, not just its evidence.
+//! 0070 decision 4: a row derived by a rule reads the role words of the statement that triggered it, not only the evidence.
 //!
-//! A statement says `lines 40-52` on its chunk and triggers an approved implication rule; after materializing, the implied row reads
+//! A statement says `lines 40-52` on its chunk and triggers an approved implication rule; after materialization the implied row reads
 //! `lines 40-52` too.
 //!
-//! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
+//! Skips rather than fails without `UTOPIA_DATABASE_URL`. Builds and tears down its own data, never touches an existing base.
 
 use sqlx::PgPool;
 use utopia_store::materialize::materialize;

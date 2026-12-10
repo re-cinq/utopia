@@ -28,7 +28,7 @@ time, and copies only onto the live typed rows that follow the marked statements
 `typed_fact_sources` and `implied_fact_sources` links.** ([validated by a_row_whose_statement_gained_evidence_or_a_role_word_gets_it_from_the_copy](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L133), [the_provenance_copy_holds_no_lock_between_its_batches](crates/utopia-store/src/materialize_provenance_tests.rs#L146), [a_typed_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L684), [an_implied_row_linked_after_the_walk_gets_its_statements_evidence](crates/utopia-store/src/materialize_provenance_marks_tests.rs#L703))
 
 **The evidence and role words the copy itself writes onto a typed row nothing follows write no
-mark (migration 9027): the copy sets the transaction-local flag `utopia.provenance_copy` around its
+mark (migration 9028): the copy sets the transaction-local flag `utopia.provenance_copy` around its
 inserts, and the trigger skips the mark only when the flag is on and no typed or implied row follows
 the row. Every other writer marks as before, statements and typed rows alike. A typed row that gains
 its first follower later is marked by the link, and the next copy gives the new follower what the
@@ -166,6 +166,6 @@ ignoring `deferred_since`, so a deferred job absorbs new ones. Nothing is added 
 - Evidence deleted from a typed row on purpose (a merge retraction deletes what the merge copied)
   is no longer copied back by the next walk; only a new mark brings a copy.
 - Migration 9026: two tables and six triggers.
-- Migration 9027: the evidence and role-word trigger function skips the mark for the copy's own
+- Migration 9028: the evidence and role-word trigger function skips the mark for the copy's own
   writes onto a typed row nothing follows (one setting read, and one or two index lookups for such
   rows); the copy sets the flag around its inserts (two statements per batch).

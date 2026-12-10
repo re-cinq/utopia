@@ -1046,7 +1046,7 @@ async fn copy_batch(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rows: &[Uuid],
 ) -> AppResult<u64> {
-    // The copy's own writes: a typed row nothing follows gets no mark for them (migration 9027).
+    // The copy's own writes: a typed row nothing follows gets no mark for them (migration 9028).
     // Only the copy may skip that mark: it runs under the base's `typed_materialize` lock, so a
     // follower created meanwhile is worked off by a later batch, which reads these rows
     set_provenance_copy(tx, true).await?;
@@ -1058,7 +1058,7 @@ async fn copy_batch(
 }
 
 /// Sets the transaction-local flag `utopia.provenance_copy` that tells the marking trigger the
-/// evidence and role words being written are the copy's own (migration 9027).
+/// evidence and role words being written are the copy's own (migration 9028).
 async fn set_provenance_copy(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     on: bool,

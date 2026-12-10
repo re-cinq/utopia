@@ -410,318 +410,248 @@ async fn undoing_a_merge_takes_the_copied_evidence_off_a_rewritten_name() -> any
     .await
 }
 
-#[tokio::test]
-async fn a_name_with_identity_evidence_only_is_not_pending() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        assert_eq!(pending_entities(&pool, kb).await?, Vec::<Uuid>::new());
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_name_from_a_source_that_is_not_statements_is_pending_despite_the_identity_flag(
-) -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (source, rss) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        sqlx::query("UPDATE sources SET kind = 'rss' WHERE id = $1")
-            .bind(source)
-            .execute(&pool)
-            .await?;
-        let feed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        named(&pool, kb, feed, "acme/a.ts", &[rss]).await?;
-        assert_eq!(pending_entities(&pool, kb).await?, vec![feed]);
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn another_bases_identity_name_leaves_the_same_name_pending_here() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        in_kb(|pool, other_kb, other_project, _| async move {
-            let (_, prose) = chunk(&pool, other_kb, None).await?;
-            let written = holder(&pool, other_kb, Some(other_project), "acme/a.ts").await?;
-            named(&pool, other_kb, written, "acme/a.ts", &[prose]).await?;
-            assert_eq!(pending_entities(&pool, other_kb).await?, vec![written]);
-            Ok(())
-        })
-        .await
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_name_with_a_vector_is_not_pending() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (_, prose) = chunk(&pool, kb, None).await?;
-        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let file_name = named(&pool, kb, file, "acme/a.ts", &[prose]).await?;
-        name_vectors::set(&pool, kb, &[(file_name, file, vec![1.0, 0.0, 0.0])]).await?;
-        assert_eq!(pending_entities(&pool, kb).await?, Vec::<Uuid>::new());
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn an_invalidated_name_is_not_pending() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
-            .bind(live_name(&pool, file).await?)
-            .execute(&pool)
-            .await?;
-        assert_eq!(pending_entities(&pool, kb).await?, Vec::<Uuid>::new());
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_value_under_another_predicate_is_not_pending() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        name_vectors::set(
-            &pool,
-            kb,
-            &[(live_name(&pool, file).await?, file, vec![1.0, 0.0, 0.0])],
-        )
-        .await?;
-        let mentions = Uuid::now_v7();
-        sqlx::query("INSERT INTO relation_types (id, kb_id, key, label, builtin) VALUES ($1, $2, 'mentions', 'mentions', false)")
-            .bind(mentions)
-            .bind(kb)
-            .execute(&pool)
-            .await?;
-        sqlx::query("INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value) VALUES ($1, $2, $3, $4, '{\"value\": \"acme/b.ts\"}')")
-            .bind(Uuid::now_v7())
-            .bind(kb)
-            .bind(file)
-            .bind(mentions)
-            .execute(&pool)
-            .await?;
-        assert_eq!(pending_entities(&pool, kb).await?, Vec::<Uuid>::new());
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn pending_returns_the_first_two_names_by_fact_id_when_the_limit_is_two() -> anyhow::Result<()>
-{
-    in_kb(|pool, kb, project, _| async move {
-        let mut first_two = Vec::new();
-        for name in ["acme/a.ts", "acme/b.ts", "acme/c.ts"] {
-            let entity = holder(&pool, kb, Some(project), name).await?;
-            first_two.push(live_name(&pool, entity).await?);
-        }
-        first_two.truncate(2);
-        let limited: Vec<Uuid> = name_vectors::pending(&pool, kb, 2)
-            .await?
-            .into_iter()
-            .map(|(fact, _, _)| fact)
-            .collect();
-        assert_eq!(limited, first_two);
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn dropping_identity_vectors_leaves_another_bases_vectors_alone() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let (_, prose) = chunk(&pool, kb, None).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[prose]).await?;
-        name_vectors::set(&pool, kb, &[(pushed_name, pushed, vec![1.0, 0.0, 0.0])]).await?;
-        named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        in_kb(|pool, other_kb, other_project, _| async move {
-            let (_, other_prose) = chunk(&pool, other_kb, None).await?;
-            let written = holder(&pool, other_kb, Some(other_project), "acme/a.ts").await?;
-            let written_name = named(&pool, other_kb, written, "acme/a.ts", &[other_prose]).await?;
-            name_vectors::set(
-                &pool,
-                other_kb,
-                &[(written_name, written, vec![1.0, 0.0, 0.0])],
-            )
-            .await?;
-            let mut tx = pool.begin().await?;
-            name_vectors::drop_with_identity_evidence(&mut tx, &[pushed_name, written_name])
-                .await?;
-            tx.commit().await?;
-            assert_eq!(
-                (vectors(&pool, kb).await?, vectors(&pool, other_kb).await?),
-                (Vec::<Uuid>::new(), vec![written_name])
-            );
-            Ok(())
-        })
-        .await
-    })
-    .await
-}
-
-async fn skips(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
+/// The name facts recorded as identities in `kb` (#1472).
+async fn marked(pool: &PgPool, kb: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT fact_id FROM name_vector_skips WHERE kb_id = $1 ORDER BY fact_id",
+        "SELECT m.fact_id FROM identity_names m JOIN facts f ON f.id = m.fact_id
+          WHERE f.kb_id = $1 ORDER BY m.fact_id",
     )
     .bind(kb)
     .fetch_all(pool)
     .await?)
 }
 
-/// What the next batch does: how many it skipped, and which names it hands out to embed.
-async fn next(pool: &PgPool, kb: Uuid) -> anyhow::Result<(usize, Vec<Uuid>)> {
-    let batch = name_vectors::next_batch(pool, kb, 10).await?;
-    Ok((
-        batch.skipped,
-        batch.names.iter().map(|(f, _, _)| *f).collect(),
-    ))
+async fn document_of(pool: &PgPool, chunk: Uuid) -> anyhow::Result<Uuid> {
+    Ok(
+        sqlx::query_scalar("SELECT document_id FROM chunks WHERE id = $1")
+            .bind(chunk)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
-/// RC-017: a batch writes down the identity names it skips, and the next batch starts after them
-/// instead of checking their evidence again.
 #[tokio::test]
-async fn a_backfill_batch_remembers_identity_names_and_starts_after_them() -> anyhow::Result<()> {
+async fn a_prose_only_name_still_gets_its_vector_beside_an_identity_name() -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
         let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
         let (_, prose) = chunk(&pool, kb, None).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        let written = holder(&pool, kb, Some(project), "acme/b.ts").await?;
-        let written_name = named(&pool, kb, written, "acme/b.ts", &[prose]).await?;
-        let later = holder(&pool, kb, Some(project), "acme/c.ts").await?;
-        let later_name = named(&pool, kb, later, "acme/c.ts", &[prose]).await?;
-
-        let first = name_vectors::next_batch(&pool, kb, 2).await?;
-        assert_eq!(first.skipped, 1);
-        assert_eq!(
-            first.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>(),
-            vec![written_name]
-        );
-        assert_eq!(skips(&pool, kb).await?, vec![pushed_name]);
-
-        name_vectors::set(&pool, kb, &[(written_name, written, vec![1.0, 0.0, 0.0])]).await?;
-        let second = name_vectors::next_batch(&pool, kb, 2).await?;
-        assert_eq!(second.skipped, 0, "the identity name is not checked again");
-        assert_eq!(
-            second.names.iter().map(|(f, _, _)| *f).collect::<Vec<_>>(),
-            vec![later_name]
-        );
+        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let file_name = named(&pool, kb, file, "acme/a.ts", &[identity]).await?;
+        let nickname = holder(&pool, kb, Some(project), "the parser").await?;
+        let nickname_name = named(&pool, kb, nickname, "the parser", &[prose]).await?;
+        let pending = name_vectors::pending(&pool, kb, 100).await?;
+        let items: Vec<_> = pending
+            .into_iter()
+            .map(|(fact, entity, _)| (fact, entity, vec![1.0, 0.0, 0.0]))
+            .collect();
+        name_vectors::set(&pool, kb, &items).await?;
+        assert_eq!(vectors(&pool, kb).await?, vec![nickname_name]);
+        assert_eq!(marked(&pool, kb).await?, vec![file_name]);
         Ok(())
     })
     .await
 }
 
-/// RC-017: a skip stands only while its witness does. When the name's identity evidence is
-/// deleted, the next batch hands the name out to embed.
 #[tokio::test]
-async fn a_skipped_name_is_checked_again_when_its_identity_evidence_goes() -> anyhow::Result<()> {
-    in_kb(|pool, kb, project, _| async move {
-        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        assert_eq!(next(&pool, kb).await?, (1, vec![]));
-        assert_eq!(next(&pool, kb).await?, (0, vec![]));
-
-        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1")
-            .bind(pushed_name)
-            .execute(&pool)
-            .await?;
-        assert_eq!(next(&pool, kb).await?, (0, vec![pushed_name]));
-        Ok(())
-    })
-    .await
-}
-
-/// RC-017: evidence moved off its document breaks the witness too; an edit that keeps fact and
-/// document (the quote) leaves the skip standing.
-#[tokio::test]
-async fn evidence_moved_off_its_document_ends_the_skip_and_a_quote_edit_does_not(
+async fn the_end_of_an_identity_documents_extraction_marks_its_name_and_drops_the_prose_vector(
 ) -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
         let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        assert_eq!(next(&pool, kb).await?, (1, vec![]));
+        let (_, prose) = chunk(&pool, kb, None).await?;
+        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let file_name = named(&pool, kb, file, "acme/a.ts", &[prose]).await?;
+        name_vectors::set(&pool, kb, &[(file_name, file, vec![1.0, 0.0, 0.0])]).await?;
+        assert_eq!(marked(&pool, kb).await?, Vec::<Uuid>::new());
 
-        sqlx::query("UPDATE fact_evidence SET quote = 'edited' WHERE fact_id = $1")
-            .bind(pushed_name)
-            .execute(&pool)
-            .await?;
-        assert_eq!(next(&pool, kb).await?, (0, vec![]));
-        sqlx::query("UPDATE fact_evidence SET document_id = NULL WHERE fact_id = $1")
-            .bind(pushed_name)
-            .execute(&pool)
-            .await?;
-        assert_eq!(next(&pool, kb).await?, (0, vec![pushed_name]));
+        named(&pool, kb, file, "acme/a.ts", &[identity]).await?;
+        name_vectors::drop_for_document(&pool, document_of(&pool, identity).await?).await?;
+        assert_eq!(marked(&pool, kb).await?, vec![file_name]);
+        assert_eq!(vectors(&pool, kb).await?, Vec::<Uuid>::new());
         Ok(())
     })
     .await
 }
 
-/// RC-017: a source that stops being an identity source ends its names' skips; a config change
-/// that keeps it one does not.
 #[tokio::test]
-async fn a_source_leaving_identity_ends_the_skips_it_witnessed() -> anyhow::Result<()> {
+async fn turning_the_flag_on_marks_the_sources_names_and_not_prose_names() -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
-        let (source, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
-        assert_eq!(next(&pool, kb).await?, (1, vec![]));
+        let (source, pushed) = chunk(&pool, kb, Some(json!({}))).await?;
+        let (_, prose) = chunk(&pool, kb, None).await?;
+        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let file_name = named(&pool, kb, file, "acme/a.ts", &[pushed]).await?;
+        let other = holder(&pool, kb, Some(project), "acme/b.ts").await?;
+        named(&pool, kb, other, "acme/b.ts", &[prose]).await?;
+        assert_eq!(marked(&pool, kb).await?, Vec::<Uuid>::new());
 
-        let set_config = |config: serde_json::Value| {
-            sqlx::query("UPDATE sources SET config = $2 WHERE id = $1")
-                .bind(source)
-                .bind(config)
-                .execute(&pool)
-        };
-        set_config(json!({"names": "identity", "note": "still"})).await?;
-        assert_eq!(next(&pool, kb).await?, (0, vec![]));
-        set_config(json!({})).await?;
-        assert_eq!(next(&pool, kb).await?, (0, vec![pushed_name]));
+        let config = json!({"names": "identity"});
+        sources::update(&pool, source, None, Some(&config), None, None, None).await?;
+        assert_eq!(marked(&pool, kb).await?, vec![file_name]);
         Ok(())
     })
     .await
 }
 
-/// RC-017: when the witness goes but other identity evidence remains, the name is checked again,
-/// skipped again, and the skip takes the new witness.
 #[tokio::test]
-async fn a_lost_witness_is_replaced_when_other_identity_evidence_remains() -> anyhow::Result<()> {
+async fn turning_the_flag_off_clears_the_mark_unless_another_identity_source_names_it(
+) -> anyhow::Result<()> {
     in_kb(|pool, kb, project, _| async move {
-        let (_, first) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let (_, second) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
-        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
-        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[first, second]).await?;
-        assert_eq!(next(&pool, kb).await?, (1, vec![]));
-        let witness: Uuid =
-            sqlx::query_scalar("SELECT chunk_id FROM name_vector_skips WHERE fact_id = $1")
-                .bind(pushed_name)
-                .fetch_one(&pool)
-                .await?;
+        let identity = json!({"names": "identity"});
+        let (source, first) = chunk(&pool, kb, Some(identity.clone())).await?;
+        let (_, second) = chunk(&pool, kb, Some(identity)).await?;
+        let sole = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        named(&pool, kb, sole, "acme/a.ts", &[first]).await?;
+        let shared = holder(&pool, kb, Some(project), "acme/b.ts").await?;
+        let shared_name = named(&pool, kb, shared, "acme/b.ts", &[first, second]).await?;
+        assert_eq!(marked(&pool, kb).await?.len(), 2);
 
-        sqlx::query("DELETE FROM fact_evidence WHERE fact_id = $1 AND chunk_id = $2")
-            .bind(pushed_name)
-            .bind(witness)
+        sources::update(&pool, source, None, Some(&json!({})), None, None, None).await?;
+        assert_eq!(marked(&pool, kb).await?, vec![shared_name]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_merge_marks_the_surviving_name_and_undoing_it_clears_the_mark() -> anyhow::Result<()> {
+    use utopia_store::resolution::{merge_entities, revert_merge};
+    in_kb(|pool, kb, project, _| async move {
+        let (_, identity) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let (_, prose) = chunk(&pool, kb, None).await?;
+        let keeper = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let kept_name = named(&pool, kb, keeper, "acme/a.ts", &[prose]).await?;
+        name_vectors::set(&pool, kb, &[(kept_name, keeper, vec![1.0, 0.0, 0.0])]).await?;
+        let pushed = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let pushed_name = named(&pool, kb, pushed, "acme/a.ts", &[identity]).await?;
+
+        let merge = merge_entities(&pool, kb, pushed, keeper, None, "test").await?;
+        assert!(marked(&pool, kb).await?.contains(&kept_name));
+        assert_eq!(vectors(&pool, kb).await?, Vec::<Uuid>::new());
+
+        revert_merge(&pool, kb, merge).await?;
+        assert_eq!(marked(&pool, kb).await?, vec![pushed_name]);
+        Ok(())
+    })
+    .await
+}
+
+/// Writes a name's evidence from a source configured as `initial` while a transaction that
+/// switches it to `next` is still open, and commits that transaction after the write has had time
+/// to run. Switching the flag off clears the marks, as `sources::update` does. Returns the name
+/// and the marked names.
+async fn evidence_written_during_a_switch(
+    pool: &PgPool,
+    kb: Uuid,
+    project: Uuid,
+    initial: serde_json::Value,
+    next: serde_json::Value,
+) -> anyhow::Result<(Uuid, Vec<Uuid>)> {
+    let (source, chunk_id) = chunk(pool, kb, Some(initial)).await?;
+    let file = holder(pool, kb, Some(project), "acme/a.ts").await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE sources SET config = $2 WHERE id = $1")
+        .bind(source)
+        .bind(&next)
+        .execute(&mut *tx)
+        .await?;
+    name_vectors::clear_for_source(&mut tx, source).await?;
+    let writer = tokio::spawn({
+        let pool = pool.clone();
+        async move { named(&pool, kb, file, "acme/a.ts", &[chunk_id]).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tx.commit().await?;
+    let name = writer.await??;
+    Ok((name, marked(pool, kb).await?))
+}
+
+#[tokio::test]
+async fn evidence_written_while_the_flag_is_switching_on_is_marked() -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (name, marks) = evidence_written_during_a_switch(
+            &pool,
+            kb,
+            project,
+            json!({}),
+            json!({"names": "identity"}),
+        )
+        .await?;
+        assert_eq!(marks, vec![name]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn evidence_written_while_the_flag_is_switching_off_is_not_marked() -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (_, marks) = evidence_written_during_a_switch(
+            &pool,
+            kb,
+            project,
+            json!({"names": "identity"}),
+            json!({}),
+        )
+        .await?;
+        assert_eq!(marks, Vec::<Uuid>::new());
+        Ok(())
+    })
+    .await
+}
+
+/// Writes `fact`'s evidence from `chunk_id` in a transaction left open while `change` runs, and
+/// fails if `change` waits for that transaction.
+async fn runs_beside_open_evidence<T>(
+    pool: &PgPool,
+    chunk_id: Uuid,
+    fact: Uuid,
+    change: impl std::future::Future<Output = utopia_core::AppResult<T>>,
+) -> anyhow::Result<()> {
+    let mut writer = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO fact_evidence (fact_id, chunk_id, document_id)
+         SELECT $1, id, document_id FROM chunks WHERE id = $2",
+    )
+    .bind(fact)
+    .bind(chunk_id)
+    .execute(&mut *writer)
+    .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), change).await??;
+    writer.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn evidence_for_a_fact_that_is_no_name_does_not_hold_up_a_flag_switch() -> anyhow::Result<()>
+{
+    in_kb(|pool, kb, project, _| async move {
+        let (source, chunk_id) = chunk(&pool, kb, Some(json!({}))).await?;
+        let (fact, subject, object) = (
+            Uuid::now_v7(),
+            holder(&pool, kb, Some(project), "acme/a.ts").await?,
+            holder(&pool, kb, Some(project), "acme/b.ts").await?,
+        );
+        sqlx::query("INSERT INTO facts (id, kb_id, subject_id, object_id) VALUES ($1, $2, $3, $4)")
+            .bind(fact)
+            .bind(kb)
+            .bind(subject)
+            .bind(object)
             .execute(&pool)
             .await?;
-        assert_eq!(next(&pool, kb).await?, (1, vec![]));
-        let replaced: Uuid =
-            sqlx::query_scalar("SELECT chunk_id FROM name_vector_skips WHERE fact_id = $1")
-                .bind(pushed_name)
-                .fetch_one(&pool)
-                .await?;
-        assert_ne!(replaced, witness);
-        assert_eq!(next(&pool, kb).await?, (0, vec![]));
-        Ok(())
+        let config = json!({"names": "identity"});
+        let switch = sources::update(&pool, source, None, Some(&config), None, None, None);
+        runs_beside_open_evidence(&pool, chunk_id, fact, switch).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn identity_name_evidence_does_not_hold_up_a_rename_of_its_source() -> anyhow::Result<()> {
+    in_kb(|pool, kb, project, _| async move {
+        let (source, chunk_id) = chunk(&pool, kb, Some(json!({"names": "identity"}))).await?;
+        let file = holder(&pool, kb, Some(project), "acme/a.ts").await?;
+        let name = live_name(&pool, file).await?;
+        let rename = sources::update(&pool, source, Some("renamed"), None, None, None, None);
+        runs_beside_open_evidence(&pool, chunk_id, name, rename).await
     })
     .await
 }
