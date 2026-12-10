@@ -251,7 +251,7 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
 /// The queued job reads the current binding when it runs, which is after the run that holds the lock, so a binding written before this
 /// call is still projected. It takes the try-lock path of its own and defers while the base is busy (0051).
 pub async fn materialize_or_queue(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
-    if let Ok(outcome) = materialize(pool, kb_id).await {
+    if let Some(outcome) = try_materialize(pool, kb_id).await? {
         return Ok(Some(outcome));
     }
     crate::jobs::enqueue_unless_queued(
