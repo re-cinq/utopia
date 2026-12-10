@@ -186,6 +186,27 @@ impl Fx {
         .await?)
     }
 
+    async fn seed_review_words(&self, words: i32) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO entities(id,kb_id,canonical_name,specific_type)
+                 SELECT gen_random_uuid(), $1, 'entity' || n, 'word' || lpad(n::text,2,'0')
+                   FROM generate_series(1,$2) n",
+        )
+        .bind(self.kb)
+        .bind(words)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO type_bindings(id,kb_id,kind_word,status,decided_by)
+                 SELECT gen_random_uuid(), kb_id, specific_type, 'none', 'agent'
+                   FROM entities WHERE kb_id=$1 AND specific_type IS NOT NULL",
+        )
+        .bind(self.kb)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn requests(&self) -> usize {
         self.model.requests.lock().unwrap().len()
     }
@@ -316,6 +337,81 @@ fn user_text(request: &Value) -> String {
         .filter_map(|m| m["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A word-only backlog takes at most ten calls per job. The continuation starts
+/// from the committed reviews and keeps evidence for a new class across rounds.
+#[tokio::test]
+async fn ontology_word_backlog_continues_in_bounded_rounds() -> anyhow::Result<()> {
+    let calls = 10;
+    let mut replies = vec![json!({ "p": [], "existing": [] }); calls + 1];
+    let new_class = json!({
+        "p": [{"kind":"class", "key":"new_class", "label":"New class", "definition":"new class",
+               "parents":[], "s":[], "k":[0], "q":[0]}],
+        "existing":[]
+    });
+    replies[0] = new_class.clone();
+    replies[calls] = new_class;
+    let Some(f) = Fx::new(replies).await? else {
+        return Ok(());
+    };
+    f.seed_question().await?;
+    f.seed_review_words(61).await?;
+    propose_with(&f.state, f.kb, true).await?;
+    assert_eq!(f.requests().await, calls);
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 60);
+    let next: Value = sqlx::query_scalar(
+        "DELETE FROM jobs WHERE kind='propose_ontology' AND payload->>'kb_id'=$1 RETURNING payload",
+    )
+    .bind(f.kb.to_string())
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(next, json!({"kb_id":f.kb,"glossary":"full"}));
+    propose_with(&f.state, f.kb, true).await?;
+    assert_eq!(f.requests().await, calls + 1);
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 61);
+    let proposal =
+        utopia_store::ontology::open_proposal(&f.pool, f.kb, "entity_types", "new_class")
+            .await?
+            .expect("new class spanning both rounds");
+    assert_eq!(
+        proposal.signatures["kind_words"],
+        json!(["word01", "word61"])
+    );
+    assert!(f.queued().await?.is_empty());
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_failed_ontology_round_uses_the_job_retry_budget() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!("invalid response"); 10]).await? else {
+        return Ok(());
+    };
+    f.seed_question().await?;
+    f.seed_review_words(61).await?;
+    assert!(propose(&f.state, f.kb).await.is_err());
+    assert_eq!(f.requests().await, 10);
+    assert!(f.queued().await?.is_empty());
+    assert!(agent_reviews::list(&f.pool, f.kb).await?.is_empty());
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_claimed_ontology_continuation_defers_while_the_previous_round_unlocks(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![]).await? else {
+        return Ok(());
+    };
+    let mut guard = f.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('propose_ontology'), hashtext($1))")
+        .bind(f.kb.to_string())
+        .execute(&mut *guard)
+        .await?;
+    let error = propose(&f.state, f.kb).await.unwrap_err();
+    assert!(utopia_core::error::is_deferred(&error).is_some());
+    guard.rollback().await?;
+    assert_eq!(f.requests().await, 0);
+    f.cleanup().await
 }
 
 #[tokio::test]

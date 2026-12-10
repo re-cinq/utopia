@@ -166,3 +166,35 @@ async fn a_value_the_datatype_cannot_read_is_a_drop_row_until_it_can() -> anyhow
         .await?;
     run
 }
+
+#[tokio::test]
+async fn recompute_processes_multiple_candidate_pages_and_can_repeat_in_one_transaction(
+) -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    crate::db::migrate(&pool).await?;
+    let f = seed(&pool).await?;
+    let result = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase)
+            SELECT gen_random_uuid(),f.kb_id,f.subject_id,jsonb_build_object('value', n),'open',f.phrase
+              FROM facts f CROSS JOIN generate_series(1,513) n WHERE f.kb_id=$1 AND f.layer='open'")
+            .bind(f.kb).execute(&mut *tx).await?;
+        let (first, _) = materialize_in_tx(&mut tx, f.kb).await?;
+        assert_eq!(first.added, 513);
+        let (second, _) = materialize_in_tx(&mut tx, f.kb).await?;
+        assert_eq!(second.added, 0);
+        let sources: i64 = sqlx::query_scalar("SELECT count(*) FROM typed_fact_sources src JOIN facts f ON f.id=src.fact_id WHERE f.kb_id=$1")
+            .bind(f.kb).fetch_one(&mut *tx).await?;
+        assert_eq!(sources, 513);
+        tx.rollback().await?;
+        anyhow::Ok(())
+    }.await;
+    sqlx::query("DELETE FROM organizations WHERE id=$1")
+        .bind(f.org)
+        .execute(&pool)
+        .await?;
+    result
+}
