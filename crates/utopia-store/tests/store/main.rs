@@ -22,7 +22,7 @@
 //!   the corrected and duplicate rows are found across the whole DB, and it can change rows that another test is materialising or rewriting.
 //! - `a_row_a_rule_implied_follows_its_statements`: runs migration 0101 verbatim; likewise does not filter by kb —
 //!   it recomputes the witnesses of typed rows across the whole DB by source, and can change rows that another test is materialising.
-//! - `a_document_waits_for_one_extraction`: runs migration 9011 verbatim; it deletes the duplicate extractions queued across the whole DB,
+//! - `a_statements_document_waits_for_one_queued_extraction`: runs migration 9027 verbatim; it deletes the duplicate statements extractions queued across the whole DB,
 //!   without filtering by kb, and would delete extractions another test has queued.
 //! - `pushed_statements_move_to_their_own_queue`: runs migration 9018's data statement verbatim; it moves queued extractions across the whole DB, without filtering by kb, and would move ones another test has queued.
 //! - `a_due_base_is_queued_once`: `queue_due_inferences` scans every KB that is due across the whole DB. KBs created since 0050 have inference switched on
