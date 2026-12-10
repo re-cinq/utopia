@@ -2,8 +2,8 @@
 //! concurrency above the pool is clamped; and the time limits by kind.
 
 use super::{
-    claim_cap, should_probe, still_paused_report_due, time_limit_for, NO_CHAT_LANE, PROBE_AFTER,
-    PROBE_EVERY, STILL_PAUSED_EVERY,
+    aborts_at_time_limit, claim_cap, should_probe, still_paused_report_due, time_limit_for,
+    NO_CHAT_LANE, PROBE_AFTER, PROBE_EVERY, STILL_PAUSED_EVERY,
 };
 use std::time::{Duration, Instant};
 
@@ -46,19 +46,21 @@ fn a_pool_too_small_for_the_reserve_still_runs_one_job() {
 
 #[test]
 fn a_pause_with_nothing_of_ours_running_is_checked_against_the_pool_at_once() {
-    assert!(should_probe(0, Duration::ZERO, None));
+    assert!(should_probe(0, Duration::ZERO, PROBE_AFTER, None));
 }
 
 #[test]
 fn a_pause_while_jobs_run_is_checked_against_the_pool_after_30_seconds() {
-    assert!(!should_probe(5, Duration::from_secs(29), None));
-    assert!(should_probe(5, PROBE_AFTER, None));
+    let after = PROBE_AFTER;
+    assert!(!should_probe(5, Duration::from_secs(29), after, None));
+    assert!(should_probe(5, PROBE_AFTER, after, None));
 }
 
 #[test]
 fn the_pool_is_checked_at_most_once_every_5_seconds() {
-    assert!(!should_probe(0, PROBE_AFTER, Some(Duration::from_secs(4))));
-    assert!(should_probe(0, PROBE_AFTER, Some(PROBE_EVERY)));
+    let four = Some(Duration::from_secs(4));
+    assert!(!should_probe(0, PROBE_AFTER, PROBE_AFTER, four));
+    assert!(should_probe(0, PROBE_AFTER, PROBE_AFTER, Some(PROBE_EVERY)));
 }
 
 #[test]
@@ -76,4 +78,30 @@ fn the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6() {
     assert_eq!(hours("extract_document"), 6);
     assert_eq!(hours("govern"), 6);
     assert_eq!(hours("a_kind_no_one_has_named"), 6);
+}
+
+#[test]
+fn a_kind_that_leaves_a_lock_or_a_status_behind_is_not_aborted() {
+    for kind in [
+        "align_phrases",
+        "align_types",
+        "propose_ontology",
+        "govern",
+        "build_vector_index",
+        "sync_source",
+        "extract_document",
+        "extract_statements",
+        "process_document",
+        "memory_ingest",
+        "hydrate_rss_entry",
+    ] {
+        assert!(!aborts_at_time_limit(kind), "{kind} must not be aborted");
+    }
+    for kind in [
+        "materialize_typed",
+        "materialize_inferences",
+        "reattest_facts",
+    ] {
+        assert!(aborts_at_time_limit(kind), "{kind} may be aborted");
+    }
 }

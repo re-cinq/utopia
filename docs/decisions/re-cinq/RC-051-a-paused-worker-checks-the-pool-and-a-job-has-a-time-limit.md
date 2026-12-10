@@ -45,10 +45,13 @@ settings is clamped too; each clamped value is logged once.
 
 **A pause for connections is checked against the pool itself, not only its counters: at once when
 nothing of ours is running, otherwise once the pause has lasted 30 s, and at most once every 5 s.**
-([validated by a_pause_with_nothing_of_ours_running_is_checked_against_the_pool_at_once](crates/utopia-store/src/jobs_stall_tests.rs#L48), [a_pause_while_jobs_run_is_checked_against_the_pool_after_30_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L53), [the_pool_is_checked_at_most_once_every_5_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L59))
+([validated by a_pause_with_nothing_of_ours_running_is_checked_against_the_pool_at_once](crates/utopia-store/src/jobs_stall_tests.rs#L48), [a_pause_while_jobs_run_is_checked_against_the_pool_after_30_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L53), [the_pool_is_checked_at_most_once_every_5_seconds](crates/utopia-store/src/jobs_stall_tests.rs#L60))
 **The check is a real `acquire` with a 2 s timeout. If a connection comes, it goes straight back and
 the worker claims one job; if not, the pause goes on.** ([validated by a_paused_worker_claims_when_the_pool_has_a_connection](crates/utopia-store/tests/a_paused_worker_claims_when_the_pool_has_a_connection.rs#L16))
-A memory pause is not checked this way: memory has no such counter to doubt.
+**Before it claims after such a check, the worker reads memory: the connection gate stops before
+memory, so a check that found a connection claims nothing while memory is over its share and a job
+of ours runs.** ([validated by a_probe_does_not_claim_while_memory_is_short](crates/utopia-store/tests/a_probe_does_not_claim_while_memory_is_short.rs#L19))
+A memory pause is not checked against the pool: memory has no such counter to doubt.
 
 **A job that needs the typed recompute does not wait for the base's `typed_materialize` lock.
 `align_phrases` calls `materialize::materialize_or_queue`: it recomputes when it gets the lock, and
@@ -59,11 +62,19 @@ alignment decided is left unprojected. The blocking `materialize::materialize` s
 job calls it.
 
 **Each job runs within a time limit by kind (`jobs::time_limit_for`): 24 h for `materialize_typed`
-and `align_phrases`, 12 h for other work over a whole base or source, 6 h for everything else.** ([validated by the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6](crates/utopia-store/src/jobs_stall_tests.rs#L65))
-**Past it, the worker aborts the handler's task and waits until its future is dropped, so a
+and `align_phrases`, 12 h for other work over a whole base or source, 6 h for everything else.** ([validated by the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6](crates/utopia-store/src/jobs_stall_tests.rs#L67))
+**Past it, for a kind that may be aborted, the worker aborts the handler's task and waits until its future is dropped, so a
 connection it held goes back to the pool and its transaction rolls back. The job is recorded as
 failed with "job exceeded its time limit of N s", the ordinary backoff and attempt budget apply, and
 its slot is free for the next job.** ([validated by a_job_past_its_time_limit_fails_and_frees_its_slot](crates/utopia-store/tests/a_job_past_its_time_limit_fails_and_frees_its_slot.rs#L23))
+**Kinds whose abort would leave something behind that only their handler undoes are not aborted
+(`jobs::aborts_at_time_limit`): a session advisory lock held on the pooled connection, which would
+make every later run of the base skip as "already running" (`align_phrases`, `align_types`,
+`propose_ontology`, `govern`, `build_vector_index`), or a status row set before the work and closed
+after it, which would stay in progress until the next start (`sync_source`, the extractions,
+`process_document`, `memory_ingest`, `hydrate_rss_entry`). Past its limit such a job is logged once
+as "job over its time limit" with its id, kind and limit, counted, and left to finish.** ([validated by a_kind_that_leaves_a_lock_or_a_status_behind_is_not_aborted](crates/utopia-store/src/jobs_stall_tests.rs#L84), [a_job_that_holds_a_lock_runs_past_its_time_limit](crates/utopia-store/tests/a_job_that_holds_a_lock_runs_past_its_time_limit.rs#L13))
+
 The limits only free futures that hang; they are not speed targets. A limit below a job's real run
 time would stop it on every attempt, so it would never finish. The full `materialize_typed` of the
 largest base currently runs for more than 8 h, most of it in the source cleanup, and `align_phrases`
@@ -81,6 +92,8 @@ ends with that recompute, so both get 24 h until that step is faster. Other whol
   kind's limit now fails after its attempts instead of running on; `time_limit_for` is the place to
   raise it. The limits are chosen far above every run seen so far. The handler wrapper in `main` (alerting, job metrics) does not run for a job stopped
   this way; the worker's own "job execution failed" line does.
+- A hung job of a kind that is not aborted still holds its slot; the "job over its time limit" line
+  and the restart's reclaim (RC-025) are what end it.
 - An abort takes effect at the handler's next `.await`. A handler stuck in code that never yields is
   not stopped; the worker then gives the slot back after 10 s and logs an error. A statement the
   dropped future had sent may still run on the server until it ends.

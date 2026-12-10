@@ -1,4 +1,4 @@
-//! RC-051: a job whose handler never finishes is stopped at its time limit. Its future is dropped, the job is recorded as failed
+//! RC-051: a job of a kind that may be aborted, whose handler never finishes, is stopped at its time limit. Its future is dropped, the job is recorded as failed
 //! with the time-limit error, and its slot is free again, so the next job is claimed and runs.
 //!
 //! Starts the real `run_worker_with`, which claims any queued task in the database, so it is its own binary (see `tests/store/main.rs`).
@@ -41,7 +41,7 @@ async fn a_job_past_its_time_limit_fails_and_frees_its_slot() -> anyhow::Result<
                     job.payload["limit_test"] == ours.as_str(),
                     "not this test's job"
                 );
-                if job.kind == "govern" {
+                if job.kind == "reattest_facts" {
                     let _guard = Dropped(dropped);
                     std::future::pending::<()>().await;
                 }
@@ -58,7 +58,7 @@ async fn a_job_past_its_time_limit_fails_and_frees_its_slot() -> anyhow::Result<
         // The one that never finishes is due first; one attempt, so the time limit fails it for good
         let stuck: i64 = sqlx::query_scalar(
             "INSERT INTO jobs (kind, payload, max_attempts, run_at)
-             VALUES ('govern', $1, 1, now() - interval '101 years') RETURNING id",
+             VALUES ('reattest_facts', $1, 1, now() - interval '101 years') RETURNING id",
         )
         .bind(serde_json::json!({ "limit_test": mark }))
         .fetch_one(&pool)

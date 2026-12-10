@@ -1070,14 +1070,15 @@ pub fn still_paused_report_due(last_report: Instant, now: Instant) -> bool {
 ///
 /// The counters behind [`free_connections`] can stay at zero while the database has few backends for the app: on 2026-12-10 they
 /// did for six and a half hours, and the worker claimed nothing. A check is due when nothing of ours is running (then the connections
-/// are held elsewhere, and only the pool can say whether one is free) or when the pause has lasted [`PROBE_AFTER`], and at most once
-/// per [`PROBE_EVERY`].
+/// are held elsewhere, and only the pool can say whether one is free) or when the pause has lasted `probe_after` ([`PROBE_AFTER`]),
+/// and at most once per [`PROBE_EVERY`].
 pub fn should_probe(
     jobs_running: usize,
     paused_for: Duration,
+    probe_after: Duration,
     since_last_probe: Option<Duration>,
 ) -> bool {
-    (jobs_running == 0 || paused_for >= PROBE_AFTER)
+    (jobs_running == 0 || paused_for >= probe_after)
         && since_last_probe.is_none_or(|since| since >= PROBE_EVERY)
 }
 
@@ -1088,9 +1089,9 @@ async fn pool_hands_out_a_connection(pool: &PgPool, wait: Duration) -> bool {
 
 /// How long one job of `kind` may run before the worker stops it (RC-051).
 ///
-/// On the limit the worker aborts the handler's task: its future is dropped, so a connection it holds goes back to the pool and a
-/// transaction it has open rolls back. The job is recorded as failed with "job exceeded its time limit of N s", and the ordinary
-/// backoff and attempt budget apply. The limit is only there to free a future that hangs, which would otherwise hold its slot until
+/// On the limit the worker aborts the handler's task, if [`aborts_at_time_limit`] allows it for the kind: its future is dropped, so
+/// a connection it holds goes back to the pool and a transaction it has open rolls back. The job is recorded as failed with "job
+/// exceeded its time limit of N s", and the ordinary backoff and attempt budget apply. The limit is only there to free a future that hangs, which would otherwise hold its slot until
 /// the process ends. It is not a speed target: a limit below a job's real run time would stop that job on every attempt, so it would
 /// never finish. Every limit is therefore far above the longest run seen:
 ///
@@ -1115,6 +1116,36 @@ pub fn time_limit_for(kind: &str) -> Duration {
     }
 }
 
+/// Whether the worker may abort a job of `kind` at its time limit (RC-051). Otherwise it logs "job over its time limit" once and lets
+/// the job run on.
+///
+/// Dropping a handler's future rolls back its open transaction, but not what it set up outside one, and only its handler undoes that:
+/// - a session advisory lock (`pg_try_advisory_lock` with an explicit unlock) stays held on the pooled connection, so every later run
+///   of the base would skip as "already running": `align_phrases`, `align_types`, `propose_ontology`, `govern` and `build_vector_index`;
+/// - a status row set before the work and closed after it stays `running` or in progress until the next start reclaims it: a source
+///   sync (`mark_running`), an extraction (`graph_status`), a processing or memory intake (the document's status), and the hydration of
+///   a feed entry.
+///
+/// Every other kind does its writes in transactions or in batches that a later run takes up again, so an abort is safe.
+pub fn aborts_at_time_limit(kind: &str) -> bool {
+    !LEFT_RUNNING_AT_LIMIT.contains(&kind)
+}
+
+/// The kinds [`aborts_at_time_limit`] leaves running.
+const LEFT_RUNNING_AT_LIMIT: [&str; 11] = [
+    "align_phrases",
+    "align_types",
+    "propose_ontology",
+    "govern",
+    "build_vector_index",
+    "sync_source",
+    "extract_document",
+    "extract_statements",
+    "process_document",
+    "memory_ingest",
+    "hydrate_rss_entry",
+];
+
 /// What the claim loop sees, shared with telemetry (RC-051): the jobs running on the regular slots and on the reserved lane, and
 /// since when claiming has been paused.
 #[derive(Debug, Clone, Default)]
@@ -1125,6 +1156,8 @@ pub struct WorkerGauges {
     pub in_lane: Arc<AtomicUsize>,
     /// When claiming paused, in Unix milliseconds; 0 while the worker claims
     pub paused_since_ms: Arc<AtomicI64>,
+    /// Jobs that ran past their time limit and were left running, since the worker started
+    pub over_limit: Arc<AtomicUsize>,
 }
 
 impl WorkerGauges {
@@ -1153,6 +1186,8 @@ impl WorkerGauges {
 pub struct WorkerOptions {
     /// The time limit of one job by its kind ([`time_limit_for`]); tests inject a short one
     pub time_limit: fn(&str) -> Duration,
+    /// How long a pause for connections lasts, while jobs run, before the pool is checked ([`PROBE_AFTER`]); tests inject a short one
+    pub probe_after: Duration,
     /// The free connections the headroom gate reads ([`free_connections`]); tests inject counters that are wrong
     pub free_connections: fn(&PgPool) -> u32,
     /// What the claim loop sees, for metrics
@@ -1163,6 +1198,7 @@ impl Default for WorkerOptions {
     fn default() -> Self {
         Self {
             time_limit: time_limit_for,
+            probe_after: PROBE_AFTER,
             free_connections,
             gauges: WorkerGauges::default(),
         }
@@ -1336,6 +1372,7 @@ pub async fn run_worker_with<M, F, Fut>(
 {
     let WorkerOptions {
         time_limit,
+        probe_after,
         free_connections: counted_free,
         gauges,
     } = options;
@@ -1454,13 +1491,23 @@ pub async fn run_worker_with<M, F, Fut>(
             };
             let since_last_probe = last_probe.map(|at| now.duration_since(at));
             let probe = matches!(reason, PauseReason::Connections { .. })
-                && should_probe(jobs_running, paused_for, since_last_probe);
+                && should_probe(jobs_running, paused_for, probe_after, since_last_probe);
             if !probe {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
             last_probe = Some(now);
             if !pool_hands_out_a_connection(&pool, PROBE_WAIT).await {
+                continue;
+            }
+            // The gate stopped at connections and never read memory: read it now, with the same exception for a worker running nothing
+            let memory = may_claim(Headroom {
+                free_connections: MIN_FREE_CONNECTIONS,
+                memory: memory_use(),
+            })
+            .err();
+            if pause_for(memory, jobs_running).is_some() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
             tracing::info!(
@@ -1512,6 +1559,8 @@ pub async fn run_worker_with<M, F, Fut>(
                 let pool = pool.clone();
                 let handler = handler.clone();
                 let limit = time_limit(&job.kind);
+                let abort_at_limit = aborts_at_time_limit(&job.kind);
+                let over_limit = gauges.over_limit.clone();
                 tokio::spawn(async move {
                     // **Handler panics must also be cleaned up.** If we call `handler(job).await` directly,
                     // a panic would take down this spawned future with it: `mark_failed`
@@ -1523,14 +1572,11 @@ pub async fn run_worker_with<M, F, Fut>(
                         let (handler, job) = (handler.clone(), job.clone());
                         tokio::spawn(async move { handler(job).await })
                     };
-                    let result = match tokio::time::timeout(limit, &mut inner).await {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(join)) => Err(anyhow::anyhow!(
-                            "job handler panicked (see stderr for details): {join}"
-                        )),
+                    let joined = match tokio::time::timeout(limit, &mut inner).await {
+                        Ok(joined) => Some(joined),
                         // Dropping a JoinHandle does not stop its task: abort it, and wait until the runtime has dropped the
                         // handler's future, so its connection is back in the pool and its transaction rolled back (RC-051)
-                        Err(_) => {
+                        Err(_) if abort_at_limit => {
                             inner.abort();
                             let dropped = tokio::time::timeout(ABORT_WAIT, &mut inner).await;
                             if dropped.is_err() {
@@ -1540,6 +1586,26 @@ pub async fn run_worker_with<M, F, Fut>(
                                     "job handler was not dropped within 10 s of its abort"
                                 );
                             }
+                            None
+                        }
+                        // A kind whose abort would leave a lock or a status behind runs on; the line makes a hung one visible
+                        Err(_) => {
+                            tracing::warn!(
+                                job_id = job.id,
+                                kind = %job.kind,
+                                limit_secs = limit.as_secs_f64(),
+                                "job over its time limit; left running, since stopping it would leave a lock or a status behind"
+                            );
+                            over_limit.fetch_add(1, Ordering::Relaxed);
+                            Some((&mut inner).await)
+                        }
+                    };
+                    let result = match joined {
+                        Some(Ok(r)) => r,
+                        Some(Err(join)) => Err(anyhow::anyhow!(
+                            "job handler panicked (see stderr for details): {join}"
+                        )),
+                        None => {
                             let secs = limit.as_secs_f64();
                             Err(anyhow::anyhow!("job exceeded its time limit of {secs} s"))
                         }
