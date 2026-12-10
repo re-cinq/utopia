@@ -58,16 +58,17 @@ The queued job reads the binding when it runs, after the run that holds the lock
 alignment decided is left unprojected. The blocking `materialize::materialize` stays for tests; no
 job calls it.
 
-**Each job runs within a time limit by kind (`jobs::time_limit_for`): 6 h for work over a whole base
-or source, 3 h for everything else.** ([validated by whole_base_work_gets_6_hours_and_other_work_3](crates/utopia-store/src/jobs_stall_tests.rs#L65))
+**Each job runs within a time limit by kind (`jobs::time_limit_for`): 24 h for `materialize_typed`
+and `align_phrases`, 12 h for other work over a whole base or source, 6 h for everything else.** ([validated by the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6](crates/utopia-store/src/jobs_stall_tests.rs#L65))
 **Past it, the worker aborts the handler's task and waits until its future is dropped, so a
 connection it held goes back to the pool and its transaction rolls back. The job is recorded as
 failed with "job exceeded its time limit of N s", the ordinary backoff and attempt budget apply, and
 its slot is free for the next job.** ([validated by a_job_past_its_time_limit_fails_and_frees_its_slot](crates/utopia-store/tests/a_job_past_its_time_limit_fails_and_frees_its_slot.rs#L23))
-The limits are not speed targets. A full `materialize_typed` of the largest base took 2 h 19 min
-in one measured run and more than 5 h in another, and `align_phrases` ends with that recompute, so
-whole-base work gets 6 h; model work and per-document intake take seconds to minutes, so 3 h is
-far from them.
+The limits only free futures that hang; they are not speed targets. A limit below a job's real run
+time would stop it on every attempt, so it would never finish. The full `materialize_typed` of the
+largest base currently runs for more than 8 h, most of it in the source cleanup, and `align_phrases`
+ends with that recompute, so both get 24 h until that step is faster. Other whole-base work gets
+12 h; model work, an extraction of a large document included, and per-document intake get 6 h.
 
 ## Consequences
 
@@ -76,9 +77,9 @@ far from them.
   at least one job every 5 s. It does not claim at full speed until the counters show room again.
 - With 64 configured and a pool of 44, 40 regular slots run; the slots kept for lanes 1 and 2
   (RC-030) are 5 each instead of 8. The system settings still show the configured number.
-- A job past its time limit uses an attempt like any failure. A whole-base run that truly needs more
-  than 6 h now fails after its attempts instead of running on; its kind's limit is the place to
-  raise it. The handler wrapper in `main` (alerting, job metrics) does not run for a job stopped
+- A job past its time limit uses an attempt like any failure. A run that truly needs longer than its
+  kind's limit now fails after its attempts instead of running on; `time_limit_for` is the place to
+  raise it. The limits are chosen far above every run seen so far. The handler wrapper in `main` (alerting, job metrics) does not run for a job stopped
   this way; the worker's own "job execution failed" line does.
 - An abort takes effect at the handler's next `.await`. A handler stuck in code that never yields is
   not stopped; the worker then gives the slot back after 10 s and logs an error. A statement the

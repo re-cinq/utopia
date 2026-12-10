@@ -1090,27 +1090,28 @@ async fn pool_hands_out_a_connection(pool: &PgPool, wait: Duration) -> bool {
 ///
 /// On the limit the worker aborts the handler's task: its future is dropped, so a connection it holds goes back to the pool and a
 /// transaction it has open rolls back. The job is recorded as failed with "job exceeded its time limit of N s", and the ordinary
-/// backoff and attempt budget apply. The limit is for a job whose future never finishes, which would otherwise hold its slot until the
-/// process ends. It is not a speed target, so it is generous:
+/// backoff and attempt budget apply. The limit is only there to free a future that hangs, which would otherwise hold its slot until
+/// the process ends. It is not a speed target: a limit below a job's real run time would stop that job on every attempt, so it would
+/// never finish. Every limit is therefore far above the longest run seen:
 ///
-/// - 6 h for work over a whole base or source: a full `materialize_typed` on the largest base took 2 h 19 min in one measured run and
-///   more than 5 h in another, and `align_phrases` ends with that recompute; inference runs, the vector index build, reattest and its
-///   compaction, cleanup and retention, and a source sync, whose first run reads the whole source.
-/// - 3 h for everything else: model work (extraction, alignment of types, governance, errata, proposals) and per-document intake,
-///   which take seconds to minutes per job, an extraction's wait for a model permit included.
+/// - 24 h for `materialize_typed`, and for `align_phrases`, which ends with the same full recompute. On the largest base that
+///   recompute currently runs for more than 8 h, most of it in the source cleanup; until that step is faster, nothing shorter is safe.
+/// - 12 h for the other work over a whole base or source: inference runs, the vector index build, reattest and its compaction,
+///   cleanup and retention, and a source sync, whose first run reads the whole source.
+/// - 6 h for everything else: model work (an extraction of a large document makes many model calls and waits for model permits)
+///   and per-document intake.
 pub fn time_limit_for(kind: &str) -> Duration {
     const HOUR: u64 = 60 * 60;
     match kind {
-        "materialize_typed"
-        | "align_phrases"
-        | "materialize_inferences"
+        "materialize_typed" | "align_phrases" => Duration::from_secs(24 * HOUR),
+        "materialize_inferences"
         | "build_vector_index"
         | "reattest_facts"
         | "compact_reattest_facts"
         | "cleanup_missing"
         | "prune_superseded"
-        | "sync_source" => Duration::from_secs(6 * HOUR),
-        _ => Duration::from_secs(3 * HOUR),
+        | "sync_source" => Duration::from_secs(12 * HOUR),
+        _ => Duration::from_secs(6 * HOUR),
     }
 }
 

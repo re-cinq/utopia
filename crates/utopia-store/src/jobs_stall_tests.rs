@@ -62,11 +62,13 @@ fn the_pool_is_checked_at_most_once_every_5_seconds() {
 }
 
 #[test]
-fn whole_base_work_gets_6_hours_and_other_work_3() {
+fn the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6() {
     let hours = |kind: &str| time_limit_for(kind).as_secs() / 3600;
-    assert_eq!(hours("materialize_typed"), 6);
-    assert_eq!(hours("align_phrases"), 6);
-    assert_eq!(hours("sync_source"), 6);
-    assert_eq!(hours("extract_document"), 3);
-    assert_eq!(hours("govern"), 3);
+    assert_eq!(hours("materialize_typed"), 24);
+    assert_eq!(hours("align_phrases"), 24);
+    assert_eq!(hours("materialize_inferences"), 12);
+    assert_eq!(hours("reattest_facts"), 12);
+    assert_eq!(hours("sync_source"), 12);
+    assert_eq!(hours("extract_document"), 6);
+    assert_eq!(hours("govern"), 6);
 }
