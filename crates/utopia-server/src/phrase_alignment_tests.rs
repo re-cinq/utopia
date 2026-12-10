@@ -1621,3 +1621,78 @@ async fn a_base_with_no_properties_queues_propose_ontology_once_twenty_signature
     f.cleanup().await?;
     run
 }
+
+/// The aligner binds at most `BIND_AT_ONCE_LIMIT` statements in one judgment (RC-054). Its two agreeing votes are kept
+/// and the signature goes to a person, who may bind it.
+#[tokio::test]
+async fn a_signature_too_large_for_the_aligner_is_left_to_a_person_who_may_bind_it(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
+             SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
+               FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
+                    generate_series(1, $2)",
+        )
+        .bind(f.kb)
+        .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+        .execute(&f.pool)
+        .await?;
+        f.script(bound());
+        f.run().await?;
+        let b = f.binding().await?;
+        assert_eq!(b.status, "undecided");
+        assert_eq!(b.decided_by, "agent");
+        assert!(b.left_for_size);
+        let (first, statements): (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT votes->'first'->>'property', (votes->>'statements')::bigint
+               FROM phrase_bindings WHERE kb_id=$1",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(
+            first.as_deref(),
+            Some("based_in"),
+            "the votes stay for the person"
+        );
+        assert_eq!(statements, Some(phrase_bindings::BIND_AT_ONCE_LIMIT + 1));
+        assert_eq!(f.typed().await?, 0);
+
+        // Recorded with its fingerprint: an unchanged base does not ask the model again
+        let asked = f.requests().len();
+        f.run().await?;
+        assert_eq!(f.requests().len(), asked);
+
+        // The person decides, whatever the size
+        let votes = json!({ "person": { "property": "based_in", "direction": "forward" } });
+        let sig = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
+        assert!(
+            phrase_bindings::decide(
+                &f.pool,
+                f.kb,
+                &sig,
+                Decision {
+                    relation_type_id: Some(f.based_in),
+                    direction: Some("forward"),
+                    status: "bound",
+                    votes: &votes,
+                    decided_by: "person",
+                    basis: None,
+                    marks: None,
+                    marks_asked: false,
+                },
+            )
+            .await?
+        );
+        assert_eq!(f.binding().await?.status, "bound");
+
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

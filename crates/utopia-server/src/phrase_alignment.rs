@@ -221,6 +221,10 @@ fn settled(
         || (b.decided_by == "ontology"
             && b.relation_type_id.is_some()
             && declared(sig, props, closure).map(|p| p.id) == b.relation_type_id)
+        // Left to a person by the ontology for its size (RC-054): while the relation is still declared, the aligner
+        // does not judge it either. A vote of "none" would take it out of the queue, and the next push would count
+        // the base again to put it back
+        || (b.decided_by == "ontology" && b.left_for_size && declared(sig, props, closure).is_some())
 }
 
 /// Among these signatures, those the ontology can judge (`declared`), and that no one has judged yet nor judged against the relation currently declared (`settled`).
@@ -286,6 +290,35 @@ pub(crate) async fn bind_declared(
         let Some(p) = declared(s, &props, &closure) else {
             continue;
         };
+        // Too many statements to bind in one judgment: the ontology does not bind it either. The aligner records it
+        // for a person on its next round
+        if phrase_bindings::binds_too_many(
+            s,
+            existing.get(&s.key()),
+            p.id,
+            Direction::Forward.as_str(),
+        ) {
+            // Written down, so the queue shows it to a person even where no model is configured, and so the next
+            // push finds it settled and does not count the base's signatures again to reach the same answer
+            phrase_bindings::decide(
+                pool,
+                kb_id,
+                s,
+                Decision {
+                    relation_type_id: None,
+                    direction: None,
+                    status: "undecided",
+                    votes: &serde_json::json!({ "reason": phrase_bindings::TOO_MANY_STATEMENTS,
+                                                "statements": s.count, "declared": p.key }),
+                    decided_by: "ontology",
+                    basis: None,
+                    marks: None,
+                    marks_asked: false,
+                },
+            )
+            .await?;
+            continue;
+        }
         if phrase_bindings::decide(
             pool,
             kb_id,
@@ -905,6 +938,8 @@ async fn align_phrases_locked(
             .into_iter()
             .map(|group| group.into_iter().map(|i| todo[i]).collect())
             .collect();
+        // Borrowed, as the maps above are: every batch reads the standing bindings, and so does the round's end
+        let existing = &existing;
         let futures: Vec<_> = batches
             .iter()
             .map(|batch| batch.as_slice())
@@ -1194,10 +1229,39 @@ async fn align_phrases_locked(
                 (Some((_, _, ma)), Some((_, _, mb))) if state && ma == mb => *ma,
                 _ => None,
             };
-            match a
+            // Two votes that agree bind, unless the signature carries more statements than one judgment may bind at
+            // once (`phrase_bindings::BIND_AT_ONCE_LIMIT`): then both votes are kept and it goes to the queue for a person,
+            // as a disagreement does. The fingerprint is stored, so it is not asked again every round
+            let chosen = a
                 .as_ref()
-                .and_then(|(k, d, _)| by_key.get(k.as_str()).map(|p| (p, *d)))
-            {
+                .and_then(|(k, d, _)| by_key.get(k.as_str()).map(|p| (p, *d)));
+            if let Some((p, d)) = chosen {
+                if phrase_bindings::binds_too_many(s, existing.get(&s.key()), p.id, d.as_str()) {
+                    record["reason"] = serde_json::json!(phrase_bindings::TOO_MANY_STATEMENTS);
+                    record["statements"] = serde_json::json!(s.count);
+                    if phrase_bindings::decide(
+                        pool,
+                        kb_id,
+                        s,
+                        Decision {
+                            relation_type_id: None,
+                            direction: None,
+                            status: "undecided",
+                            votes: &record,
+                            decided_by: "agent",
+                            basis: Some(basis),
+                            marks: None,
+                            marks_asked: false,
+                        },
+                    )
+                    .await?
+                    {
+                        undecided += 1;
+                    }
+                    continue;
+                }
+            }
+            match chosen {
                 Some((p, d)) => {
                     if phrase_bindings::decide(
                         pool,

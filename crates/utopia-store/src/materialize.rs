@@ -260,6 +260,16 @@ async fn reconcile_written(
 /// to the next retry; it is better not to wait at all. A human's single click commits only the decision and this job (same transaction,
 /// `phrase_bindings::decide_with_delivery`); what the screen waits on is an event, not a lock.
 pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+    try_materialize_run(pool, kb_id, Run::Whole).await
+}
+
+/// [`try_materialize`] for the job a stopped run queued ([`is_rest_only`]): the due statements it left, without the
+/// cleanup it already did (RC-054).
+pub async fn try_materialize_rest(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+    try_materialize_run(pool, kb_id, Run::Rest).await
+}
+
+async fn try_materialize_run(pool: &PgPool, kb_id: Uuid, run: Run) -> AppResult<Option<Outcome>> {
     let mut tx = pool.begin().await?;
     let acquired: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
@@ -271,7 +281,7 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
         tx.rollback().await?;
         return Ok(None);
     }
-    let (outcome, written) = materialize_in_tx(&mut tx, kb_id).await?;
+    let (outcome, written) = materialize_in_tx_within(&mut tx, kb_id, run, WRITTEN_PER_RUN).await?;
     tx.commit().await?;
     let mut outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
     outcome.provenance = copy_provenance_after(pool, kb_id).await;
@@ -343,9 +353,48 @@ pub(crate) async fn copy_rest(
     }
 }
 
+/// The most typed rows one recompute writes from bound statements before it commits (RC-054).
+///
+/// The recompute is one transaction under the base's lock, and it writes a row at a time: about fifty a second on the
+/// internal cluster. Three million due statements were one transaction of twenty hours there, which every restart of
+/// the pod rolled back whole, so no recompute of that base finished. A run that reaches this number commits what it
+/// wrote and queues the next run in the same transaction. Nothing else is needed to resume: a statement that has its
+/// typed row is no longer due.
+pub const WRITTEN_PER_RUN: u64 = 100_000;
+
+/// Which part of a recompute a run does (RC-054).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Run {
+    /// Everything: the cleanup of sources and rows that no longer hold (steps 0 to 2), then the due statements.
+    Whole,
+    /// The due statements a run that stopped at [`WRITTEN_PER_RUN`] left. The cleanup is not repeated: the stopped run
+    /// did it, and on a large base it is the longer part (over an hour on the internal cluster, #199). A binding
+    /// changed since then has queued a whole recompute of its own.
+    Rest,
+}
+
+/// The payload field that marks a `materialize_typed` job as the run after one that stopped at its limit ([`Run::Rest`]).
+pub const REST_ONLY: &str = "rest_only";
+
+/// Whether a `materialize_typed` job payload asks only for the statements a stopped run left.
+pub fn is_rest_only(payload: &serde_json::Value) -> bool {
+    payload.get(REST_ONLY).and_then(|v| v.as_bool()) == Some(true)
+}
+
 async fn materialize_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
+) -> AppResult<(Outcome, Vec<Uuid>)> {
+    materialize_in_tx_within(tx, kb_id, Run::Whole, WRITTEN_PER_RUN).await
+}
+
+/// [`materialize_in_tx`] with the part to do, and the run's limit as an argument so a test reaches it with a handful of
+/// statements.
+async fn materialize_in_tx_within(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    run: Run,
+    written_per_run: u64,
 ) -> AppResult<(Outcome, Vec<Uuid>)> {
     // The statements that scan the whole base (steps 0 to 3, the implication scans and the
     // attestation sync) are not cached: a cached statement switches to a generic plan after a few
@@ -354,16 +403,17 @@ async fn materialize_in_tx(
     // seconds (#1298). The per-row statements in the loops stay cached.
     // The rows written this round (newly created and merged) are reconciled after commit
     let mut written: Vec<Uuid> = Vec::new();
-    // 0. A materialized state row whose start equals its end (copied as-is before #966 wrote a moment) holds at no moment: void it; its statement
-    //    is recomputed in step 3 with the reading the binding gives — "joined that day" and "since that day" settle again into a span starting that day.
-    //    Only copies are recognized: it has a source statement whose two ends are exactly this moment (typed rows check typed_fact_sources; implied rows
-    //    check implied_fact_sources). A row a human edited to have equal start and end also carries from_statement_id, implied, and
-    //    source links (#967, #911) and looks like a computed one, but its source statement is not this moment, so it is left alone:
-    //    the invariant blocks new ones from now on, and humans fix the old ones by hand. It runs before step 1: until the binding gives the reading, a statement at that moment does not count as a source, and step 1 would delete this link first.
-    //    Only computed rows are touched (from_statement_id or
-    //    implied, the same guard as step 2): a row a human wrote that absorbed a statement also has source links, but it is not computed
-    let emptied = sqlx::query(
-        "UPDATE facts t
+    let retired = if run == Run::Whole {
+        // 0. A materialized state row whose start equals its end (copied as-is before #966 wrote a moment) holds at no moment: void it; its statement
+        //    is recomputed in step 3 with the reading the binding gives — "joined that day" and "since that day" settle again into a span starting that day.
+        //    Only copies are recognized: it has a source statement whose two ends are exactly this moment (typed rows check typed_fact_sources; implied rows
+        //    check implied_fact_sources). A row a human edited to have equal start and end also carries from_statement_id, implied, and
+        //    source links (#967, #911) and looks like a computed one, but its source statement is not this moment, so it is left alone:
+        //    the invariant blocks new ones from now on, and humans fix the old ones by hand. It runs before step 1: until the binding gives the reading, a statement at that moment does not count as a source, and step 1 would delete this link first.
+        //    Only computed rows are touched (from_statement_id or
+        //    implied, the same guard as step 2): a row a human wrote that absorbed a statement also has source links, but it is not computed
+        let emptied = sqlx::query(
+            "UPDATE facts t
             SET invalidated_at = now()
           WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND t.valid_from IS NOT NULL AND t.valid_to = t.valid_from
@@ -376,23 +426,23 @@ async fn materialize_in_tx(
                                           WHERE ts.fact_id = t.id)
                              OR s.id IN (SELECT i.statement_id FROM implied_fact_sources i
                                           WHERE i.fact_id = t.id)))",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-
-    // 1. Delete sources that no longer hold: the statement is dead, the row is dead, the signature no longer binds, the attribute or direction changed, or the statement now carries a mood
-    sqlx::query(&source_cleanup_sql())
+        )
         .persistent(false)
         .bind(kb_id)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected();
 
-    // 1b. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word:
-    //     delete the source; same rule as 1, only the source table is different (implied_fact_sources)
-    sqlx::query(&format!(
+        // 1. Delete sources that no longer hold: the statement is dead, the row is dead, the signature no longer binds, the attribute or direction changed, or the statement now carries a mood
+        sqlx::query(&source_cleanup_sql())
+            .persistent(false)
+            .bind(kb_id)
+            .execute(&mut **tx)
+            .await?;
+
+        // 1b. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word:
+        //     delete the source; same rule as 1, only the source table is different (implied_fact_sources)
+        sqlx::query(&format!(
         "DELETE FROM implied_fact_sources i
           USING implication_rules r
           WHERE i.rule_id = r.id AND r.kb_id = $1
@@ -415,21 +465,24 @@ async fn materialize_in_tx(
     .execute(&mut **tx)
     .await?;
 
-    // 2. Void typed rows whose sources are all gone: only computed rows are touched (those with from_statement_id, or rule-derived); human-written rows are left alone
-    let retired = sqlx::query(
-        "UPDATE facts t
+        // 2. Void typed rows whose sources are all gone: only computed rows are touched (those with from_statement_id, or rule-derived); human-written rows are left alone
+        let retired = sqlx::query(
+            "UPDATE facts t
             SET invalidated_at = now()
           WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND (t.from_statement_id IS NOT NULL OR t.implied)
             AND NOT EXISTS (SELECT 1 FROM typed_fact_sources src WHERE src.fact_id = t.id)
             AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    let retired = retired + emptied;
+        )
+        .persistent(false)
+        .bind(kb_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        retired + emptied
+    } else {
+        0
+    };
 
     // 3. (statement, binding) pairs that should exist but do not: the statement is alive, the signature is bound, no mood, and no live row yet has it as a source
     //    with the same predicate. reverse only makes sense for a relation between two things (a literal cannot be a subject)
@@ -446,7 +499,15 @@ async fn materialize_in_tx(
     let (mut added, mut merged) = (0u64, 0u64);
     // Bound values that cannot be read under their datatype: (statement, attribute, the original word), recorded as discarded rows at the end
     let mut unreadable = UnreadableRows::default();
+    // Whether this run stopped at its limit with statements still due
+    let mut more = false;
     while let Some(d) = due.next(tx).await? {
+        // Counted in rows written, not statements read: a statement that writes nothing (an unreadable value, a moment
+        // with no reading) is due again on every run, and a limit on those would stop each run at the same place
+        if added + merged >= written_per_run {
+            more = true;
+            break;
+        }
         let reverse = d.direction == "reverse";
         // A moment statement under a state attribute is read as the binding says (#966, 0053 revision 2026-10-22): a start is written as from that moment
         // on, an end as up to that moment (through the `insert_fact_on` "ended on some day" path, closing the open span),
@@ -578,6 +639,17 @@ async fn materialize_in_tx(
     //     Runs after 3a: rule-derived rows are written this way too.
     //     Existing rows whose witness moved, together with newly written rows, are reconciled after commit: the witness is the moment the timeline uses for ordering.
     written.extend(sync_typed_attestation(&mut **tx, kb_id, None).await?);
+    if more {
+        // Queued last: enqueuing takes the lock that a person's decision on this base waits on, and everything above
+        // can take minutes. Committed with the rows, so a stopped run always has its successor
+        tracing::info!(%kb_id, written = added + merged, "typed recompute stopped at its limit, the next run is queued");
+        crate::jobs::enqueue_unless_queued_tx(
+            tx,
+            crate::phrase_bindings::MATERIALIZE_KIND,
+            serde_json::json!({ "kb_id": kb_id, REST_ONLY: true }),
+        )
+        .await?;
+    }
     Ok((
         Outcome {
             retired,

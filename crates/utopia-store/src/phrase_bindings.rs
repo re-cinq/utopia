@@ -204,6 +204,9 @@ pub struct Binding {
     pub marks: Option<String>,
     /// The time the aligner asked about marks; NULL = never asked. Once asked with no value it is not asked again, it waits for a person (0053 revision)
     pub marks_asked_at: Option<DateTime<Utc>>,
+    /// The judgment left this signature to a person because it carries too many statements to bind at once
+    /// ([`TOO_MANY_STATEMENTS`])
+    pub left_for_size: bool,
 }
 
 impl Binding {
@@ -234,7 +237,8 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT phrase, subject_type_id, object_type_id, object_is_value,
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
-                marks_asked_at
+                marks_asked_at,
+                COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -300,7 +304,8 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT b.phrase, b.subject_type_id, b.object_type_id, b.object_is_value,
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
-                b.marks, b.marks_asked_at
+                b.marks, b.marks_asked_at,
+                COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -314,6 +319,35 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     .fetch_all(pool)
     .await?)
 }
+
+/// The most statements the aligner or the ontology binds in one judgment (RC-054).
+///
+/// On the internal cluster the aligner bound a signature of three million statements in a single judgment of two
+/// agreeing votes (2026-12-09), and their projection kept the base's recompute busy for twenty hours. A recompute now
+/// commits in bounded runs (`materialize::WRITTEN_PER_RUN`), so a large binding no longer stops anything, but it is
+/// still hours of work and millions of typed rows: that much is a person's decision. A signature above the limit is
+/// recorded as `undecided` for a person, who may bind it.
+pub const BIND_AT_ONCE_LIMIT: i64 = 100_000;
+
+/// Whether binding `sig` to this property and direction would project more than [`BIND_AT_ONCE_LIMIT`] statements at once.
+/// A signature that already stands bound the same way projects nothing new, however many statements it has grown to,
+/// so judging it again the same way is always allowed.
+pub fn binds_too_many(
+    sig: &PhraseSignature,
+    standing: Option<&Binding>,
+    relation_type_id: Uuid,
+    direction: &str,
+) -> bool {
+    sig.count > BIND_AT_ONCE_LIMIT
+        && !standing.is_some_and(|b| {
+            b.status == "bound"
+                && b.relation_type_id == Some(relation_type_id)
+                && b.direction.as_deref() == Some(direction)
+        })
+}
+
+/// The reason recorded on a judgment that left a signature to a person for its size (`votes.reason`).
+pub const TOO_MANY_STATEMENTS: &str = "too_many_statements";
 
 /// What a judgment writes.
 pub struct Decision<'a> {
@@ -558,5 +592,61 @@ mod tests {
         assert_eq!(normalize("Revenue"), "revenue");
         assert_eq!(normalize("细化解读"), "细化解读");
         assert_eq!(normalize("   "), "");
+    }
+}
+
+#[cfg(test)]
+mod size_limit_tests {
+    use super::*;
+
+    fn signature(count: i64) -> PhraseSignature {
+        PhraseSignature {
+            phrase: "covers".into(),
+            subject_type_id: None,
+            subject_type_key: None,
+            object_type_id: None,
+            object_type_key: None,
+            object_is_value: true,
+            count,
+            examples: Vec::new(),
+            quotes: Vec::new(),
+            example_statement_ids: Vec::new(),
+        }
+    }
+
+    fn standing(status: &str, relation: Option<Uuid>, direction: Option<&str>) -> Binding {
+        Binding {
+            phrase: "covers".into(),
+            subject_type_id: None,
+            object_type_id: None,
+            object_is_value: true,
+            relation_type_id: relation,
+            direction: direction.map(str::to_string),
+            status: status.into(),
+            decided_at: Utc::now(),
+            decided_by: "agent".into(),
+            basis: None,
+            marks: None,
+            marks_asked_at: None,
+            left_for_size: false,
+        }
+    }
+
+    /// RC-054: the limit is on what one judgment newly binds. A signature that stands bound to the same property and
+    /// direction projects nothing new when it is judged again, however far it has grown; bound another way, or not
+    /// bound, it does.
+    #[test]
+    fn a_judgment_binds_too_many_only_when_it_binds_something_new_over_the_limit() {
+        let (property, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let at = signature(BIND_AT_ONCE_LIMIT);
+        let over = signature(BIND_AT_ONCE_LIMIT + 1);
+        assert!(!binds_too_many(&at, None, property, "forward"));
+        assert!(binds_too_many(&over, None, property, "forward"));
+        let same = standing("bound", Some(property), Some("forward"));
+        assert!(!binds_too_many(&over, Some(&same), property, "forward"));
+        assert!(binds_too_many(&over, Some(&same), property, "reverse"));
+        assert!(binds_too_many(&over, Some(&same), other, "forward"));
+        let undecided = standing("undecided", None, None);
+        assert!(binds_too_many(&over, Some(&undecided), property, "forward"));
     }
 }
