@@ -103,14 +103,19 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
          INSERT INTO phrase_bindings (id, kb_id, phrase, object_is_value, status)
               SELECT gen_random_uuid(), '{base}', 'undecided ' || n, true, 'none'
                 FROM generate_series(1, {CLEANUP_UNBOUND}) n;
-         -- one statement per typed row, spread over the bound phrases
+         -- one statement per typed row, spread over the bound phrases, its subject of the
+         -- binding's subject class and its object of the object class, so every source holds
          CREATE TEMP TABLE numbered ON COMMIT DROP AS
-              SELECT row_number() OVER (ORDER BY id) - 1 AS k, id, kb_id FROM entities;
+              SELECT row_number() OVER (PARTITION BY kb_id, type_id ORDER BY id) - 1 AS k,
+                     id, kb_id, type_id
+                FROM entities;
          INSERT INTO facts (id, kb_id, subject_id, object_id, layer, phrase)
               SELECT gen_random_uuid(), '{base}', a.id, b.id, 'open', 'Bound  ' || (n % {CLEANUP_BOUND})
                 FROM generate_series(0, {CLEANUP_ROWS} - 1) n
-                JOIN numbered a ON a.kb_id = '{base}' AND a.k = (2 * n) % {CLEANUP_ENTITIES}
-                JOIN numbered b ON b.kb_id = '{base}' AND b.k = (2 * n + 1) % {CLEANUP_ENTITIES};
+                JOIN numbered a ON a.kb_id = '{base}' AND a.type_id = '{subject_class}'
+                               AND a.k = n % ({CLEANUP_ENTITIES} / 2)
+                JOIN numbered b ON b.kb_id = '{base}' AND b.type_id = '{object_class}'
+                               AND b.k = (7 * n + 1) % ({CLEANUP_ENTITIES} / 2);
          INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer, from_statement_id)
               SELECT gen_random_uuid(), '{base}', s.subject_id, p.id, s.object_id, 'typed', s.id
                 FROM facts s
@@ -133,6 +138,32 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
     ))
     .execute(&mut *tx)
     .await?;
+
+    // the seed has the size it claims: every base source holds, the other base fills the tables
+    let (base_sources, holding_sources, other_sources): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE t.kb_id = $1),
+                count(*) FILTER (WHERE t.kb_id = $1 AND se.type_id = $3 AND oe.type_id = $4),
+                count(*) FILTER (WHERE t.kb_id = $2)
+           FROM typed_fact_sources src
+           JOIN facts t ON t.id = src.fact_id
+           JOIN facts s ON s.id = src.statement_id
+           JOIN entities se ON se.id = s.subject_id
+      LEFT JOIN entities oe ON oe.id = s.object_id",
+    )
+    .bind(base)
+    .bind(other)
+    .bind(subject_class)
+    .bind(object_class)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        (base_sources, holding_sources, other_sources),
+        (
+            i64::from(CLEANUP_ROWS),
+            i64::from(CLEANUP_ROWS),
+            i64::from(CLEANUP_OTHER_FACTS)
+        )
+    );
 
     // the seed misleads the planner as the cluster did: bound and directed, estimated far too low
     let estimate: serde_json::Value = sqlx::query_scalar(
@@ -169,7 +200,33 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
         "the bindings must be probed per source by phrase, never scanned to drive a loop, \
          got (in a per-source subplan, index condition) {probes:?}: {plan:#}"
     );
+    let mut statement_reads = Vec::new();
+    statement_scans(&plan[0]["Plan"], false, &mut statement_reads);
+    assert!(
+        !statement_reads.is_empty()
+            && statement_reads.iter().all(|(in_subplan, index_cond)| {
+                *in_subplan && index_cond.contains("id = src.statement_id")
+            }),
+        "each source's statement must be read by its key inside the per-source subplan, \
+         got (in a per-source subplan, index condition) {statement_reads:?}: {plan:#}"
+    );
     Ok(())
+}
+
+/// For every scan of the statements (`facts` read as `s`): whether it runs inside a subplan, and
+/// its index condition.
+fn statement_scans<'a>(
+    node: &'a serde_json::Value,
+    in_subplan: bool,
+    out: &mut Vec<(bool, &'a str)>,
+) {
+    let in_subplan = in_subplan || node["Parent Relationship"].as_str() == Some("SubPlan");
+    if node["Relation Name"].as_str() == Some("facts") && node["Alias"].as_str() == Some("s") {
+        out.push((in_subplan, node["Index Cond"].as_str().unwrap_or("")));
+    }
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        statement_scans(child, in_subplan, out);
+    }
 }
 
 /// For every scan of `phrase_bindings`: whether it runs inside a subplan (once per outer row, so
