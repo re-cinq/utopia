@@ -33,32 +33,6 @@ async fn a_recompute_leaves_none_of_its_whole_base_statements_cached_on_its_conn
     Ok(())
 }
 
-#[tokio::test]
-async fn the_source_cleanup_plans_the_sources_that_hold_once_as_a_cte_the_delete_scans(
-) -> anyhow::Result<()> {
-    let Some(url) = crate::test_db::url() else {
-        return Ok(());
-    };
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-
-    let plan_lines: Vec<String> =
-        sqlx::query_scalar(&format!("EXPLAIN {}", super::source_cleanup_sql()))
-            .persistent(false)
-            .bind(Uuid::now_v7())
-            .fetch_all(&pool)
-            .await?;
-    let plan = plan_lines.join("\n");
-
-    assert!(
-        plan.contains("CTE holding") && plan.contains("CTE Scan on holding"),
-        "the delete must anti-join a CTE built once, not rescan the binding match per source, got:\n{plan}"
-    );
-    Ok(())
-}
-
 /// The base's bound bindings and the relation types they spread over, as on the internal cluster.
 const CLEANUP_BOUND: u32 = 1_767;
 const CLEANUP_PREDICATES: u32 = 45;
@@ -72,7 +46,7 @@ const CLEANUP_OTHER_FACTS: u32 = 60_000;
 /// On the internal cluster the planner estimated 34 bound bindings for a base with 1,767 and
 /// drove the holding set from them: for each, every live row of its predicate, the row's
 /// sources and their statements, the phrase compared last, over an hour under the base's lock.
-/// The bindings must be joined to the sources by hash or merge, however few the planner thinks
+/// The bindings must be read per source, by the source's phrase, however few the planner thinks
 /// there are.
 #[tokio::test]
 async fn the_source_cleanup_does_not_loop_over_the_bindings_it_underestimates() -> anyhow::Result<()>
@@ -185,31 +159,32 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
         estimated < f64::from(CLEANUP_BOUND) / 10.0,
         "the seed must make the planner underestimate the bound bindings, got {estimated}"
     );
-    let mut joins = Vec::new();
-    binding_joins(&plan[0]["Plan"], None, &mut joins);
+    let mut probes = Vec::new();
+    binding_probes(&plan[0]["Plan"], false, &mut probes);
     assert!(
-        !joins.contains(&"Nested Loop")
-            && joins
+        !probes.is_empty()
+            && probes
                 .iter()
-                .any(|join| matches!(*join, "Hash Join" | "Merge Join")),
-        "the bindings must be joined by hash or merge, not looped over, got {joins:?}: {plan:#}"
+                .all(|(in_subplan, index_cond)| { *in_subplan && index_cond.contains("phrase =") }),
+        "the bindings must be probed per source by phrase, never scanned to drive a loop, \
+         got (in a per-source subplan, index condition) {probes:?}: {plan:#}"
     );
     Ok(())
 }
 
-/// For every scan of `phrase_bindings`, the node that takes its rows, looking through the nodes
-/// that only hold them (a hash, a sort, a cache).
-fn binding_joins<'a>(node: &'a serde_json::Value, taker: Option<&'a str>, out: &mut Vec<&'a str>) {
-    let node_type = node["Node Type"].as_str().unwrap_or("");
+/// For every scan of `phrase_bindings`: whether it runs inside a subplan (once per outer row, so
+/// it cannot drive the plan), and its index condition.
+fn binding_probes<'a>(
+    node: &'a serde_json::Value,
+    in_subplan: bool,
+    out: &mut Vec<(bool, &'a str)>,
+) {
+    let in_subplan = in_subplan || node["Parent Relationship"].as_str() == Some("SubPlan");
     if node["Relation Name"].as_str() == Some("phrase_bindings") {
-        out.push(taker.unwrap_or("nothing"));
+        out.push((in_subplan, node["Index Cond"].as_str().unwrap_or("")));
     }
-    let taker = match node_type {
-        "Hash" | "Sort" | "Incremental Sort" | "Memoize" | "Materialize" => taker,
-        _ => Some(node_type),
-    };
     for child in node["Plans"].as_array().into_iter().flatten() {
-        binding_joins(child, taker, out);
+        binding_probes(child, in_subplan, out);
     }
 }
 

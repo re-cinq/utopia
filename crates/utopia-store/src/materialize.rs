@@ -1461,54 +1461,47 @@ fn due_sql() -> String {
     )
 }
 
-/// The statement for step 1: the sources that still hold are computed once (a CTE), then the rest of the base's sources are deleted by an anti-join.
+/// The statement for step 1: delete the base's sources that no longer hold.
 ///
 /// A source holds while its typed row `t` and its statement `s` are live in the base, the statement's subject entity exists, no mood speaks on the
 /// statement, and a bound binding of the base matches: its phrase equals the statement's phrase normalized as kind words are, its relation type is
 /// the row's predicate, the classes at both ends are the same (empty matches empty), whether the object is a literal matches, and the row's subject
 /// is the statement's subject (`forward`) or its object (`reverse`).
 ///
-/// Written as a correlated NOT EXISTS, the planner estimated the binding match as one row and rescanned it for each source: on a KB with 690k
-/// sources it ran for twelve hours; with the holding set built once it took two minutes. That set then started from `phrase_bindings`: the planner
-/// reads `status = 'bound'` and the `direction` the OR implies as independent, though only bound rows carry a direction, and estimated 34 bound
-/// rows for a base with 1,767. For each one it read every live row of the predicate, its sources and their statements, and compared the phrase
-/// last: on a base of 2.8 million live typed rows it held the base's lock for over an hour.
+/// Written as a correlated NOT EXISTS over a join with `phrase_bindings`, the planner estimated the binding match as one row and rescanned it for
+/// each source: on a KB with 690k sources it ran for twelve hours. Built once as a CTE it took two minutes, but that CTE started from
+/// `phrase_bindings`: the planner read `status = 'bound'` and the `direction` the OR implies as independent, though only bound rows carry a
+/// direction, estimated 34 bound rows for a base with 1,767, and for each one read every live row of the predicate, its sources and their
+/// statements: over an hour under the base's lock on a base of 2.8 million live typed rows. Starting from the sources with the set
+/// materialized needed several GB of temporary files on such a base, past the cluster's `temp_file_limit`.
 ///
-/// Now the base's sources are read once with their rows and statements into a materialized CTE (`sourced`), each statement's phrase normalized
-/// there, and the base's bound bindings are joined to that set on phrase and relation type. A CTE has no index, so no plan can drive a nested
-/// loop from the bindings into `facts`; looping over the CTE once per binding costs a full scan of it per binding, so the planner hashes the
-/// bindings even when it estimates them far too low. The direction is tested with a `CASE`, which the planner does not turn into a filter on
-/// `direction`, so the bindings are estimated as the base's bound rows. The condition and the deleted rows are unchanged.
+/// Now each of the base's sources is checked on its own: its statement is read by key, then its two entities, then the bindings of that phrase
+/// through the unique index on (`kb_id`, `phrase`, ...), at most one. The check sits under `NOT (... AND EXISTS ...)`, which the planner keeps as
+/// a subplan per source rather than a join, and the bindings are a `LATERAL` subquery with `LIMIT 1`, which is never flattened: no plan can start
+/// from the bindings, and nothing is hashed or sorted for the check. The direction is tested with a `CASE`, which adds no `direction` filter to
+/// the binding estimate. The condition and the deleted rows are unchanged.
 fn source_cleanup_sql() -> String {
     format!(
-        "WITH sourced AS MATERIALIZED (
-             SELECT src.fact_id, s.id, t.predicate_id, t.subject_id AS row_subject_id,
-                    s.subject_id, s.object_id,
-                    se.type_id AS subject_type_id, oe.type_id AS object_type_id,
-                    {NORM} AS phrase
-               FROM typed_fact_sources src
-               JOIN facts t ON t.id = src.fact_id AND t.kb_id = $1 AND t.invalidated_at IS NULL
-               JOIN facts s ON s.id = src.statement_id AND s.kb_id = $1
-                           AND s.invalidated_at IS NULL
-               JOIN entities se ON se.id = s.subject_id
-          LEFT JOIN entities oe ON oe.id = s.object_id),
-         holding AS MATERIALIZED (
-             SELECT s.fact_id, s.id AS statement_id
-               FROM sourced s
-               JOIN phrase_bindings b ON b.kb_id = $1 AND b.status = 'bound'
-                                     AND b.phrase = s.phrase AND b.relation_type_id = s.predicate_id
-              WHERE b.subject_type_id IS NOT DISTINCT FROM s.subject_type_id
-                AND b.object_is_value = (s.object_id IS NULL)
-                AND (s.object_id IS NULL OR b.object_type_id IS NOT DISTINCT FROM s.object_type_id)
-                AND CASE b.direction WHEN 'forward' THEN s.row_subject_id = s.subject_id
-                                     WHEN 'reverse' THEN s.row_subject_id = s.object_id END
-                AND {NO_MOOD})
-         DELETE FROM typed_fact_sources src
+        "DELETE FROM typed_fact_sources src
           USING facts t
           WHERE src.fact_id = t.id AND t.kb_id = $1
-            AND NOT EXISTS (SELECT 1 FROM holding h
-                             WHERE h.fact_id = src.fact_id
-                               AND h.statement_id = src.statement_id)",
+            AND NOT (t.invalidated_at IS NULL AND EXISTS (
+                SELECT 1
+                  FROM facts s
+                  JOIN entities se ON se.id = s.subject_id
+             LEFT JOIN entities oe ON oe.id = s.object_id
+            CROSS JOIN LATERAL (
+                       SELECT 1 FROM phrase_bindings b
+                        WHERE b.kb_id = $1 AND b.phrase = {NORM}
+                          AND b.status = 'bound' AND b.relation_type_id = t.predicate_id
+                          AND b.subject_type_id IS NOT DISTINCT FROM se.type_id
+                          AND b.object_is_value = (s.object_id IS NULL)
+                          AND (s.object_id IS NULL OR b.object_type_id IS NOT DISTINCT FROM oe.type_id)
+                          AND CASE b.direction WHEN 'forward' THEN t.subject_id = s.subject_id
+                                               WHEN 'reverse' THEN t.subject_id = s.object_id END
+                        LIMIT 1) binding
+                 WHERE s.id = src.statement_id AND s.kb_id = $1 AND s.invalidated_at IS NULL
+                   AND {NO_MOOD}))",
         NORM = kind_word_sql("s.phrase"),
         NO_MOOD = no_mood_spoken(),
     )
