@@ -67,13 +67,14 @@ and `align_phrases`, 12 h for other work over a whole base or source, 6 h for ev
 connection it held goes back to the pool and its transaction rolls back. The job is recorded as
 failed with "job exceeded its time limit of N s", the ordinary backoff and attempt budget apply, and
 its slot is free for the next job.** ([validated by a_job_past_its_time_limit_fails_and_frees_its_slot](crates/utopia-store/tests/a_job_past_its_time_limit_fails_and_frees_its_slot.rs#L23))
-**Kinds whose abort would leave something behind that only their handler undoes are not aborted
-(`jobs::aborts_at_time_limit`): a session advisory lock held on the pooled connection, which would
-make every later run of the base skip as "already running" (`align_phrases`, `align_types`,
-`propose_ontology`, `govern`, `build_vector_index`), or a status row set before the work and closed
-after it, which would stay in progress until the next start (`sync_source`, the extractions,
-`process_document`, `memory_ingest`, `hydrate_rss_entry`). Past its limit such a job is logged once
-as "job over its time limit" with its id, kind and limit, counted, and left to finish.** ([validated by a_kind_that_leaves_a_lock_or_a_status_behind_is_not_aborted](crates/utopia-store/src/jobs_stall_tests.rs#L84), [a_job_that_holds_a_lock_runs_past_its_time_limit](crates/utopia-store/tests/a_job_that_holds_a_lock_runs_past_its_time_limit.rs#L13))
+**Only kinds checked to leave nothing behind are aborted (`jobs::aborts_at_time_limit`):
+`materialize_typed`, `materialize_inferences` and `reattest_facts`, whose writes run in
+transactions under transaction-level locks or batches a later run takes up again, and which hold no
+session lock and set no status row. Every other kind, and any kind added later, is logged once past
+its limit as "job over its time limit" with its id, kind and limit, counted, and left to finish,
+because an unchecked abort could leave a session advisory lock on the pooled connection (every later
+run of the base would skip as "already running") or a status row in progress until the next
+start.** ([validated by only_kinds_checked_to_leave_nothing_behind_are_aborted](crates/utopia-store/src/jobs_stall_tests.rs#L84), [a_job_that_holds_a_lock_runs_past_its_time_limit](crates/utopia-store/tests/a_job_that_holds_a_lock_runs_past_its_time_limit.rs#L13))
 
 The limits only free futures that hang; they are not speed targets. A limit below a job's real run
 time would stop it on every attempt, so it would never finish. The full `materialize_typed` of the
@@ -93,7 +94,8 @@ ends with that recompute, so both get 24 h until that step is faster. Other whol
   raise it. The limits are chosen far above every run seen so far. The handler wrapper in `main` (alerting, job metrics) does not run for a job stopped
   this way; the worker's own "job execution failed" line does.
 - A hung job of a kind that is not aborted still holds its slot; the "job over its time limit" line
-  and the restart's reclaim (RC-025) are what end it.
+  and the restart's reclaim (RC-025) are what end it. A kind joins the aborted ones only after its
+  handler was checked for session locks and status rows set outside a transaction.
 - An abort takes effect at the handler's next `.await`. A handler stuck in code that never yields is
   not stopped; the worker then gives the slot back after 10 s and logs an error. A statement the
   dropped future had sent may still run on the server until it ends.

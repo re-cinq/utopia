@@ -81,27 +81,26 @@ fn the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6() {
 }
 
 #[test]
-fn a_kind_that_leaves_a_lock_or_a_status_behind_is_not_aborted() {
-    for kind in [
-        "align_phrases",
-        "align_types",
-        "propose_ontology",
-        "govern",
-        "build_vector_index",
-        "sync_source",
-        "extract_document",
-        "extract_statements",
-        "process_document",
-        "memory_ingest",
-        "hydrate_rss_entry",
-    ] {
-        assert!(!aborts_at_time_limit(kind), "{kind} must not be aborted");
-    }
+fn only_kinds_checked_to_leave_nothing_behind_are_aborted() {
     for kind in [
         "materialize_typed",
         "materialize_inferences",
         "reattest_facts",
     ] {
         assert!(aborts_at_time_limit(kind), "{kind} may be aborted");
+    }
+    for kind in [
+        "align_phrases",
+        "govern",
+        "sync_source",
+        "extract_document",
+        "process_document",
+        "compact_reattest_facts",
+        "cleanup_missing",
+        "prune_superseded",
+        "decay_sweep",
+        "a_kind_no_one_has_named",
+    ] {
+        assert!(!aborts_at_time_limit(kind), "{kind} must not be aborted");
     }
 }

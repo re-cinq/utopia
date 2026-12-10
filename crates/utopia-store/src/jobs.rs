@@ -1119,31 +1119,25 @@ pub fn time_limit_for(kind: &str) -> Duration {
 /// Whether the worker may abort a job of `kind` at its time limit (RC-051). Otherwise it logs "job over its time limit" once and lets
 /// the job run on.
 ///
-/// Dropping a handler's future rolls back its open transaction, but not what it set up outside one, and only its handler undoes that:
-/// - a session advisory lock (`pg_try_advisory_lock` with an explicit unlock) stays held on the pooled connection, so every later run
-///   of the base would skip as "already running": `align_phrases`, `align_types`, `propose_ontology`, `govern` and `build_vector_index`;
-/// - a status row set before the work and closed after it stays `running` or in progress until the next start reclaims it: a source
-///   sync (`mark_running`), an extraction (`graph_status`), a processing or memory intake (the document's status), and the hydration of
-///   a feed entry.
-///
-/// Every other kind does its writes in transactions or in batches that a later run takes up again, so an abort is safe.
+/// Dropping a handler's future rolls back its open transaction, but not what it set up outside one, which only its handler undoes: a
+/// session advisory lock stays held on the pooled connection (every later run of the base would skip as "already running"), and a
+/// status row set before the work stays `running` or in progress until the next start. So only kinds checked to leave neither behind
+/// are aborted; every other kind, and any kind added later, is left running:
+/// - `materialize_typed`: the recompute is one transaction under a transaction-level try-lock, and the provenance copy commits batch by
+///   batch, which a later run takes up again (RC-019);
+/// - `materialize_inferences`: a run whose caller is gone writes nothing (RC-041), and what it sets before (`last_inference_at`) is a
+///   timestamp, not a status;
+/// - `reattest_facts`: one transaction under transaction-level timeline locks, then one atomic enqueue, which a second attempt always
+///   repeats (RC-033).
 pub fn aborts_at_time_limit(kind: &str) -> bool {
-    !LEFT_RUNNING_AT_LIMIT.contains(&kind)
+    ABORTED_AT_LIMIT.contains(&kind)
 }
 
-/// The kinds [`aborts_at_time_limit`] leaves running.
-const LEFT_RUNNING_AT_LIMIT: [&str; 11] = [
-    "align_phrases",
-    "align_types",
-    "propose_ontology",
-    "govern",
-    "build_vector_index",
-    "sync_source",
-    "extract_document",
-    "extract_statements",
-    "process_document",
-    "memory_ingest",
-    "hydrate_rss_entry",
+/// The kinds [`aborts_at_time_limit`] aborts.
+const ABORTED_AT_LIMIT: [&str; 3] = [
+    "materialize_typed",
+    "materialize_inferences",
+    "reattest_facts",
 ];
 
 /// What the claim loop sees, shared with telemetry (RC-051): the jobs running on the regular slots and on the reserved lane, and
@@ -1588,7 +1582,7 @@ pub async fn run_worker_with<M, F, Fut>(
                             }
                             None
                         }
-                        // A kind whose abort would leave a lock or a status behind runs on; the line makes a hung one visible
+                        // Any other kind runs on, since its abort could leave a lock or a status behind; the line makes a hung one visible
                         Err(_) => {
                             tracing::warn!(
                                 job_id = job.id,
