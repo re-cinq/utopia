@@ -1507,6 +1507,10 @@ mod delivery_tests;
 mod plan_tests;
 
 #[cfg(test)]
+#[path = "materialize_source_cleanup_tests.rs"]
+mod source_cleanup_tests;
+
+#[cfg(test)]
 #[path = "materialize_unreadable_tests.rs"]
 mod unreadable_tests;
 
