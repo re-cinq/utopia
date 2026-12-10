@@ -1241,7 +1241,8 @@ async fn pool_hands_out_a_connection(pool: &PgPool, wait: Duration) -> bool {
 /// the process ends. It is not a speed target: a limit below a job's real run time would stop that job on every attempt, so it would
 /// never finish. Use the size of one dispatch to choose the limit:
 ///
-/// - 30 minutes per graph page or ontology proposal round. Committed work survives later attempts.
+/// - 30 minutes per graph dispatch or ontology proposal round. A graph dispatch commits pages for a minute
+///   (`materialize::DISPATCH_BUDGET`). Committed work survives later attempts.
 /// - 24 h for a phrase alignment, which can make many model calls.
 /// - 12 h for the other work over a whole base or source: inference runs, the vector index build, reattest and its compaction,
 ///   cleanup and retention, and a source sync, whose first run reads the whole source.

@@ -46,6 +46,33 @@ impl Run {
     }
 }
 
+/// How long one dispatch keeps committing pages before it returns its slot to the queue.
+///
+/// A page covers [`PAGE`] source rows and a parked job waits at least a second for its next
+/// claim. One page per dispatch therefore caps a pass at [`PAGE`] rows a second: a base with
+/// six million statements would need more than half a day for a pass that writes nothing.
+/// Within the budget every page still commits with its checkpoint, so memory use and the
+/// work lost to a crash stay those of a single page.
+pub const DISPATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Commit pages for an actual queue row until the pass ends, another run holds the base, or
+/// `budget` is used. The budget is checked after every committed page, so a dispatch commits
+/// at least one page and overruns the budget by at most one page.
+pub async fn try_materialize_batches(
+    pool: &PgPool,
+    kb_id: Uuid,
+    job_id: i64,
+    budget: std::time::Duration,
+) -> AppResult<BatchOutcome> {
+    let started = std::time::Instant::now();
+    loop {
+        match try_materialize_batch(pool, kb_id, job_id).await? {
+            BatchOutcome::More if started.elapsed() < budget => {}
+            outcome => return Ok(outcome),
+        }
+    }
+}
+
 /// Process one durable step for an actual queue row. Retrying a finished job returns the
 /// original totals until that job is pruned. A different job starts a fresh pass.
 pub async fn try_materialize_batch(

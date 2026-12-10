@@ -451,3 +451,50 @@ async fn a_failed_and_pruned_projection_leaves_its_pending_timeline_to_the_succe
     fixture.cleanup(&pool).await?;
     check
 }
+
+#[tokio::test]
+async fn a_dispatch_commits_pages_until_its_budget_is_used() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    utopia_store::db::migrate(&pool).await?;
+    let paged = Fixture::seed(&pool).await?;
+    let baseline = Fixture::seed(&pool).await?;
+    let check = async {
+        let job = paged.job(&pool).await?;
+        // A used budget still commits one page: the empty cleanup, which moves on to the
+        // bound statements without linking any.
+        assert!(matches!(
+            materialize::try_materialize_batches(&pool, paged.kb, job.id, Duration::ZERO).await?,
+            BatchOutcome::More
+        ));
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM typed_materialize_runs WHERE job_id = $1")
+                .bind(job.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(phase, "due");
+        assert_eq!(paged.bound_sources(&pool).await?, 0);
+
+        // Within its budget the same dispatch takes every remaining page, three of them over
+        // the bound statements alone, and ends where a full recompute does.
+        let BatchOutcome::Done(outcome) =
+            materialize::try_materialize_batches(&pool, paged.kb, job.id, TIMEOUT * 6).await?
+        else {
+            anyhow::bail!("the dispatch returned before the pass ended");
+        };
+        assert!(outcome.added > 0);
+        assert_eq!(paged.bound_sources(&pool).await?, VALID_BOUND_SOURCES);
+        materialize::materialize(&pool, baseline.kb).await?;
+        assert_same_snapshot(
+            &paged.snapshot(&pool).await?,
+            &baseline.snapshot(&pool).await?,
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    paged.cleanup(&pool).await?;
+    baseline.cleanup(&pool).await?;
+    check
+}

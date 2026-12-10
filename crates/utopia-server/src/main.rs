@@ -715,8 +715,8 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
         }
         // Time mentions are parsed per document (0045): queue one after each extraction; re-queuing it means re-parsing
         // Category words bind to classes (first slice of 0044 alignment): a library-level task, queued once per extracted document; re-queued when the ontology changes
-        // A claimed graph job commits one page, then returns its slot to the queue. Decisions
-        // that arrive after a scan starts have a separate job and read current bindings.
+        // A claimed graph job commits pages for its dispatch budget, then returns its slot to the
+        // queue. Decisions that arrive after a scan starts have a separate job and read current bindings.
         utopia_store::phrase_bindings::MATERIALIZE_KIND => {
             let kb_id: Uuid = job
                 .payload
@@ -740,7 +740,14 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 return provenance_follow_up(&st.pool, kb_id, copy).await;
             }
             use utopia_store::materialize::BatchOutcome;
-            match utopia_store::materialize::try_materialize_batch(&st.pool, kb_id, job.id).await? {
+            match utopia_store::materialize::try_materialize_batches(
+                &st.pool,
+                kb_id,
+                job.id,
+                utopia_store::materialize::DISPATCH_BUDGET,
+            )
+            .await?
+            {
                 BatchOutcome::Done(typed) => report_materialization(st, job, kb_id, typed).await,
                 BatchOutcome::More => {
                     Err(utopia_store::jobs::MaterializationYield::PageCommitted.into())

@@ -53,8 +53,11 @@ memory, so a check that found a connection claims nothing while memory is over i
 of ours runs.** ([validated by a_probe_does_not_claim_while_memory_is_short](crates/utopia-store/tests/a_probe_does_not_claim_while_memory_is_short.rs#L19))
 A memory pause is not checked against the pool: memory has no such counter to doubt.
 
-**Phrase alignment queues a deduplicated typed recompute after it records its bindings.** Each
-graph dispatch processes a page and releases its worker slot.
+**Phrase alignment queues a deduplicated typed recompute after it records its bindings. Each
+graph dispatch commits pages for a minute, each with its checkpoint, and then releases its worker
+slot.** ([validated by a_dispatch_commits_pages_until_its_budget_is_used](crates/utopia-store/tests/resumable_materialization.rs#L456))
+One page per dispatch would cap a pass at 256 source rows a second, more than half a day on a base
+of six million statements.
 
 **Each graph page and ontology proposal round has a 30-minute dispatch limit.** Phrase alignment
 has 24 h, other whole-base and source work 12 h, and other kinds 6 h.

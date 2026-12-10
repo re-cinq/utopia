@@ -170,7 +170,7 @@ pub async fn copy_provenance_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
 
 #[path = "materialize_batches.rs"]
 mod batches;
-pub use batches::{try_materialize_batch, BatchOutcome};
+pub use batches::{try_materialize_batch, try_materialize_batches, BatchOutcome, DISPATCH_BUDGET};
 
 /// Keep the candidate snapshot in Postgres while the same transaction applies each row.
 /// A SQLx row stream would borrow the connection across the writes. A non-holdable cursor
