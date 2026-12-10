@@ -20,7 +20,8 @@ pub struct AppEvent {
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
-    /// Chat/MCP tool calls and graph reads run here, so they can never hold more than its size of the main pool
+    /// Tool calls, the graph read routes and chunk retrieval go through this pool: it has few connections, and each statement has a `statement_timeout`, so slow reads cannot fill the main pool.
+    /// Authentication, audit rows and every write stay on `pool`
     pub interactive_pool: PgPool,
     /// Reads back by external id take a slot here before they query: Lore sends hundreds at once while it traces,
     /// and they may hold only half of the interactive pool, so graph, chat and MCP reads still get a connection (RC-036)
@@ -86,6 +87,8 @@ impl AppState {
         }
     }
 
+    /// The state with `pool` swapped for the interactive pool, for the reads back by external id (RC-036), whose
+    /// handlers check the reader, find the source and read the documents all on it.
     pub fn for_interactive_reads(&self) -> AppState {
         Self {
             pool: self.interactive_pool.clone(),
@@ -157,6 +160,14 @@ impl AppState {
         let _ = self.events.send(AppEvent {
             kb_id: Some(kb_id),
             kind: "pending",
+            document_id: None,
+        });
+    }
+
+    pub fn emit_ontology_proposals(&self, kb_id: Uuid) {
+        let _ = self.events.send(AppEvent {
+            kb_id: Some(kb_id),
+            kind: "ontology_proposals",
             document_id: None,
         });
     }

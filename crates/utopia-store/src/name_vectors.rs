@@ -270,7 +270,7 @@ pub async fn nearest(pool: &PgPool, kb_id: Uuid, query: &[f32], k: usize) -> App
     );
     // Rule 3: with the index in place, a small KB on a shared table will not fill up without iterative_scan turned on
     let mut tx = pool.begin().await?;
-    vector_index::relaxed_order(pool, &mut tx).await?;
+    vector_index::relaxed_order(&mut tx).await?;
     let rows: Vec<Near> = sqlx::query_as(&sql)
         .bind(kb_id)
         .bind(Vector::from(query.to_vec()))

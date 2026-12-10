@@ -47,6 +47,11 @@ pub struct ToolCtx<'a> {
 }
 
 impl ToolCtx<'_> {
+    /// Tool reads go through the interactive read pool (with `statement_timeout`); `remember`'s writes and the data sources still use `state.pool`
+    pub(super) fn reads(&self) -> &sqlx::PgPool {
+        &self.state.interactive_pool
+    }
+
     /// Whether there is a source list this turn: conversation has one, MCP does not (MCP calls always carry a token).
     /// The `[n]` on graph fact lines is printed only when there is a list (#935): the number points at an entry in the list,
     /// which means nothing to a caller who has no list; such a caller takes its provenance from `document_ids` in `structuredContent`
@@ -54,32 +59,41 @@ impl ToolCtx<'_> {
         self.via_token.is_none()
     }
 
-    /// The vector of a piece of text, using this workspace's embedding model. None if none is configured or the call fails:
-    /// the graph tools then match by substring as usual, and vectors are just a second stage
-    pub async fn embed(&self, text: &str) -> Option<Vec<f32>> {
-        let settings = utopia_store::settings::get(&self.state.pool, self.workspace_id)
-            .await
-            .ok()
-            .flatten()?;
-        let client = crate::llm_util::embed_client(&settings)?;
-        match client.embed(&[text.to_string()]).await {
+    /// The vector of a piece of text, using this workspace's embedding model. `Ok(None)` if none is configured or the call fails:
+    /// the graph tools then match by substring as usual, and vectors are just a second stage. A timeout reading the settings is `Err`, see [`optional_read`]
+    pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, String> {
+        let settings = optional_read(
+            utopia_store::settings::get(self.reads(), self.workspace_id).await,
+            "Embedding settings lookup",
+        )?
+        .flatten();
+        let Some(client) = settings.as_ref().and_then(crate::llm_util::embed_client) else {
+            return Ok(None);
+        };
+        Ok(match client.embed(&[text.to_string()]).await {
             Ok(mut v) if !v.is_empty() => Some(v.remove(0)),
             Ok(_) => None,
             Err(e) => {
                 tracing::warn!(error = %e, "embedding failed, graph tool falls back to substring matching");
                 None
             }
-        }
+        })
     }
 
     /// [`Self::embed`]; within one turn the same text is embedded only once (see [`ToolSink::embeddings`])
-    pub async fn embed_once(&self, sink: &mut ToolSink, text: &str) -> Option<Vec<f32>> {
+    pub async fn embed_once(
+        &self,
+        sink: &mut ToolSink,
+        text: &str,
+    ) -> Result<Option<Vec<f32>>, String> {
         if let Some(vec) = sink.embeddings.get(text) {
-            return Some(vec.clone());
+            return Ok(Some(vec.clone()));
         }
-        let vec = self.embed(text).await?;
+        let Some(vec) = self.embed(text).await? else {
+            return Ok(None);
+        };
         sink.embeddings.insert(text.to_string(), vec.clone());
-        Some(vec)
+        Ok(Some(vec))
     }
 }
 
@@ -190,6 +204,30 @@ impl Step {
 
     pub(crate) fn json(self) -> serde_json::Value {
         serde_json::Value::Object(self.0)
+    }
+}
+
+/// Optional reads (quotes, names, ranking, predicate alignment): if one cannot be read it is `None` and the answer is still given; a read timeout cannot be treated so,
+/// or the answer would quietly get thinner, so then it is `Err(TIMED_OUT)` and the caller fails as a whole
+pub(super) fn optional_read<T>(
+    result: utopia_core::AppResult<T>,
+    what: &str,
+) -> Result<Option<T>, String> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.is_timeout() => Err(crate::error::TIMED_OUT.into()),
+        Err(e) => {
+            tracing::warn!(error = %e, "{what} failed");
+            Ok(None)
+        }
+    }
+}
+
+/// What the caller is told when a read fails: at `statement_timeout` it says the read timed out, otherwise `fallback`
+pub(super) fn read_failure(error: &utopia_core::AppError, fallback: &str) -> String {
+    match error.is_timeout() {
+        true => crate::error::TIMED_OUT.into(),
+        false => fallback.into(),
     }
 }
 
@@ -328,7 +366,7 @@ pub async fn search_chunks(
         Err(e) => {
             tracing::warn!(error = %e, "MCP chunk search failed");
             return ToolResult::new(
-                "Could not search the documents.".into(),
+                read_failure(&e, "Could not search the documents."),
                 Step::new("search", q, "failed").status("failed").json(),
             )
             .error();
@@ -407,32 +445,32 @@ pub async fn get_document(
         }
     };
     // Ids outside this library are all treated as nonexistent: being unable to tell "none" from "not allowed to see" is the correct behaviour
-    let doc = match utopia_store::documents::find_in_kb(&ctx.state.pool, ctx.kb_id, id).await {
+    let doc = match utopia_store::documents::find_in_kb(ctx.reads(), ctx.kb_id, id).await {
         Ok(Some(doc)) => doc,
         Ok(None) => return refuse(Step::new("document", "?", "not found").status("not_found")),
         Err(e) => {
             tracing::warn!(error = %e, "MCP document lookup failed");
             return ToolResult::new(
-                "Could not read the document.".into(),
+                read_failure(&e, "Could not read the document."),
                 Step::new("document", "?", "failed").status("failed").json(),
             )
             .error();
         }
     };
-    let chunks =
-        match utopia_store::documents::chunks_in_document(&ctx.state.pool, ctx.kb_id, id).await {
-            Ok(chunks) => chunks,
-            Err(e) => {
-                tracing::warn!(error = %e, "MCP document chunk read failed");
-                return ToolResult::new(
-                    "Could not read the document.".into(),
-                    Step::new("document", doc.filename, "failed")
-                        .status("failed")
-                        .json(),
-                )
-                .error();
-            }
-        };
+    let chunks = match utopia_store::documents::chunks_in_document(ctx.reads(), ctx.kb_id, id).await
+    {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            tracing::warn!(error = %e, "MCP document chunk read failed");
+            return ToolResult::new(
+                read_failure(&e, "Could not read the document."),
+                Step::new("document", doc.filename, "failed")
+                    .status("failed")
+                    .json(),
+            )
+            .error();
+        }
+    };
 
     let mut lines = Vec::new();
     let mut skip = offset;
@@ -550,24 +588,22 @@ pub async fn search_docs(
 /// This library's criteria. **Give the thresholds exactly as they are**: the model must be able to explain "why is this counted as a gas well",
 /// rather than guessing a plausible-sounding threshold.
 pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
-    let Ok(rules) = utopia_store::business_rules::list(&ctx.state.pool, ctx.kb_id).await else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
+    let failed = |e: utopia_core::AppError| {
+        ToolResult::new(
+            read_failure(&e, "Could not read the rules."),
             Step::new("tool", "list_rules", "failed")
                 .status("failed")
                 .json(),
         )
-        .error();
+        .error()
     };
-    let Ok(axioms) = utopia_store::reasoning::active_axiom_rules(&ctx.state.pool, ctx.kb_id).await
-    else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
-            Step::new("tool", "list_rules", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    let rules = match utopia_store::business_rules::list(ctx.reads(), ctx.kb_id).await {
+        Ok(rules) => rules,
+        Err(e) => return failed(e),
+    };
+    let axioms = match utopia_store::reasoning::active_axiom_rules(ctx.reads(), ctx.kb_id).await {
+        Ok(axioms) => axioms,
+        Err(e) => return failed(e),
     };
     if rules.is_empty() && axioms.is_empty() {
         return ToolResult::new(
@@ -580,20 +616,15 @@ pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
         .filter(|r| r["conclusion"] == "computed")
         .map(|r| &r["conclude_expr"])
         .collect();
-    let Ok(descriptions) = utopia_store::business_rules::describe_expressions(
-        &ctx.state.pool,
+    let descriptions = match utopia_store::business_rules::describe_expressions(
+        ctx.reads(),
         ctx.kb_id,
         &expressions,
     )
     .await
-    else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
-            Step::new("tool", "list_rules", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    {
+        Ok(descriptions) => descriptions,
+        Err(e) => return failed(e),
     };
     let mut descriptions = descriptions.into_iter();
     let mut text = rules
@@ -684,14 +715,9 @@ pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
     }
     if !axioms.is_empty() {
         // A declared rule is not the same as this library actually deriving from it: with the switch off, the definitions are still listed, but it must say nothing was run.
-        let Ok(kb) = utopia_store::kbs::get(&ctx.state.pool, ctx.kb_id).await else {
-            return ToolResult::new(
-                "Could not read the rules.".to_string(),
-                Step::new("tool", "list_rules", "failed")
-                    .status("failed")
-                    .json(),
-            )
-            .error();
+        let kb = match utopia_store::kbs::get(ctx.reads(), ctx.kb_id).await {
+            Ok(kb) => kb,
+            Err(e) => return failed(e),
         };
         text.push_str(if kb.materialize_inferences {
             "\n\nOntology axioms (from property declarations):\n"
@@ -735,16 +761,25 @@ pub async fn rule_matches(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolRe
         );
     };
     let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
-    let Ok((rows, total)) =
-        utopia_store::business_rules::matches(&ctx.state.pool, ctx.kb_id, rule_id, limit, 0).await
-    else {
-        return ToolResult::new(
-            "Could not read what that rule marks.".to_string(),
-            Step::new("tool", "rule_matches", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    let (rows, total) = match utopia_store::business_rules::matches(
+        ctx.reads(),
+        ctx.kb_id,
+        rule_id,
+        limit,
+        0,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            return ToolResult::new(
+                read_failure(&e, "Could not read what that rule marks."),
+                Step::new("tool", "rule_matches", "failed")
+                    .status("failed")
+                    .json(),
+            )
+            .error();
+        }
     };
     if rows.is_empty() {
         return ToolResult::new(
@@ -867,7 +902,7 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
     });
     let kinds = kinds.filter(|k: &Vec<String>| !k.is_empty());
     let mut rows = match utopia_store::graph::graph_changes(
-        &ctx.state.pool,
+        ctx.reads(),
         ctx.kb_id,
         since,
         until,
@@ -882,7 +917,7 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
         Err(e) => {
             tracing::warn!(error = %e, "Graph changes lookup failed");
             return ToolResult::new(
-                "Could not read the graph changes.".into(),
+                read_failure(&e, "Could not read the graph changes."),
                 Step::new("changes", window, "failed")
                     .status("failed")
                     .json(),

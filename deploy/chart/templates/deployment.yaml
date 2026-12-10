@@ -112,7 +112,7 @@ spec:
           startupProbe:
             httpGet: { path: /api/v1/health, port: http }
             periodSeconds: 10
-            failureThreshold: 360
+            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
           livenessProbe:
             httpGet: { path: /api/v1/health, port: http }
             periodSeconds: 30

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LlmSettingsView } from "../api";
-import { clearSubmittedDraft, deploymentDefault, savedModelFields } from "./modelSettingsDraft";
+import { clearSubmittedDraft, deploymentDefault, modelSaveBody, savedModelFields } from "./modelSettingsDraft";
 
 it("only discards the saved card's draft when the server normalizes back to the old value", () => {
   const saved = savedModelFields({ embed_model: "embed-model" });
@@ -78,6 +78,24 @@ describe("deployment default", () => {
     });
   });
 
+  it("returns the locked Gemini 3 Flash default for a chat card with its own deepseek-flash saved", () => {
+    const saved: LlmSettingsView = {
+      chat_base_url: "https://api.deepseek.com/v1",
+      chat_model: "deepseek-flash",
+      defaults: {
+        chat_base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+        chat_model: "google/gemini-3-flash-preview",
+        locked: true,
+      },
+    };
+
+    expect(deploymentDefault(saved, "chat")).toEqual({
+      base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+      model: "google/gemini-3-flash-preview",
+      locked: true,
+    });
+  });
+
   it("returns gemini-embedding-001 for the embed card and null for a chat card without a default", () => {
     const saved: LlmSettingsView = {
       defaults: {
@@ -115,5 +133,81 @@ describe("saved model fields", () => {
       "",
       "",
     ]);
+  });
+});
+
+describe("model save body", () => {
+  it("keeps the saved bge-m3 dimension 1024 when the chat card saves deepseek-flash", () => {
+    const view: LlmSettingsView = {
+      embed_base_url: "http://localhost:11434/v1",
+      embed_model: "bge-m3",
+      embed_dim: 1024,
+    };
+    const form = {
+      ...savedModelFields(view),
+      chat_base_url: "https://api.deepseek.com/v1",
+      chat_model: "deepseek-flash",
+      chat_api_key: "sk-new",
+      chat_reasoning_effort: "low",
+    };
+
+    expect(modelSaveBody("chat", view, form)).toEqual({
+      chat_base_url: "https://api.deepseek.com/v1",
+      chat_model: "deepseek-flash",
+      chat_api_key: "sk-new",
+      chat_reasoning_effort: "low",
+      embed_base_url: "http://localhost:11434/v1",
+      embed_model: "bge-m3",
+      embed_dim: 1024,
+    });
+  });
+
+  it("drops the bge-m3 dimension 1024 when the embed card saves nomic-embed-text", () => {
+    const view: LlmSettingsView = {
+      chat_base_url: "https://api.deepseek.com/v1",
+      chat_model: "deepseek-flash",
+      embed_base_url: "http://localhost:11434/v1",
+      embed_model: "bge-m3",
+      embed_dim: 1024,
+    };
+    const form = {
+      ...savedModelFields(view),
+      embed_model: "nomic-embed-text",
+      embed_api_key: "sk-embed",
+    };
+
+    expect(modelSaveBody("embed", view, form)).toEqual({
+      chat_base_url: "https://api.deepseek.com/v1",
+      chat_model: "deepseek-flash",
+      embed_base_url: "http://localhost:11434/v1",
+      embed_model: "nomic-embed-text",
+      embed_api_key: "sk-embed",
+      embed_dim: null,
+    });
+  });
+
+  it("sends an empty chat group when the embed card saves under a locked Gemini 3 Flash default", () => {
+    const view: LlmSettingsView = {
+      chat_base_url: "https://api.deepseek.com/v1",
+      chat_model: "deepseek-flash",
+      embed_base_url: "http://localhost:11434/v1",
+      embed_model: "bge-m3",
+      embed_dim: 1024,
+      defaults: {
+        chat_base_url: "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+        chat_model: "google/gemini-3-flash-preview",
+        locked: true,
+      },
+    };
+    const form = { ...savedModelFields(view), embed_api_key: "sk-embed" };
+
+    expect(modelSaveBody("embed", view, form)).toEqual({
+      chat_base_url: "",
+      chat_model: "",
+      embed_base_url: "http://localhost:11434/v1",
+      embed_model: "bge-m3",
+      embed_api_key: "sk-embed",
+      embed_dim: 1024,
+    });
   });
 });

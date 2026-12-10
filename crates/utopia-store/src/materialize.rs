@@ -145,6 +145,47 @@ pub async fn copy_provenance_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
     .await
 }
 
+/// Keep the candidate snapshot in Postgres while the same transaction applies each row.
+/// A SQLx row stream would borrow the connection across the writes. A non-holdable cursor
+/// leaves the connection available between fetches. Transaction rollback closes all cursors.
+struct CandidateRows<T> {
+    fetches: std::vec::IntoIter<&'static str>,
+    batch: std::vec::IntoIter<T>,
+}
+
+impl<T> CandidateRows<T>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
+    fn new(fetches: Vec<&'static str>) -> Self {
+        Self {
+            fetches: fetches.into_iter(),
+            batch: Vec::new().into_iter(),
+        }
+    }
+
+    async fn next(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> AppResult<Option<T>> {
+        loop {
+            if let Some(row) = self.batch.next() {
+                return Ok(Some(row));
+            }
+            let Some(&fetch) = self.fetches.as_slice().first() else {
+                return Ok(None);
+            };
+            self.batch = sqlx::query_as(fetch)
+                .fetch_all(&mut **tx)
+                .await?
+                .into_iter();
+            if self.batch.len() == 0 {
+                self.fetches.next();
+            }
+        }
+    }
+}
+
 /// A (statement, binding) pair to materialize, plus what to copy from the statement.
 #[derive(sqlx::FromRow)]
 struct Due {
@@ -174,10 +215,10 @@ struct Due {
     unit: Option<String>,
 }
 
-/// Recomputes one KB.
+/// Recomputes one KB, waiting for the base's `typed_materialize` lock as long as another run holds it.
 ///
-/// The worker takes this path: it can wait as long as needed, because nobody is waiting in front of a screen. Human judgments do not take this path:
-/// see `materialize_human`, which is another entry point with a time budget
+/// No job takes this path any more (RC-051): a job waiting here held its worker slot and a connection behind a full recompute, once for
+/// eight hours. Jobs call [`materialize_or_queue`] or [`try_materialize`]; the tests that need a recompute to happen now call this.
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
     // A worker and a human review can recompute the same base concurrently.
     // Serialize before reading due statements, and use this connection for the
@@ -235,6 +276,24 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     let mut outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
     outcome.provenance = copy_provenance_after(pool, kb_id).await;
     Ok(Some(outcome))
+}
+
+/// The recompute a job needs, without waiting for the lock (RC-051): [`try_materialize`], and when another run holds the base's
+/// `typed_materialize` lock, a `materialize_typed` job of the base is queued, unless one is already queued, and `None` comes back at once.
+///
+/// The queued job reads the current binding when it runs, which is after the run that holds the lock, so a binding written before this
+/// call is still projected. It takes the try-lock path of its own and defers while the base is busy (0051).
+pub async fn materialize_or_queue(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+    if let Some(outcome) = try_materialize(pool, kb_id).await? {
+        return Ok(Some(outcome));
+    }
+    crate::jobs::enqueue_unless_queued(
+        pool,
+        crate::phrase_bindings::MATERIALIZE_KIND,
+        serde_json::json!({ "kb_id": kb_id }),
+    )
+    .await?;
+    Ok(None)
 }
 
 /// The copy for the whole base once the recompute and its reconciliation committed. Neither a busy
@@ -374,16 +433,20 @@ async fn materialize_in_tx(
 
     // 3. (statement, binding) pairs that should exist but do not: the statement is alive, the signature is bound, no mood, and no live row yet has it as a source
     //    with the same predicate. reverse only makes sense for a relation between two things (a literal cannot be a subject)
-    let due: Vec<Due> = sqlx::query_as(&due_sql())
-        .persistent(false)
-        .bind(kb_id)
-        .fetch_all(&mut **tx)
-        .await?;
+    sqlx::query(&format!(
+        "DECLARE utopia_due NO SCROLL CURSOR FOR {}",
+        due_sql()
+    ))
+    .persistent(false)
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
+    let mut due = CandidateRows::<Due>::new(vec!["FETCH FORWARD 256 FROM utopia_due"]);
 
     let (mut added, mut merged) = (0u64, 0u64);
     // Bound values that cannot be read under their datatype: (statement, attribute, the original word), recorded as discarded rows at the end
-    let mut unreadable: Vec<(Uuid, Uuid, String)> = Vec::new();
-    for d in &due {
+    let mut unreadable = UnreadableRows::default();
+    while let Some(d) = due.next(tx).await? {
         let reverse = d.direction == "reverse";
         // A moment statement under a state attribute is read as the binding says (#966, 0053 revision 2026-10-22): a start is written as from that moment
         // on, an end as up to that moment (through the `insert_fact_on` "ended on some day" path, closing the open span),
@@ -445,7 +508,7 @@ async fn materialize_in_tx(
                 // (`attr_datatype`); before, nothing was said, and a number missing from the graph went unexplained
                 let Some(value) = attribute_value(value, d.datatype.as_deref(), d.unit.as_deref())
                 else {
-                    unreadable.push((d.statement, d.property, raw_text(value)));
+                    unreadable.push(tx, d.statement, d.property, value).await?;
                     continue;
                 };
                 insert_fact_on(
@@ -501,10 +564,11 @@ async fn materialize_in_tx(
         .execute(&mut **tx)
         .await?;
     }
+    sqlx::query("CLOSE utopia_due").execute(&mut **tx).await?;
     // 3a. Computed implied rows from approved rules (piece 5 of decision 3 of 0044). Readings only check the cache: this round does not compute those missing from the cache;
     //     they are computed after `read_phrases` fills it in. Phrase rules trigger on statements, category-word rules trigger on entities
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
-    record_unreadable(tx, kb_id, &unreadable).await?;
+    unreadable.replace_drops(tx, kb_id).await?;
     // Evidence and role words of the rows written this run (newly created, merged, implied) are copied here, after 3a, so they commit and are reconciled
     // together with the rows (0070 decision 4). Every other live row of the base whose statements were marked gets what it lacks after commit, a batch per
     // transaction ([`copy_provenance`], RC-019, RC-045): that part used to run here for the whole base and held this transaction, and its row locks, for an hour.
@@ -531,6 +595,76 @@ async fn materialize_in_tx(
 /// How many live typed rows one batch of [`copy_provenance`] covers, in the walk and after it
 /// (RC-045).
 const PROVENANCE_BATCH: i64 = 2_000;
+
+/// How many of the base's marks one copy batch looks at, oldest first after the run's cleanup cursor,
+/// for marks whose statement nothing follows (RC-045).
+const MARK_CLEANUP_WINDOW: i64 = 10_000;
+
+/// The statements of [`forget_marks_without_followers`]: the first reads the base's `window` oldest
+/// marks after the cursor `$3`, each with whether nothing follows its fact; the second deletes those
+/// by primary key.
+/// Each follower check is a sublink with `OFFSET 0`, which the planner does not pull up into an
+/// anti-join (it drops a constant `LIMIT 1` from an `EXISTS` and pulls that up): it stays one key
+/// lookup per mark on `typed_fact_sources_statement_idx` / `implied_fact_sources_statement_idx`.
+/// Deleting by `seq` keeps the delete on `provenance_marks_pkey`; a `DELETE … USING` the picked
+/// rows could be planned as a join that reads every mark of the base.
+pub(crate) const FORGET_MARKS_PICK_SQL: &str = "SELECT o.seq,
+            NOT EXISTS (SELECT 1 FROM typed_fact_sources s
+                         WHERE s.statement_id = o.statement_id OFFSET 0)
+        AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
+                         WHERE s.statement_id = o.statement_id OFFSET 0)
+       FROM (SELECT seq, statement_id FROM provenance_marks
+              WHERE kb_id = $1 AND seq > $3 ORDER BY kb_id, seq LIMIT $2) o";
+
+/// See [`FORGET_MARKS_PICK_SQL`].
+pub(crate) const FORGET_MARKS_DELETE_SQL: &str =
+    "DELETE FROM provenance_marks WHERE kb_id = $1 AND seq = ANY($2)";
+
+/// Deletes, among the base's `window` oldest marks after `cleaned_to`, those whose fact nothing
+/// follows (no
+/// `typed_fact_sources` or `implied_fact_sources` row names it): they would be read and deleted
+/// without copying anything. Nothing is lost: the evidence or role word behind such a mark is
+/// committed, and a follower added later marks the fact through the link triggers, after which the
+/// copy reads all of the fact's evidence. Looks at `window` marks at most, so a batch stays short
+/// however many marks the base holds (RC-045). Runs in every copy batch once the base's walk is done.
+///
+/// `cleaned_to` is the copy run's cleanup cursor: it moves to the highest `seq` looked at, so the
+/// next batch of the run does not check again the followed marks that wait for the copy. A new run
+/// starts at 0. A mark that commits later with a lower `seq`, or loses its follower after it was
+/// looked at, is left to the copy, which consumes it.
+pub(crate) async fn forget_marks_without_followers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    cleaned_to: &mut i64,
+    window: i64,
+) -> AppResult<u64> {
+    let looked: Vec<(i64, bool)> = sqlx::query_as(FORGET_MARKS_PICK_SQL)
+        .persistent(false)
+        .bind(kb_id)
+        .bind(window)
+        .bind(*cleaned_to)
+        .fetch_all(&mut **tx)
+        .await?;
+    let Some(last) = looked.iter().map(|&(seq, _)| seq).max() else {
+        return Ok(0);
+    };
+    *cleaned_to = last;
+    let seqs: Vec<i64> = looked
+        .iter()
+        .filter(|&&(_, unfollowed)| unfollowed)
+        .map(|&(seq, _)| seq)
+        .collect();
+    if seqs.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(FORGET_MARKS_DELETE_SQL)
+        .persistent(false)
+        .bind(kb_id)
+        .bind(&seqs)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
+}
 
 /// Copies the evidence and role words onto the rows this run wrote, inside the recompute's
 /// transaction, a batch at a time, so a new or merged row is never visible or reconciled without
@@ -661,6 +795,8 @@ where
 {
     let started = std::time::Instant::now();
     let mut copied = 0;
+    // The run's cleanup cursor, shared by its batches (see `forget_marks_without_followers`)
+    let mut cleaned_to = 0;
     loop {
         if run == CopyRun::Continuation && recompute_waits(pool, kb_id).await? {
             return Ok(CopyEnd::Yielded(copied));
@@ -676,7 +812,7 @@ where
             tx.rollback().await?;
             return Ok(CopyEnd::Busy);
         }
-        let step = copy_step(&mut tx, kb_id, batch, || async { Ok(()) }).await?;
+        let step = copy_step(&mut tx, kb_id, batch, &mut cleaned_to, || async { Ok(()) }).await?;
         tx.commit().await?;
         let Some(n) = step else {
             return Ok(CopyEnd::Finished(copied));
@@ -696,7 +832,7 @@ where
 /// One batch of [`copy_provenance`] in the caller's transaction, which holds the base's
 /// `typed_materialize` lock: a batch of the full walk while the base has not finished one, else
 /// at most `batch` typed rows that follow the oldest marks. `None` when there is nothing left to
-/// copy. `before_consume` runs after the batch copied and before it deletes or advances the marks
+/// copy. `cleaned_to` is the run's cleanup cursor. `before_consume` runs after the batch copied and before it deletes or advances the marks
 /// it worked on (a test commits a mark there).
 ///
 /// The batch takes the oldest marks, in order, as long as the rows that follow their statements
@@ -709,17 +845,62 @@ pub(crate) async fn copy_step<F, Fut>(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
     batch: i64,
+    cleaned_to: &mut i64,
     before_consume: F,
 ) -> AppResult<Option<u64>>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = AppResult<()>>,
 {
+    copy_step_paused(
+        tx,
+        kb_id,
+        batch,
+        cleaned_to,
+        || async { Ok(()) },
+        before_consume,
+    )
+    .await
+}
+
+/// [`copy_step`], calling `after_cleanup` once the batch holds the base row and its cleanup ran (a
+/// test deletes the base there).
+pub(crate) async fn copy_step_paused<G, GFut, F, Fut>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    batch: i64,
+    cleaned_to: &mut i64,
+    after_cleanup: G,
+    before_consume: F,
+) -> AppResult<Option<u64>>
+where
+    G: FnOnce() -> GFut,
+    GFut: std::future::Future<Output = AppResult<()>>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    // The base row first, before any mark: a base's delete holds its row and then waits for its
+    // marks (the forget trigger), so a batch that locked marks first and then asked for the base
+    // row or one of its facts would deadlock with it. Holding the row, the batch either runs
+    // before the delete or, once the delete committed, finds no row and ends without writing.
+    let base: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM knowledge_bases WHERE id = $1 FOR KEY SHARE")
+            .persistent(false)
+            .bind(kb_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if base.is_none() {
+        return Ok(None);
+    }
     match walk_batch(tx, kb_id, batch).await? {
         Walk::Batch(copied) => return Ok(Some(copied)),
         Walk::BaseGone => return Ok(None),
         Walk::Finished => {}
     }
+    // Only once the walk is done: a walk batch consumes no mark, so a cleanup there would look at
+    // the same oldest marks in every batch
+    forget_marks_without_followers(tx, kb_id, cleaned_to, MARK_CLEANUP_WINDOW).await?;
+    after_cleanup().await?;
     let marks: Vec<(i64, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT seq, statement_id, copied_to FROM provenance_marks
           WHERE kb_id = $1 ORDER BY kb_id, seq LIMIT $2",
@@ -921,6 +1102,35 @@ async fn copy_batch(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rows: &[Uuid],
 ) -> AppResult<u64> {
+    // The copy's own writes: a typed row nothing follows gets no mark for them (migration 9028).
+    // Only the copy may skip that mark: it runs under the base's `typed_materialize` lock, so a
+    // follower created meanwhile is worked off by a later batch, which reads these rows
+    set_provenance_copy(tx, true).await?;
+    // On an error the transaction is aborted and rolls back, which discards the flag; resetting it
+    // there would fail too and hide the error
+    let copied = copy_batch_rows(tx, rows).await?;
+    set_provenance_copy(tx, false).await?;
+    Ok(copied)
+}
+
+/// Sets the transaction-local flag `utopia.provenance_copy` that tells the marking trigger the
+/// evidence and role words being written are the copy's own (migration 9028).
+async fn set_provenance_copy(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    on: bool,
+) -> AppResult<()> {
+    sqlx::query("SELECT set_config('utopia.provenance_copy', $1, true)")
+        .persistent(false)
+        .bind(if on { "on" } else { "off" })
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn copy_batch_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[Uuid],
+) -> AppResult<u64> {
     let mut copied = 0;
     copied += sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
@@ -1115,12 +1325,12 @@ async fn imply_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
     written: &mut Vec<Uuid>,
-    unreadable: &mut Vec<(Uuid, Uuid, String)>,
+    unreadable: &mut UnreadableRows,
 ) -> AppResult<u64> {
     // Phrase rules: live statements without mood under the signature; the object is the reading's answer (the entity or value from the cache),
     // with no reading, it is the statement's object. Those that already have a live implied row with this statement as the source are not computed again
-    let by_statement: Vec<Implied> = sqlx::query_as(&format!(
-        "SELECT r.id AS rule, s.id AS statement, NULL::uuid AS entity,
+    sqlx::query(&format!(
+        "DECLARE utopia_by_statement NO SCROLL CURSOR FOR SELECT r.id AS rule, s.id AS statement, NULL::uuid AS entity,
                 s.subject_id, r.conclude_property_id AS property,
                 CASE WHEN r.reading IS NULL THEN s.object_id ELSE pr.entity_id END AS object_id,
                 CASE WHEN r.reading IS NULL THEN s.object_value ELSE pr.value END AS object_value,
@@ -1149,11 +1359,11 @@ async fn imply_in_tx(
     ))
     .persistent(false)
     .bind(kb_id)
-    .fetch_all(&mut **tx)
+    .execute(&mut **tx)
     .await?;
     // Category-word rules: live entities carrying this category word; the object must come from a reading (the category word itself has no object)
-    let by_entity: Vec<Implied> = sqlx::query_as(&format!(
-        "SELECT r.id AS rule, NULL::uuid AS statement, e.id AS entity,
+    sqlx::query(&format!(
+        "DECLARE utopia_by_entity NO SCROLL CURSOR FOR SELECT r.id AS rule, NULL::uuid AS statement, e.id AS entity,
                 e.id AS subject_id, r.conclude_property_id AS property,
                 pr.entity_id AS object_id, pr.value AS object_value,
                 NULL::timestamptz AS valid_from, NULL::text AS valid_from_precision, NULL::text AS valid_from_grade,
@@ -1172,11 +1382,15 @@ async fn imply_in_tx(
     ))
     .persistent(false)
     .bind(kb_id)
-    .fetch_all(&mut **tx)
+    .execute(&mut **tx)
     .await?;
 
     let mut implied = 0u64;
-    for d in by_statement.iter().chain(by_entity.iter()) {
+    let mut candidates = CandidateRows::<Implied>::new(vec![
+        "FETCH FORWARD 256 FROM utopia_by_statement",
+        "FETCH FORWARD 256 FROM utopia_by_entity",
+    ]);
+    while let Some(d) = candidates.next(tx).await? {
         // Rules have no marks (#966): when a moment statement implies a state attribute, the conclusion for an attribute is read as a span named by that date,
         // and a relation's is not an implied row (0053 revision 2026-10-22, same as materialization)
         let Some(validity) = span_of(
@@ -1200,7 +1414,7 @@ async fn imply_in_tx(
                 else {
                     // The source of a category-word rule is an entity, so there is no document to record; a phrase rule records it on the statement that triggered it
                     if let Some(statement) = d.statement {
-                        unreadable.push((statement, d.property, raw_text(v)));
+                        unreadable.push(tx, statement, d.property, v).await?;
                     }
                     continue;
                 };
@@ -1243,6 +1457,12 @@ async fn imply_in_tx(
         .execute(&mut **tx)
         .await?;
     }
+    sqlx::query("CLOSE utopia_by_statement")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("CLOSE utopia_by_entity")
+        .execute(&mut **tx)
+        .await?;
     Ok(implied)
 }
 
@@ -1324,53 +1544,88 @@ fn raw_text(raw: &Value) -> String {
     }
 }
 
-/// Values that cannot be read are recorded as `attr_datatype` discarded rows (0001: a discard is a row, not silence). Rewritten for the whole KB:
-/// materialization recomputes each round, so rows left by a previous round that could not be read but can now be read because the attribute became text are retired. The document is taken from the statement's
-/// evidence; statements with no evidence (human-written) have no document to attach to, so nothing is recorded
-async fn record_unreadable(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    kb_id: Uuid,
-    unreadable: &[(Uuid, Uuid, String)],
-) -> AppResult<()> {
-    let statements: Vec<Uuid> = unreadable.iter().map(|u| u.0).collect();
-    let properties: Vec<Uuid> = unreadable.iter().map(|u| u.1).collect();
-    let raws: Vec<String> = unreadable.iter().map(|u| u.2.clone()).collect();
-    let rows: Vec<crate::extraction_drops::Unreadable> =
-        sqlx::query_as::<_, (Uuid, String, String)>(
-            "SELECT fe.document_id, rt.key, se.canonical_name || ' → ' || x.raw
-           FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS x(statement, property, raw)
-           JOIN relation_types rt ON rt.id = x.property
-           JOIN facts s ON s.id = x.statement
-           JOIN entities se ON se.id = s.subject_id
-           JOIN LATERAL (SELECT fe.document_id FROM fact_evidence fe
-                          WHERE fe.fact_id = x.statement AND fe.document_id IS NOT NULL
-                          ORDER BY fe.quote_start NULLS LAST LIMIT 1) fe ON true
-          WHERE rt.kb_id = $1
-          ORDER BY x.statement",
-        )
-        .persistent(false)
-        .bind(kb_id)
-        .bind(&statements)
-        .bind(&properties)
-        .bind(&raws)
-        .fetch_all(&mut **tx)
-        .await?
-        .into_iter()
-        .map(
-            |(document_id, detail, example)| crate::extraction_drops::Unreadable {
-                document_id,
-                detail,
-                example,
-            },
-        )
-        .collect();
-    crate::extraction_drops::replace_reason_tx(
-        tx,
-        kb_id,
-        crate::extraction_drops::reason::ATTR_DATATYPE,
-        &rows,
-    )
-    .await
+/// Stage invalid values a page at a time. The user-facing sample is limited to 200
+/// characters, and the final reduction keeps the earliest statement per document and detail.
+#[derive(Default)]
+struct UnreadableRows {
+    staged: bool,
+    statements: Vec<Uuid>,
+    properties: Vec<Uuid>,
+    samples: Vec<String>,
+}
+
+impl UnreadableRows {
+    async fn push(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        statement: Uuid,
+        property: Uuid,
+        value: &Value,
+    ) -> AppResult<()> {
+        self.statements.push(statement);
+        self.properties.push(property);
+        self.samples
+            .push(raw_text(value).chars().take(200).collect());
+        if self.statements.len() == 256 {
+            self.flush(tx).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> AppResult<()> {
+        if self.statements.is_empty() {
+            return Ok(());
+        }
+        if !self.staged {
+            sqlx::query("CREATE TEMP TABLE utopia_unreadable (statement uuid, property uuid, raw text) ON COMMIT DROP")
+                .execute(&mut **tx).await?;
+            self.staged = true;
+        }
+        sqlx::query("INSERT INTO pg_temp.utopia_unreadable SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::text[])")
+            .bind(&self.statements).bind(&self.properties).bind(&self.samples)
+            .execute(&mut **tx).await?;
+        self.statements.clear();
+        self.properties.clear();
+        self.samples.clear();
+        Ok(())
+    }
+
+    async fn replace_drops(
+        mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        kb_id: Uuid,
+    ) -> AppResult<()> {
+        self.flush(tx).await?;
+        let reason = crate::extraction_drops::reason::ATTR_DATATYPE;
+        crate::extraction_drops::replace_reason_tx(tx, kb_id, reason, &[]).await?;
+        if self.staged {
+            sqlx::query(
+                "WITH candidates AS (
+                    SELECT fe.document_id, left(rt.key, 120) AS detail, x.statement,
+                           left(se.canonical_name || ' → ' || x.raw, 200) AS example
+                      FROM pg_temp.utopia_unreadable x
+                      JOIN relation_types rt ON rt.id=x.property AND rt.kb_id=$1
+                      JOIN facts s ON s.id=x.statement
+                      JOIN entities se ON se.id=s.subject_id
+                      JOIN LATERAL (SELECT e.document_id FROM fact_evidence e
+                                     WHERE e.fact_id=x.statement AND e.document_id IS NOT NULL
+                                     ORDER BY e.quote_start NULLS LAST LIMIT 1) fe ON true)
+                 INSERT INTO extraction_drops (kb_id, document_id, reason, detail, example, count)
+                 SELECT DISTINCT ON (document_id, detail) $1, document_id, $2, detail, example,
+                        count(*) OVER (PARTITION BY document_id, detail)
+                   FROM candidates ORDER BY document_id, detail, statement",
+            )
+            .persistent(false)
+            .bind(kb_id)
+            .bind(reason)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("DROP TABLE pg_temp.utopia_unreadable")
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 /// The shape of an open statement's value (`{"value": "about 230m"}`) when it lands on an attribute: the `value` cell is read by datatype and unit into
@@ -1533,6 +1788,9 @@ mod period_tests;
 #[path = "materialize_provenance_tests.rs"]
 mod provenance_tests;
 
+#[cfg(test)]
+#[path = "materialize_provenance_followers_tests.rs"]
+mod provenance_followers_tests;
 #[cfg(test)]
 #[path = "materialize_provenance_marks_tests.rs"]
 mod provenance_marks_tests;

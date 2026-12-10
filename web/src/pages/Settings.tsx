@@ -31,7 +31,7 @@ import {
 import { Members } from "./Members";
 import { SsoAdmin } from "./Sso";
 import {
-  clearSubmittedDraft, deploymentDefault, savedModelFields,
+  clearSubmittedDraft, deploymentDefault, modelSaveBody, savedModelFields,
   type ModelCard, type ModelDraft, type ModelDrafts,
 } from "./modelSettingsDraft";
 
@@ -956,16 +956,11 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
   const saved = savedModelFields(settings.data);
   const chatDefault = deploymentDefault(settings.data, "chat");
   const embedDefault = deploymentDefault(settings.data, "embed");
+  const chatLocked = !!chatDefault?.locked;
+  const embedLocked = !!embedDefault?.locked;
   const form = { ...saved, ...drafts.chat, ...drafts.embed, ...drafts.ocr, ...drafts.transcribe };
   type Fields = typeof form;
 
-  // Chat and embedding share a PUT that replaces the whole thing: neighboring card fields take the server's saved values, and the key is sent only for the current card.
-  const sharedFields = {
-    chat_base_url: saved.chat_base_url,
-    chat_model: saved.chat_model,
-    embed_base_url: saved.embed_base_url,
-    embed_model: saved.embed_model,
-  };
   const reloadSettings = async () => {
     const submitted = savedDraft.current;
     try {
@@ -993,19 +988,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
     });
     return { ...mutation, submit: () => mutation.mutate({ body, draft: drafts[card] }) };
   };
-  const saveChat = useCardSave("chat", {
-    ...sharedFields,
-    chat_base_url: form.chat_base_url,
-    chat_model: form.chat_model,
-    chat_api_key: form.chat_api_key,
-    chat_reasoning_effort: form.chat_reasoning_effort,
-  }, api.saveSettings);
-  const saveEmbed = useCardSave("embed", {
-    ...sharedFields,
-    embed_base_url: form.embed_base_url,
-    embed_model: form.embed_model,
-    embed_api_key: form.embed_api_key,
-  }, api.saveSettings);
+  const saveChat = useCardSave("chat", modelSaveBody("chat", settings.data, form), api.saveSettings);
+  const saveEmbed = useCardSave("embed", modelSaveBody("embed", settings.data, form), api.saveSettings);
   const saveOcr = useCardSave("ocr", {
     provider: form.ocr_provider,
     base_url: form.ocr_base_url,
@@ -1167,19 +1151,21 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
             )}
 
             {/* The preset that fills both cards' fields with one press: it is not a setting itself, so it sits outside the cards */}
-            <div className="flex flex-wrap gap-2">
-              {Object.entries(PRESETS).map(([name, p]) => (
-                <Pill
-                  key={name}
-                  onClick={() => {
-                    editCard("chat", { chat_base_url: p.chat, chat_model: p.chatModel });
-                    editCard("embed", { embed_base_url: p.embed, embed_model: p.embedModel });
-                  }}
-                >
-                  {name}
-                </Pill>
-              ))}
-            </div>
+            {!(chatLocked && embedLocked) && (
+              <div className="flex flex-wrap gap-2">
+                {Object.entries(PRESETS).map(([name, p]) => (
+                  <Pill
+                    key={name}
+                    onClick={() => {
+                      if (!chatLocked) editCard("chat", { chat_base_url: p.chat, chat_model: p.chatModel });
+                      if (!embedLocked) editCard("embed", { embed_base_url: p.embed, embed_model: p.embedModel });
+                    }}
+                  >
+                    {name}
+                  </Pill>
+                ))}
+              </div>
+            )}
 
             <SettingsCard
               title={S.settings.chatModel}
@@ -1206,7 +1192,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
               <div className="space-y-3">
                 {chatDefault && (
                   <div className="text-small text-ink-2">
-                    {S.settings.usingDeploymentDefault} {chatDefault.model}
+                    {chatLocked ? S.settings.setByDeployment : S.settings.usingDeploymentDefault} {chatDefault.model}
                   </div>
                 )}
                 <div>
@@ -1214,7 +1200,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   <Input
                     className="w-full"
                     placeholder={chatDefault?.base_url ?? "https://api.deepseek.com/v1"}
-                    value={form.chat_base_url}
+                    value={chatLocked ? chatDefault.base_url : form.chat_base_url}
+                    disabled={chatLocked}
                     onChange={set("chat", "chat_base_url")}
                   />
                 </div>
@@ -1224,7 +1211,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <Input
                       className="w-full"
                       placeholder={chatDefault?.model ?? "deepseek-chat"}
-                      value={form.chat_model}
+                      value={chatLocked ? chatDefault.model : form.chat_model}
+                      disabled={chatLocked}
                       onChange={set("chat", "chat_model")}
                     />
                   </div>
@@ -1248,21 +1236,23 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     />
                     <div className="mt-1 text-small text-ink-2">{S.settings.reasoningHint}</div>
                   </div>
-                  <div>
-                    <label className={label}>
-                      {S.settings.apiKey}{" "}
-                      {settings.data?.has_chat_key && (
-                        <span className="text-accent">{S.settings.keyConfigured}</span>
-                      )}
-                    </label>
-                    <Input
-                      className="w-full"
-                      type="password"
-                      placeholder="sk-…"
-                      value={form.chat_api_key}
-                      onChange={set("chat", "chat_api_key")}
-                    />
-                  </div>
+                  {!chatLocked && (
+                    <div>
+                      <label className={label}>
+                        {S.settings.apiKey}{" "}
+                        {settings.data?.has_chat_key && (
+                          <span className="text-accent">{S.settings.keyConfigured}</span>
+                        )}
+                      </label>
+                      <Input
+                        className="w-full"
+                        type="password"
+                        placeholder="sk-…"
+                        value={form.chat_api_key}
+                        onChange={set("chat", "chat_api_key")}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </SettingsCard>
@@ -1282,7 +1272,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   </Button>
                   <Button variant="secondary" size="sm"
                     onClick={() => saveCard("embed")}
-                    disabled={!canSave}
+                    disabled={!canSave || embedLocked}
                   >
                     {saveEmbed.isPending ? S.settings.saving : S.settings.save}
                   </Button>
@@ -1292,7 +1282,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
               <div className="space-y-3">
                 {embedDefault && (
                   <div className="text-small text-ink-2">
-                    {S.settings.usingDeploymentDefault} {embedDefault.model}
+                    {embedLocked ? S.settings.setByDeployment : S.settings.usingDeploymentDefault} {embedDefault.model}
                   </div>
                 )}
                 <div>
@@ -1300,7 +1290,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                   <Input
                     className="w-full"
                     placeholder={embedDefault?.base_url ?? "http://localhost:11434/v1"}
-                    value={form.embed_base_url}
+                    value={embedLocked ? embedDefault.base_url : form.embed_base_url}
+                    disabled={embedLocked}
                     onChange={set("embed", "embed_base_url")}
                   />
                 </div>
@@ -1310,24 +1301,27 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     <Input
                       className="w-full"
                       placeholder={embedDefault?.model ?? "bge-m3"}
-                      value={form.embed_model}
+                      value={embedLocked ? embedDefault.model : form.embed_model}
+                      disabled={embedLocked}
                       onChange={set("embed", "embed_model")}
                     />
                   </div>
-                  <div>
-                    <label className={label}>
-                      {S.settings.apiKey}{" "}
-                      {settings.data?.has_embed_key && (
-                        <span className="text-accent">{S.settings.keyConfigured}</span>
-                      )}
-                    </label>
-                    <Input
-                      className="w-full"
-                      type="password"
-                      value={form.embed_api_key}
-                      onChange={set("embed", "embed_api_key")}
-                    />
-                  </div>
+                  {!embedLocked && (
+                    <div>
+                      <label className={label}>
+                        {S.settings.apiKey}{" "}
+                        {settings.data?.has_embed_key && (
+                          <span className="text-accent">{S.settings.keyConfigured}</span>
+                        )}
+                      </label>
+                      <Input
+                        className="w-full"
+                        type="password"
+                        value={form.embed_api_key}
+                        onChange={set("embed", "embed_api_key")}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </SettingsCard>

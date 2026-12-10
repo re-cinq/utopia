@@ -107,7 +107,7 @@ async function watch(client: QueryClient, key: QueryKey) {
   return {
     fetch,
     observer,
-    changeServer: () => { serverData = "after disconnect"; },
+    changeServer: (data = "after disconnect") => { serverData = data; },
   };
 }
 
@@ -128,6 +128,27 @@ afterEach(() => {
 });
 
 describe("KB stream reconnect", () => {
+  it("refreshes ontology proposals on each round without refetching them for pending facts", async () => {
+    const client = createClient();
+    const proposals = await watch(client, ["storedProposals", "kb-a"]);
+    const otherKb = await watch(client, ["storedProposals", "kb-b"]);
+    const { source } = mount(() => useKbEvents("kb-a"));
+    source.emit("open");
+
+    source.emit("pending");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect(proposals.fetch).toHaveBeenCalledTimes(1);
+
+    for (const [index, round] of ["first round", "second round"].entries()) {
+      proposals.changeServer(round);
+      source.emit("ontology_proposals");
+      await vi.advanceTimersByTimeAsync(SETTLE_MS);
+      expect(proposals.fetch).toHaveBeenCalledTimes(index + 2);
+      expect(proposals.observer.getCurrentResult().data).toBe(round);
+    }
+    expect(otherKb.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("refetches every current KB stream key and alerts after reconnect without new business events", async () => {
     const client = createClient();
     const current = await Promise.all(STREAM_KEYS.map((head) => watch(client, [head, "kb-a", "detail"])));

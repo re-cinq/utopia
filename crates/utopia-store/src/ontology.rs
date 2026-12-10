@@ -2053,6 +2053,17 @@ pub async fn save_agent_proposals(
     kb_id: Uuid,
     items: &[AgentProposal],
 ) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    save_agent_proposals_tx(&mut tx, kb_id, items).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn save_agent_proposals_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    items: &[AgentProposal],
+) -> AppResult<()> {
     for it in items {
         sqlx::query(
             "INSERT INTO ontology_proposals
@@ -2071,7 +2082,7 @@ pub async fn save_agent_proposals(
         .bind(&it.payload)
         .bind(&it.serves)
         .bind(&it.signatures)
-        .execute(pool)
+        .execute(&mut **tx)
         .await?;
     }
     Ok(())

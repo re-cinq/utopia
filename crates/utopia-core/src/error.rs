@@ -36,6 +36,16 @@ pub enum AppError {
 }
 
 impl AppError {
+    /// Postgres cancelled the statement itself (SQLSTATE 57014): the `statement_timeout` set on the interactive read pool ran out;
+    /// or the pool was full and waiting for a connection reached `acquire_timeout`
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            AppError::Db(sqlx::Error::Database(e)) => e.code().as_deref() == Some("57014"),
+            AppError::Db(sqlx::Error::PoolTimedOut) => true,
+            _ => false,
+        }
+    }
+
     pub fn invalid(code: &'static str, message: impl Into<String>) -> Self {
         AppError::Invalid {
             code,

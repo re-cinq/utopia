@@ -343,6 +343,7 @@ export interface LlmSettingsView {
     embed_base_url?: string;
     embed_model?: string;
     embed_dim?: number;
+    locked?: boolean;
   };
 }
 

@@ -547,6 +547,7 @@ export function Ontology() {
             ) : (
               <div>
                 <MissesPanel
+                  key={kb.id}
                   kbId={kb.id}
                   onChanged={refresh}
                   onError={onError}
@@ -1990,7 +1991,7 @@ function UniquenessPanel({
   );
 }
 
-/** How many proposals are still waiting for a person's response in the library: the criterion for waiting until the agent has answered, and also whether there is anything to look at */
+/** How many proposals are waiting for a person's response. */
 function proposalCount(d: OntologyProposals | null | undefined): number {
   if (!d) return 0;
   return (
@@ -2287,57 +2288,51 @@ function MissesPanel({
     queryKey: ["questionReport", kbId],
     queryFn: () => api.questionReport(kbId),
   }).data?.uncovered;
-  const [proposals, setProposals] = useState<OntologyProposals | null>(null);
-  // After calling the agent, wait for it: the task runs in the background, so look at the library every few seconds for new proposals (0061).
-  // What is recorded is the count of proposals at the moment it was called — once there are more, it has finished answering; if there is no movement for two minutes, stop waiting
+  const queryClient = useQueryClient();
+  const proposalKey = ["storedProposals", kbId];
+  // Poll briefly for the first visible result. Each committed round also refreshes this query through the KB event stream.
   const [awaitingAgent, setAwaitingAgent] = useState<{
-    since: number;
-    had: number;
+    before: OntologyProposals | undefined;
   } | null>(null);
-  // Proposals not yet responded to are stored in the library (0049): page refresh, or switching away and back, both pull them from here
-  const storedProposals = useQuery({
-    queryKey: ["storedProposals", kbId],
+  const { data: proposals } = useQuery({
+    queryKey: proposalKey,
     queryFn: () => api.storedProposals(kbId),
     refetchInterval: awaitingAgent ? 4000 : false,
   });
   useEffect(() => {
-    if (!awaitingAgent || !storedProposals.data) return;
-    const d = storedProposals.data;
-    if (
-      proposalCount(d) > awaitingAgent.had ||
-      Date.now() - awaitingAgent.since > 120_000
-    ) {
-      setProposals(d);
+    if (awaitingAgent && proposals !== awaitingAgent.before && proposalCount(proposals) > 0) {
       setAwaitingAgent(null);
     }
-  }, [awaitingAgent, storedProposals.data]);
+  }, [awaitingAgent, proposals]);
   useEffect(() => {
-    // Backfill only when there is no local result yet: a batch just responded to should not be overwritten by the old snapshot from the library
-    if (proposals === null && storedProposals.data) {
-      if (proposalCount(storedProposals.data) > 0) setProposals(storedProposals.data);
-    }
-  }, [storedProposals.data, proposals]);
+    if (!awaitingAgent) return;
+    const timer = setTimeout(() => setAwaitingAgent(null), 120_000);
+    return () => clearTimeout(timer);
+  }, [awaitingAgent]);
 
   const askAgent = useMutation({
     mutationFn: () => api.proposeOntology(kbId),
-    onSuccess: () => {
+    onMutate: () => queryClient.getQueryData<OntologyProposals>(proposalKey),
+    onSuccess: (_data, _variables, before) => {
       toast.info(S.ontology.agentQueued);
-      setAwaitingAgent({
-        since: Date.now(),
-        had: proposalCount(storedProposals.data ?? proposals),
-      });
+      setAwaitingAgent({ before });
     },
     onError,
   });
   type Section = "map_to" | "entity_types" | "relation_types" | "attribute_types";
-  const drop = (section: Section, key: string) =>
-    setProposals(
+  const drop = async (section: Section, key: string) => {
+    // Discard any response started before the decision so it cannot put the decided proposal back.
+    await queryClient.cancelQueries({ queryKey: proposalKey });
+    queryClient.setQueryData<OntologyProposals>(
+      proposalKey,
       (prev) =>
         prev && {
           ...prev,
           [section]: (prev[section] ?? []).filter((x) => x.key !== key),
         },
     );
+    void queryClient.invalidateQueries({ queryKey: proposalKey });
+  };
   // Rejecting, even with a reason: changing the status does not delete the row, and the reason is something the next round of the agent can read (0061)
   const rejectProposal = useMutation({
     mutationFn: ({
@@ -2349,9 +2344,9 @@ function MissesPanel({
       key: string;
       reason?: string;
     }) => api.decideProposal(kbId, section, key, "rejected", reason),
-    onSuccess: (_d, v) => {
+    onSuccess: async (_d, v) => {
       toast.success(S.ontology.rejectedProposal);
-      drop(v.section, v.key);
+      await drop(v.section, v.key);
     },
     onError,
   });
@@ -2363,11 +2358,11 @@ function MissesPanel({
   const adopt = useMutation({
     mutationFn: ({ section, key }: { section: Section; key: string }) =>
       api.adoptProposal(kbId, section, key),
-    onSuccess: (d, v) => {
+    onSuccess: async (d, v) => {
       // When reusing, anything a person decided differently after the agent read it is kept as the person left it and not written: say so, otherwise once the card goes it looks as if everything was written
       if (d.skipped.length > 0) toast.info(S.ontology.adoptKept(d.skipped.length));
       else toast.success(v.section === "map_to" ? S.toast.saved : S.toast.added);
-      drop(v.section, v.key);
+      await drop(v.section, v.key);
       onChanged();
     },
     onError,
@@ -2421,7 +2416,7 @@ function MissesPanel({
             : S.ontology.noMisses}
         </p>
       )}
-      {proposals && (
+      {proposals && proposalCount(proposals) > 0 && (
         <div className="mt-4 border-t border-line pt-3">
           <h4 className="mb-2 text-small font-semibold text-ink-2">
             {S.ontology.proposals}
@@ -2489,9 +2484,6 @@ function MissesPanel({
                 {actions("attribute_types", p.key, S.ontology.approve)}
               </div>
             ))}
-            {proposalCount(proposals) === 0 && (
-              <p className="text-body text-ink-2">—</p>
-            )}
           </div>
         </div>
       )}
@@ -2517,15 +2509,6 @@ function ImportPanel({
   const [file, setFile] = useState<File | null>(null);
   const pick = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
-
-  // Exporting the ontology needs at least Admin (the same gate as exporting a whole base, task 13). The list endpoint does not carry
-  // my_role, so the detail is fetched once here: the ontology page needs to know whether it may export anyway
-  const kbDetail = useQuery({
-    queryKey: ["kbOne", kbId],
-    queryFn: () => api.kbDetail(kbId),
-    enabled: !!kbId,
-  });
-  const canExport = ["admin", "owner"].includes(kbDetail.data?.my_role ?? "");
 
   const exportOntology = () => {
     window.open(
@@ -2736,22 +2719,19 @@ function ImportPanel({
         </div>
       )}
 
-      {/* Ontology export (task 5): the two ends of the same contract as import. Only admin/owner see
-          this card, the backend has the same gate (Role::Admin and up, task 13) */}
-      {canExport && (
-        <div className="mt-4">
-          <SettingsCard
-            title={S.ontology.exportTitle}
-            hint={S.ontology.exportHint}
-            action={
-              <Button variant="secondary" size="sm" onClick={exportOntology}>
-                <Download size={14} />
-                {S.ontology.exportAction}
-              </Button>
-            }
-          />
-        </div>
-      )}
+      {/* Ontology export: the two ends of the same contract as import. Visible to the same people as the whole-base export on the settings page */}
+      <div className="mt-4">
+        <SettingsCard
+          title={S.ontology.exportTitle}
+          hint={S.ontology.exportHint}
+          action={
+            <Button variant="secondary" size="sm" onClick={exportOntology}>
+              <Download size={14} />
+              {S.ontology.exportAction}
+            </Button>
+          }
+        />
+      </div>
 
       {/* Who touched the ontology, when, with which file, and what actually came in that time */}
       <ImportHistory kbId={kbId} />

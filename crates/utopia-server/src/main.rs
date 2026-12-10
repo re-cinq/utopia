@@ -235,20 +235,13 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let interactive_pool_size =
-        utopia_store::db::interactive_pool_size(pool.options().get_max_connections());
     let interactive_pool = utopia_store::db::connect_interactive(
         &cfg.database_url,
-        interactive_pool_size,
+        utopia_store::db::interactive_pool_size(pool.options().get_max_connections()),
         INTERACTIVE_STATEMENT_TIMEOUT,
     )
     .await
     .map_err(explain_db_error)?;
-    tracing::info!(
-        max_connections = interactive_pool_size,
-        "interactive database connection pool established"
-    );
-
     let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
         .with_interactive_pool(interactive_pool);
     api::oidc_routes::warn_about_password_login(&state);
@@ -269,10 +262,16 @@ async fn main() -> anyhow::Result<()> {
 
     // Task dispatch: new task kinds are registered here
     let worker_state = state.clone();
+    // What the claim loop sees, exported with the pool's counts (RC-051)
+    let worker_gauges = utopia_store::jobs::WorkerGauges::default();
+    if let Some(telemetry) = &telemetry {
+        telemetry::observe_worker(&telemetry.meter(), &pool, &worker_gauges);
+    }
+    let outcome_state = state.clone();
     let job_metrics = telemetry
         .as_ref()
         .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
-    tokio::spawn(utopia_store::jobs::run_worker(
+    tokio::spawn(utopia_store::jobs::run_worker_with(
         pool,
         state.worker_concurrency.clone(),
         memory_use::read,
@@ -307,6 +306,23 @@ async fn main() -> anyhow::Result<()> {
                     },
                 );
             }
+            // When an extraction fails, the document status is written together with the job outcome (queued will retry, failed will not, #1581);
+            // the page is told only after it is written, so a page rereading sees this outcome
+            if utopia_store::jobs::EXTRACTION_KINDS.contains(&job.kind.as_str()) && outcome != "ok"
+            {
+                if let Ok(id) = payload_document_id(&job.payload) {
+                    let st = outcome_state.clone();
+                    tokio::spawn(async move {
+                        if let Ok(doc) = utopia_store::documents::get(&st.pool, id).await {
+                            st.emit_document(doc.kb_id, id);
+                        }
+                    });
+                }
+            }
+        },
+        utopia_store::jobs::WorkerOptions {
+            gauges: worker_gauges,
+            ..Default::default()
         },
     ));
 

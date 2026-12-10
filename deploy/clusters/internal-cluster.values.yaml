@@ -7,8 +7,8 @@ hostname: utopia.gcp.re-cinq.com
 
 image:
   repository: ghcr.io/re-cinq/utopia
-  tag: 0.1.0-re.90
-  digest: sha256:6bf5c48cfbe2508141e0a83761814e3d4ce1267b11d6e6cd854ac26669f0ec65
+  tag: 0.1.0-re.95
+  digest: sha256:e00d6227bd8985f5624bfc01beca30aa4bbf7a7122289bbf3f48316866016d81
   pullSecret: ghcr-pull-secret
 
 # The account and its Vertex AI role are defined in re-cinq/infrastructure, projects/internal/utopia.tf.
@@ -68,6 +68,9 @@ env:
   UTOPIA_DEFAULT_EMBED_DIM: "3072"
   UTOPIA_DEFAULT_EMBED_MODEL: google/gemini-embedding-001
   UTOPIA_GOOGLE_IDENTITY_FOR: https://aiplatform.googleapis.com/v1/projects/re-cinq-internal/locations/global
+  # The defaults above are the only models: they replace what a workspace saved, and its settings
+  # page shows them read-only. A workspace that embedded with another model must be embedded again.
+  UTOPIA_LOCK_MODEL_DEFAULTS: "true"
 
 database:
   # Still the floating tag: pinning the digest restarts the database, so that waits for a planned window.
