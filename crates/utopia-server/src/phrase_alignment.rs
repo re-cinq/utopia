@@ -1441,16 +1441,23 @@ async fn align_phrases_locked(
             }
         }
     }
-    // Once the binding is settled, the view follows: signatures' statements that are bound become typed rows, and rows whose binding changed are voided (0067)
-    let typed = utopia_store::materialize::materialize(pool, kb_id).await?;
-    tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
-    // The copy for the rest of the base did not finish: a copy-only job runs it again, unless it stopped for a queued recompute, which copies after itself
-    // (RC-019, RC-045)
-    if utopia_store::materialize::continuation_needed(typed.provenance) {
-        utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
-    }
-    if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
-        state.emit_graph(kb_id);
+    // Once the binding is settled, the view follows: signatures' statements that are bound become typed rows, and rows whose binding changed are voided (0067).
+    // Without waiting for the lock: while another run recomputes the base, a `materialize_typed` job is queued to do it after that run (RC-051)
+    match utopia_store::materialize::materialize_or_queue(pool, kb_id).await? {
+        Some(typed) => {
+            tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
+            // The copy for the rest of the base did not finish: a copy-only job runs it again, unless it stopped for a queued recompute, which copies after itself
+            // (RC-019, RC-045)
+            if utopia_store::materialize::continuation_needed(typed.provenance) {
+                utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
+            }
+            if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
+                state.emit_graph(kb_id);
+            }
+        }
+        None => {
+            tracing::info!(%kb_id, "typed projection busy: the recompute is left to a queued materialize_typed job");
+        }
     }
     // The world did not stop while this round ran: new documents bring new signatures, and changed attributes or moved parent edges make the bindings just judged
     // stale; triggers that did not get queued this round also land here. Signatures never tried, and bindings whose fingerprint changed after this round's judgement

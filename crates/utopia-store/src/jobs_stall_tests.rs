@@ -1,0 +1,63 @@
+//! RC-051: the decisions the worker takes so that a pause in claiming is seen, ends when the pool has a connection, and a
+//! concurrency above the pool is clamped; and the time limits by kind.
+
+use super::{
+    claim_cap, should_probe, still_paused_report_due, time_limit_for, NO_CHAT_LANE, PROBE_AFTER,
+    PROBE_EVERY, STILL_PAUSED_EVERY,
+};
+use std::time::{Duration, Instant};
+
+#[test]
+fn a_pause_is_reported_again_once_a_minute_has_passed() {
+    let paused_at = Instant::now();
+    assert!(!still_paused_report_due(paused_at, paused_at));
+    assert!(!still_paused_report_due(paused_at, paused_at + Duration::from_secs(59)));
+    assert!(still_paused_report_due(paused_at, paused_at + STILL_PAUSED_EVERY));
+    assert!(still_paused_report_due(paused_at, paused_at + Duration::from_secs(61)));
+}
+
+#[test]
+fn concurrency_64_on_a_pool_of_44_is_clamped_to_40() {
+    // 44 connections, 2 kept free for the API, 2 for the no-chat lane on top of the regular slots
+    assert_eq!(NO_CHAT_LANE, 2);
+    assert_eq!(claim_cap(64, 44), 40);
+}
+
+#[test]
+fn a_concurrency_the_pool_can_serve_is_kept() {
+    assert_eq!(claim_cap(8, 44), 8);
+    assert_eq!(claim_cap(40, 44), 40);
+}
+
+#[test]
+fn a_pool_too_small_for_the_reserve_still_runs_one_job() {
+    assert_eq!(claim_cap(64, 2), 1);
+    assert_eq!(claim_cap(0, 44), 1);
+}
+
+#[test]
+fn a_pause_with_nothing_of_ours_running_is_checked_against_the_pool_at_once() {
+    assert!(should_probe(0, Duration::ZERO, None));
+}
+
+#[test]
+fn a_pause_while_jobs_run_is_checked_against_the_pool_after_30_seconds() {
+    assert!(!should_probe(5, Duration::from_secs(29), None));
+    assert!(should_probe(5, PROBE_AFTER, None));
+}
+
+#[test]
+fn the_pool_is_checked_at_most_once_every_5_seconds() {
+    assert!(!should_probe(0, PROBE_AFTER, Some(Duration::from_secs(4))));
+    assert!(should_probe(0, PROBE_AFTER, Some(PROBE_EVERY)));
+}
+
+#[test]
+fn whole_base_work_gets_6_hours_and_other_work_3() {
+    let hours = |kind: &str| time_limit_for(kind).as_secs() / 3600;
+    assert_eq!(hours("materialize_typed"), 6);
+    assert_eq!(hours("align_phrases"), 6);
+    assert_eq!(hours("sync_source"), 6);
+    assert_eq!(hours("extract_document"), 3);
+    assert_eq!(hours("govern"), 3);
+}

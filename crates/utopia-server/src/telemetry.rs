@@ -12,7 +12,7 @@ use tracing::Subscriber;
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::registry::LookupSpan;
 use utopia_core::AppResult;
-use utopia_store::jobs::QueueDepthRow;
+use utopia_store::jobs::{QueueDepthRow, WorkerGauges};
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
@@ -90,6 +90,47 @@ pub fn observe_oldest_wait(
             }
         })
         .build()
+}
+
+/// The job worker's view of its pool and slots (RC-051): the pool's open, idle and maximum connections, the jobs running on the
+/// regular slots and on the no-chat lane, and how long claiming has been paused, 0 while the worker claims.
+pub fn observe_worker(
+    meter: &Meter,
+    pool: &sqlx::PgPool,
+    gauges: &WorkerGauges,
+) -> (ObservableGauge<i64>, ObservableGauge<i64>, ObservableGauge<f64>) {
+    let pool = pool.clone();
+    let connections = meter
+        .i64_observable_gauge("utopia.db.pool.connections")
+        .with_callback(move |observer| {
+            let open = i64::from(pool.size());
+            let idle = pool.num_idle() as i64;
+            let max = i64::from(pool.options().get_max_connections());
+            observer.observe(open, &[KeyValue::new("state", "open")]);
+            observer.observe(idle, &[KeyValue::new("state", "idle")]);
+            observer.observe(max, &[KeyValue::new("state", "max")]);
+        })
+        .build();
+    let slots = gauges.clone();
+    let running = meter
+        .i64_observable_gauge("utopia.jobs.worker.running")
+        .with_callback(move |observer| {
+            let regular = slots.running.load(std::sync::atomic::Ordering::Relaxed) as i64;
+            let lane = slots.in_lane.load(std::sync::atomic::Ordering::Relaxed) as i64;
+            observer.observe(regular, &[KeyValue::new("slot", "regular")]);
+            observer.observe(lane, &[KeyValue::new("slot", "no_chat_lane")]);
+        })
+        .build();
+    let pause = gauges.clone();
+    let paused = meter
+        .f64_observable_gauge("utopia.jobs.claiming.paused")
+        .with_unit("s")
+        .with_callback(move |observer| {
+            let paused_for = pause.paused_for(Utc::now()).unwrap_or_default();
+            observer.observe(paused_for.as_secs_f64(), &[]);
+        })
+        .build();
+    (connections, running, paused)
 }
 
 pub fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -301,6 +342,10 @@ fn queue_attributes(row: &QueueDepthRow, names: &BaseNames) -> [KeyValue; 4] {
         KeyValue::new("status", row.status.clone()),
     ]
 }
+
+#[cfg(test)]
+#[path = "telemetry_worker_tests.rs"]
+mod worker_tests;
 
 #[cfg(test)]
 mod tests {

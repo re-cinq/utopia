@@ -1,6 +1,8 @@
 # RC-025 · A job that kills the process is not taken up forever
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+>
+> *Revised 2026-12-10 by [RC-051](RC-051-a-paused-worker-checks-the-pool-and-a-job-has-a-time-limit.md): a job whose handler never finishes is stopped at its kind's time limit and recorded as failed, so it spends an attempt like any failure and gives its slot back.*
 
 ## Context
 
