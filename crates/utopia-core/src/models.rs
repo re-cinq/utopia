@@ -102,9 +102,10 @@ pub struct Document {
     /// Filled in by the server as it extracts; `time_context_at` is the moment it was last written
     pub time_context: Option<serde_json::Value>,
     pub time_context_at: Option<DateTime<Utc>>,
-    /// Graph extraction status: none → queued → extracting → done | failed
+    /// 图谱抽取状态：none → queued → extracting → done | failed。一次失败之后还会重试的
+    /// 回到 queued；failed 表示不会再跑了（#1581）
     pub graph_status: String,
-    /// Extraction failure reason (only present when failed). Kept apart from error: that column belongs to the parse pipeline,
+    /// 抽取失败原因：failed 时，以及失败后排着重试的 queued 时才有。与 error 分列——那列归解析管道，
     /// set_status clears it, and sharing one column would wipe each other out.
     pub graph_error: Option<String>,
     pub text_len: i32,

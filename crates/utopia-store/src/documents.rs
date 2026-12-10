@@ -2916,7 +2916,7 @@ pub async fn vector_search(
     }
     let query_vec = Vector::from(embedding.to_vec());
     let mut tx = pool.begin().await?;
-    crate::vector_index::relaxed_order(pool, &mut tx).await?;
+    crate::vector_index::relaxed_order(&mut tx).await?;
     let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
         "WITH nearest AS MATERIALIZED (
              SELECT id, {distance} AS distance FROM chunks c
@@ -3087,19 +3087,6 @@ pub async fn queue_extraction(
     crate::jobs::enqueue_extractions_tx(&mut tx, &payloads).await?;
     tx.commit().await?;
     Ok(ids)
-}
-
-/// Extraction failure: status and reason are written to the store together, so the UI has something to show.
-pub async fn set_graph_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE documents SET graph_status = 'failed', graph_error = $2, updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(error)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Ownership token for an extraction task: incremented on each "start a new extraction round".
