@@ -182,10 +182,10 @@ struct Due {
     unit: Option<String>,
 }
 
-/// Recomputes one KB.
+/// Recomputes one KB, waiting for the base's `typed_materialize` lock as long as another run holds it.
 ///
-/// The worker takes this path: it can wait as long as needed, because nobody is waiting in front of a screen. Human judgments do not take this path:
-/// see `materialize_human`, which is another entry point with a time budget
+/// No job takes this path any more (RC-051): a job waiting here held its worker slot and a connection behind a full recompute, once for
+/// eight hours. Jobs call [`materialize_or_queue`] or [`try_materialize`]; the tests that need a recompute to happen now call this.
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
     // A worker and a human review can recompute the same base concurrently.
     // Serialize before reading due statements, and use this connection for the
@@ -243,6 +243,24 @@ pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Out
     let mut outcome = reconcile_written(pool, kb_id, outcome, &written).await?;
     outcome.provenance = copy_provenance_after(pool, kb_id).await;
     Ok(Some(outcome))
+}
+
+/// The recompute a job needs, without waiting for the lock (RC-051): [`try_materialize`], and when another run holds the base's
+/// `typed_materialize` lock, a `materialize_typed` job of the base is queued, unless one is already queued, and `None` comes back at once.
+///
+/// The queued job reads the current binding when it runs, which is after the run that holds the lock, so a binding written before this
+/// call is still projected. It takes the try-lock path of its own and defers while the base is busy (0051).
+pub async fn materialize_or_queue(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+    if let Some(outcome) = try_materialize(pool, kb_id).await? {
+        return Ok(Some(outcome));
+    }
+    crate::jobs::enqueue_unless_queued(
+        pool,
+        crate::phrase_bindings::MATERIALIZE_KIND,
+        serde_json::json!({ "kb_id": kb_id }),
+    )
+    .await?;
+    Ok(None)
 }
 
 /// The copy for the whole base once the recompute and its reconciliation committed. Neither a busy
