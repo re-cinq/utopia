@@ -578,6 +578,7 @@ pub struct ModelDefaults {
     pub embed_base_url: Option<String>,
     pub embed_model: Option<String>,
     pub embed_dim: Option<i32>,
+    pub locked: bool,
 }
 
 impl ModelDefaults {
@@ -588,12 +589,12 @@ impl ModelDefaults {
             return own;
         }
         let mut settings = own.unwrap_or_else(|| empty_settings(workspace_id));
-        if self.has_chat() && !settings.chat_ready() {
+        if self.locks_chat() || (self.has_chat() && !settings.chat_ready()) {
             settings.chat_base_url = self.chat_base_url.clone();
             settings.chat_model = self.chat_model.clone();
             settings.chat_api_key = None;
         }
-        if self.has_embeddings() && !settings.embed_ready() {
+        if self.locks_embeddings() || (self.has_embeddings() && !settings.embed_ready()) {
             settings.embed_base_url = self.embed_base_url.clone();
             settings.embed_model = self.embed_model.clone();
             settings.embed_dim = self.embed_dim;
@@ -607,9 +608,19 @@ impl ModelDefaults {
         self.chat_base_url.is_some() && self.chat_model.is_some()
     }
 
+    /// Whether the deployment locks the chat group over a workspace's own
+    pub fn locks_chat(&self) -> bool {
+        self.locked && self.has_chat()
+    }
+
     /// Whether the deployment names an embedding endpoint and model
     pub fn has_embeddings(&self) -> bool {
         self.embed_base_url.is_some() && self.embed_model.is_some()
+    }
+
+    /// Whether the deployment locks the embedding group over a workspace's own
+    pub fn locks_embeddings(&self) -> bool {
+        self.locked && self.has_embeddings()
     }
 }
 
@@ -1939,6 +1950,7 @@ mod model_defaults_tests {
             embed_base_url: Some(EMBED_URL.into()),
             embed_model: Some("google/gemini-embedding-001".into()),
             embed_dim: Some(3072),
+            locked: false,
         }
     }
 
@@ -2027,6 +2039,76 @@ mod model_defaults_tests {
                 Some("https://api.deepseek.com/v1".into()),
                 Some("sk-own".into()),
                 Some("deepseek-flash".into()),
+                Some(EMBED_URL.into()),
+                None,
+                Some("google/gemini-embedding-001".into()),
+                Some(3072),
+            )
+        );
+    }
+
+    #[test]
+    fn locked_defaults_replace_a_workspaces_own_deepseek_flash_with_gemini_3_flash_and_drop_its_key(
+    ) {
+        let workspace_id = Uuid::new_v4();
+        let own = LlmSettings {
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: Some("sk-own".into()),
+            chat_model: Some("deepseek-flash".into()),
+            chat_reasoning_effort: Some("low".into()),
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = ModelDefaults {
+            locked: true,
+            ..vertex_defaults()
+        }
+        .applied_to(workspace_id, Some(own))
+        .unwrap();
+
+        assert_eq!(
+            (
+                applied.chat_base_url,
+                applied.chat_api_key,
+                applied.chat_model,
+                applied.chat_reasoning_effort,
+            ),
+            (
+                Some(CHAT_URL.into()),
+                None,
+                Some("google/gemini-3-flash-preview".into()),
+                Some("low".into()),
+            )
+        );
+    }
+
+    #[test]
+    fn locked_defaults_replace_a_workspaces_own_bge_m3_with_gemini_embedding_001_at_3072_and_drop_its_key(
+    ) {
+        let workspace_id = Uuid::new_v4();
+        let own = LlmSettings {
+            embed_base_url: Some("http://localhost:11434/v1".into()),
+            embed_api_key: Some("sk-own-embed".into()),
+            embed_model: Some("bge-m3".into()),
+            embed_dim: Some(1024),
+            ..empty_settings(workspace_id)
+        };
+
+        let applied = ModelDefaults {
+            locked: true,
+            ..vertex_defaults()
+        }
+        .applied_to(workspace_id, Some(own))
+        .unwrap();
+
+        assert_eq!(
+            (
+                applied.embed_base_url,
+                applied.embed_api_key,
+                applied.embed_model,
+                applied.embed_dim,
+            ),
+            (
                 Some(EMBED_URL.into()),
                 None,
                 Some("google/gemini-embedding-001".into()),

@@ -19,6 +19,7 @@ fn install_gemini_defaults() {
         embed_base_url: Some(EMBED_URL.into()),
         embed_model: Some("google/gemini-embedding-001".into()),
         embed_dim: Some(3072),
+        locked: false,
     });
 }
 
