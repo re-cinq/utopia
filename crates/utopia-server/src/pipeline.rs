@@ -225,7 +225,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     let search = state.search.clone();
     let kb = doc.kb_id.to_string();
     let did = document_id.to_string();
-    tokio::task::spawn_blocking(move || search.reindex_document(&kb, &did, &chunk_pairs)).await??;
+    tokio::task::spawn_blocking(move || search.reindex_document_owned(&kb, &did, chunk_pairs))
+        .await??;
 
     // 4. Embedding (done only when the workspace has an embedding model configured; with none it is still ready, and BM25 search is available)
     // A statements single chunk keeps the full JSON contract, which may exceed the embedding model's input limit;
@@ -307,7 +308,7 @@ pub async fn memory_ingest(
     let search = state.search.clone();
     let kb = doc.kb_id.to_string();
     let did = document_id.to_string();
-    tokio::task::spawn_blocking(move || search.reindex_document(&kb, &did, &pairs)).await??;
+    tokio::task::spawn_blocking(move || search.reindex_document_owned(&kb, &did, pairs)).await??;
 
     if settings.as_ref().is_some_and(|s| s.chat_ready()) {
         utopia_store::documents::set_graph_status(&state.pool, document_id, "queued").await?;

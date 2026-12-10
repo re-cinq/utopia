@@ -6,7 +6,8 @@ pub use docs::{DocsIndex, DocsSection};
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use anyhow::Context;
 use tantivy::collector::TopDocs;
@@ -20,8 +21,34 @@ use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term};
 const JIEBA: &str = "jieba";
 const WRITER_HEAP: usize = 64 * 1024 * 1024;
 
+/// The most writes one commit carries. A commit's cost grows with what it carries, and every caller in it waits for it.
+const COMMIT_BATCH: usize = 256;
+
+/// One write to the index, as a caller asked for it.
+enum Write {
+    /// Replace a document's entries: (kb, document, its chunks as (chunk id, text))
+    Reindex(String, String, Vec<(String, String)>),
+    Delete(String),
+    Clear,
+}
+
+/// The writes that wait for a commit, and how the commits that carried earlier ones ended.
+#[derive(Default)]
+struct Waiting {
+    /// In the order they were asked for; a commit applies them in this order
+    writes: Vec<(u64, Write)>,
+    next: u64,
+    /// A caller is committing. The others wait for it; whoever wakes first with its write still waiting commits next
+    committing: bool,
+    /// How the commit that carried a write ended, until its caller collects it
+    ended: HashMap<u64, Result<(), String>>,
+}
+
 pub struct SearchIndex {
     writer: Mutex<IndexWriter>,
+    waiting: Mutex<Waiting>,
+    committed: Condvar,
+    commits: AtomicU64,
     reader: IndexReader,
     analyzer: TextAnalyzer,
     f_chunk_id: Field,
@@ -76,6 +103,9 @@ impl SearchIndex {
 
         Ok(Self {
             writer: Mutex::new(writer),
+            waiting: Mutex::new(Waiting::default()),
+            committed: Condvar::new(),
+            commits: AtomicU64::new(0),
             reader,
             analyzer,
             f_chunk_id,
@@ -85,43 +115,123 @@ impl SearchIndex {
         })
     }
 
-    /// Rebuild the index entries of a document (delete then add, idempotent), then commit.
+    /// Rebuild the index entries of a document (delete then add, idempotent). Returns once they are committed and readable.
     pub fn reindex_document(
         &self,
         kb_id: &str,
         document_id: &str,
         chunks: &[(String, String)],
     ) -> anyhow::Result<()> {
-        let mut writer = self.writer.lock().expect("writer lock is poisoned");
-        writer.delete_term(Term::from_field_text(self.f_document_id, document_id));
-        for (chunk_id, text) in chunks {
-            let mut doc = TantivyDocument::default();
-            doc.add_text(self.f_chunk_id, chunk_id);
-            doc.add_text(self.f_kb_id, kb_id);
-            doc.add_text(self.f_document_id, document_id);
-            doc.add_text(self.f_text, text);
-            writer.add_document(doc)?;
-        }
-        writer.commit()?;
-        // Readable right after writing: do not wait for the reader's async reload window
-        self.reader.reload()?;
-        Ok(())
+        self.reindex_document_owned(kb_id, document_id, chunks.to_vec())
+    }
+
+    /// [`Self::reindex_document`] for a caller that is done with the chunks: they wait for their commit as they are.
+    /// A borrowed slice has to be copied to wait, and every waiting caller would then hold its document's text twice.
+    pub fn reindex_document_owned(
+        &self,
+        kb_id: &str,
+        document_id: &str,
+        chunks: Vec<(String, String)>,
+    ) -> anyhow::Result<()> {
+        self.write(Write::Reindex(
+            kb_id.to_string(),
+            document_id.to_string(),
+            chunks,
+        ))
     }
 
     /// Discard an incomplete rebuild while retaining the index's writer lock.
     /// Removing its directory first could erase another process's live index.
     pub fn clear(&self) -> anyhow::Result<()> {
-        let mut writer = self.writer.lock().expect("writer lock is poisoned");
-        writer.delete_all_documents()?;
-        writer.commit()?;
-        self.reader.reload()?;
-        Ok(())
+        self.write(Write::Clear)
     }
 
     pub fn delete_document(&self, document_id: &str) -> anyhow::Result<()> {
+        self.write(Write::Delete(document_id.to_string()))
+    }
+
+    /// How many commits this index has made since it was opened.
+    pub fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
+    }
+
+    /// Hand in one write and return when a commit has carried it and the reader sees it.
+    ///
+    /// The index has one writer, and a commit takes about a tenth of a second however little it carries. With a commit
+    /// per write, the process indexed at most seven documents a second: on the internal cluster twenty-four workers
+    /// queued for the writer and nineteen of them waited at any time. Here the writes that arrive while a commit runs
+    /// wait together, and the next commit carries them all, in the order they were asked for. A caller still returns
+    /// only after its own write is committed and readable, as before.
+    fn write(&self, write: Write) -> anyhow::Result<()> {
+        let mut waiting = self.waiting.lock().expect("waiting lock is poisoned");
+        let mine = waiting.next;
+        waiting.next += 1;
+        waiting.writes.push((mine, write));
+        loop {
+            if let Some(ended) = waiting.ended.remove(&mine) {
+                return ended.map_err(|e| anyhow::anyhow!(e));
+            }
+            if waiting.committing {
+                waiting = self
+                    .committed
+                    .wait(waiting)
+                    .expect("waiting lock is poisoned");
+                continue;
+            }
+            // Nobody is committing and this write still waits: commit for everyone who waits now, itself included
+            waiting.committing = true;
+            let take = commit_size(&waiting.writes);
+            let batch: Vec<(u64, Write)> = waiting.writes.drain(..take).collect();
+            drop(waiting);
+            // Reported even if the commit panics: without it every other caller in the batch would wait for ever
+            let mut report = Report {
+                index: self,
+                writes: batch.iter().map(|(id, _)| *id).collect(),
+                ended: Err("the commit that carried this write did not finish".into()),
+            };
+            report.ended = self.commit(&batch).map_err(|e| format!("{e:#}"));
+            drop(report);
+            waiting = self.waiting.lock().expect("waiting lock is poisoned");
+        }
+    }
+
+    /// Apply these writes in order and commit them as one. On any failure nothing of the batch is kept.
+    fn commit(&self, batch: &[(u64, Write)]) -> anyhow::Result<()> {
         let mut writer = self.writer.lock().expect("writer lock is poisoned");
-        writer.delete_term(Term::from_field_text(self.f_document_id, document_id));
-        writer.commit()?;
+        let applied = (|| {
+            for (_, write) in batch {
+                match write {
+                    Write::Reindex(kb_id, document_id, chunks) => {
+                        writer.delete_term(Term::from_field_text(self.f_document_id, document_id));
+                        for (chunk_id, text) in chunks {
+                            let mut doc = TantivyDocument::default();
+                            doc.add_text(self.f_chunk_id, chunk_id);
+                            doc.add_text(self.f_kb_id, kb_id);
+                            doc.add_text(self.f_document_id, document_id);
+                            doc.add_text(self.f_text, text);
+                            writer.add_document(doc)?;
+                        }
+                    }
+                    Write::Delete(document_id) => {
+                        writer.delete_term(Term::from_field_text(self.f_document_id, document_id));
+                    }
+                    Write::Clear => {
+                        writer.delete_all_documents()?;
+                    }
+                }
+            }
+            writer.commit()?;
+            anyhow::Ok(())
+        })();
+        if let Err(e) = applied {
+            // Their callers are told it failed and will write again: what was staged must not ride on a later commit
+            if let Err(rollback) = writer.rollback() {
+                tracing::error!(error = %rollback, "search index: rolling back a failed commit failed too");
+            }
+            return Err(e);
+        }
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        // Readable right after writing: do not wait for the reader's async reload window
         self.reader.reload()?;
         Ok(())
     }
@@ -198,6 +308,45 @@ impl SearchIndex {
             }
         }
         Ok(hits)
+    }
+}
+
+/// How many of the waiting writes the next commit carries: at most [`COMMIT_BATCH`], and a `Clear` only alone.
+/// Clearing drops the committed segments but not documents staged before it in the same commit, so a document written
+/// just before a clear would come back with it.
+fn commit_size(writes: &[(u64, Write)]) -> usize {
+    let limit = writes.len().min(COMMIT_BATCH);
+    match writes[..limit]
+        .iter()
+        .position(|(_, write)| matches!(write, Write::Clear))
+    {
+        Some(0) => 1,
+        Some(before_clear) => before_clear,
+        None => limit,
+    }
+}
+
+/// Tells every caller of a batch how its commit ended, and lets the next caller commit. It runs when the committing
+/// caller is done with the batch, by return or by panic.
+struct Report<'a> {
+    index: &'a SearchIndex,
+    writes: Vec<u64>,
+    ended: Result<(), String>,
+}
+
+impl Drop for Report<'_> {
+    fn drop(&mut self) {
+        // A poisoned lock still holds a usable queue: the panic that poisoned it was a caller's, not a half-made change here
+        let mut waiting = match self.index.waiting.lock() {
+            Ok(waiting) => waiting,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for id in &self.writes {
+            waiting.ended.insert(*id, self.ended.clone());
+        }
+        waiting.committing = false;
+        drop(waiting);
+        self.index.committed.notify_all();
     }
 }
 
@@ -337,3 +486,7 @@ mod rrf_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "commit_tests.rs"]
+mod commit_tests;

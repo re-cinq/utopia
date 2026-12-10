@@ -5616,6 +5616,7 @@ dependencies = [
  "anyhow",
  "tantivy",
  "tantivy-jieba",
+ "tempfile",
  "tracing",
 ]
 
