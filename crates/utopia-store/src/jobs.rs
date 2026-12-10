@@ -831,6 +831,8 @@ enum JobOutcome {
         error: String,
         backoff_secs: Option<i64>,
         deferred_secs: Option<i64>,
+        /// The deferral waits behind a lock (`Deferred::behind_lock`): no `DEFER_WINDOW_SECS`
+        behind_lock: bool,
     },
 }
 
@@ -854,6 +856,7 @@ impl JobOutcome {
             error: format!("{err:#}"),
             backoff_secs: retry_delay(job.attempts, job.max_attempts, terminal),
             deferred_secs,
+            behind_lock: deferred_secs.is_some() && utopia_core::is_deferred_behind_lock(err),
         }
     }
 }
@@ -869,6 +872,7 @@ async fn persist_outcome(
         error,
         backoff_secs,
         deferred_secs,
+        behind_lock,
     } = outcome
     else {
         // On success, clear the previous error, so a task showing done does not still carry a failure reason.
@@ -887,7 +891,8 @@ async fn persist_outcome(
         // Deferred gives back the attempts consumed by claiming; only once the wait window is exhausted does the normal failure budget apply.
         // The wait window and next run time are fixed when the handler finishes, and do not slide with write-back retries.
         // An extract_document whose attempts go back to 0 would collide with `jobs_one_queued_extraction_per_proposal`
-        // if the same one is already queued; extraction is never Deferred, and if it ever is, this has to guard first
+        // if the same one is already queued; extraction is never Deferred, and if it ever is, this has to guard first.
+        // A wait behind a lock has no window ($6 NULL): the lock ends with the live transaction that holds it.
         let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', last_error = $2,
                     attempts = GREATEST(0, attempts - 1),
@@ -896,15 +901,16 @@ async fn persist_outcome(
                         COALESCE(payload->>'deferred_since', $4::timestamptz::text)),
                     updated_at = now()
              WHERE id = $1 AND status = 'running' AND locked_at = $3
-               AND COALESCE((payload->>'deferred_since')::timestamptz, $4)
-                   > $4 - make_interval(secs => $6::float8)",
+               AND ($6::float8 IS NULL
+                    OR COALESCE((payload->>'deferred_since')::timestamptz, $4)
+                       > $4 - make_interval(secs => $6::float8))",
         )
         .bind(job.id)
         .bind(error)
         .bind(job.locked_at)
         .bind(completed_at)
         .bind(*secs as f64)
-        .bind(DEFER_WINDOW_SECS as f64)
+        .bind((!behind_lock).then_some(DEFER_WINDOW_SECS as f64))
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
@@ -1766,6 +1772,10 @@ mod stall_tests;
 #[cfg(test)]
 #[path = "jobs_orphan_tests.rs"]
 mod orphan_tests;
+
+#[cfg(test)]
+#[path = "jobs_typed_wait_tests.rs"]
+mod typed_wait_tests;
 
 #[cfg(test)]
 mod tests {

@@ -118,14 +118,31 @@ pub fn is_terminal(err: &anyhow::Error) -> bool {
 /// **When both `Terminal` and `Deferred` are attached, `Terminal` wins:** `mark_failed` asks [`is_terminal`] first.
 /// Waiting also has a deadline. If still waiting more than `jobs::DEFER_WINDOW_SECS` after the first re-queue, it no longer counts as waiting,
 /// and it backs off like a normal failure and burns budget, so an index that can never be completed does not keep the task queued forever.
+///
+/// **Waiting behind a lock** ([`Deferred::behind_lock`]) has no such deadline: the condition is a lock that a live transaction
+/// holds, and it ends when that transaction ends, by commit, rollback or a dropped connection. A typed recompute of a large base
+/// holds its base's lock for about two hours (10 Dec 2026), and the jobs queued behind it must not fail for that.
 #[derive(Debug, Clone, Copy)]
 pub struct Deferred {
     pub retry_in: std::time::Duration,
+    /// The wait is for a lock a live transaction holds, so `jobs::DEFER_WINDOW_SECS` does not apply
+    pub behind_lock: bool,
 }
 
 impl Deferred {
     pub fn new(retry_in: std::time::Duration) -> Self {
-        Self { retry_in }
+        Self {
+            retry_in,
+            behind_lock: false,
+        }
+    }
+
+    /// Waits for a lock another live transaction holds: gives its attempt back for as long as the lock is held.
+    pub fn behind_lock(retry_in: std::time::Duration) -> Self {
+        Self {
+            retry_in,
+            behind_lock: true,
+        }
     }
 }
 
@@ -142,6 +159,12 @@ impl std::error::Error for Deferred {}
 /// recognizing it whether it is attached as context or as the root
 pub fn is_deferred(err: &anyhow::Error) -> Option<std::time::Duration> {
     err.downcast_ref::<Deferred>().map(|d| d.retry_in)
+}
+
+/// Whether a pending `Deferred` waits behind a lock ([`Deferred::behind_lock`])
+pub fn is_deferred_behind_lock(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Deferred>()
+        .is_some_and(|d| d.behind_lock)
 }
 
 #[cfg(test)]

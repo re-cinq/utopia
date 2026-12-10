@@ -6,7 +6,9 @@ pub mod models;
 pub mod secrets;
 pub mod text;
 
-pub use error::{is_deferred, is_terminal, AppError, AppResult, Deferred, Terminal};
+pub use error::{
+    is_deferred, is_deferred_behind_lock, is_terminal, AppError, AppResult, Deferred, Terminal,
+};
 pub use text::without_nul;
 
 /// The marker the recall channel leaves in the `reason` of a review pair. The name-vector recall channel (0041 second cut, channel 2) proposes two

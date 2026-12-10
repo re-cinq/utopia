@@ -288,6 +288,15 @@ async fn try_materialize_run(pool: &PgPool, kb_id: Uuid, run: Run) -> AppResult<
     Ok(Some(outcome))
 }
 
+/// The error a `materialize_typed` job returns when [`try_materialize`] or [`try_materialize_rest`] found the base's
+/// `typed_materialize` lock taken: come back in ten seconds. The lock is a transaction lock, so it ends with the run that holds
+/// it; the job waits behind it without spending attempts, however long that run takes.
+pub fn busy_error() -> anyhow::Error {
+    anyhow::anyhow!("typed projection busy").context(utopia_core::Deferred::behind_lock(
+        std::time::Duration::from_secs(10),
+    ))
+}
+
 /// The recompute a job needs, without waiting for the lock (RC-051): [`try_materialize`], and when another run holds the base's
 /// `typed_materialize` lock, a `materialize_typed` job of the base is queued, unless one is already queued, and `None` comes back at once.
 ///
