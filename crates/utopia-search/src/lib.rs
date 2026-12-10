@@ -122,10 +122,21 @@ impl SearchIndex {
         document_id: &str,
         chunks: &[(String, String)],
     ) -> anyhow::Result<()> {
+        self.reindex_document_owned(kb_id, document_id, chunks.to_vec())
+    }
+
+    /// [`Self::reindex_document`] for a caller that is done with the chunks: they wait for their commit as they are.
+    /// A borrowed slice has to be copied to wait, and every waiting caller would then hold its document's text twice.
+    pub fn reindex_document_owned(
+        &self,
+        kb_id: &str,
+        document_id: &str,
+        chunks: Vec<(String, String)>,
+    ) -> anyhow::Result<()> {
         self.write(Write::Reindex(
             kb_id.to_string(),
             document_id.to_string(),
-            chunks.to_vec(),
+            chunks,
         ))
     }
 
@@ -169,7 +180,7 @@ impl SearchIndex {
             }
             // Nobody is committing and this write still waits: commit for everyone who waits now, itself included
             waiting.committing = true;
-            let take = waiting.writes.len().min(COMMIT_BATCH);
+            let take = commit_size(&waiting.writes);
             let batch: Vec<(u64, Write)> = waiting.writes.drain(..take).collect();
             drop(waiting);
             // Reported even if the commit panics: without it every other caller in the batch would wait for ever
@@ -297,6 +308,21 @@ impl SearchIndex {
             }
         }
         Ok(hits)
+    }
+}
+
+/// How many of the waiting writes the next commit carries: at most [`COMMIT_BATCH`], and a `Clear` only alone.
+/// Clearing drops the committed segments but not documents staged before it in the same commit, so a document written
+/// just before a clear would come back with it.
+fn commit_size(writes: &[(u64, Write)]) -> usize {
+    let limit = writes.len().min(COMMIT_BATCH);
+    match writes[..limit]
+        .iter()
+        .position(|(_, write)| matches!(write, Write::Clear))
+    {
+        Some(0) => 1,
+        Some(before_clear) => before_clear,
+        None => limit,
     }
 }
 

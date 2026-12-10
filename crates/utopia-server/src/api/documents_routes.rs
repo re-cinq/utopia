@@ -761,7 +761,7 @@ pub async fn reindex(state: &AppState, doc: &Document) -> utopia_core::AppResult
         .collect();
     let search = state.search.clone();
     let (kb, did) = (doc.kb_id.to_string(), doc.id.to_string());
-    tokio::task::spawn_blocking(move || search.reindex_document(&kb, &did, &pairs))
+    tokio::task::spawn_blocking(move || search.reindex_document_owned(&kb, &did, pairs))
         .await
         .map_err(|e| AppError::Other(e.into()))?
         .map_err(AppError::Other)?;

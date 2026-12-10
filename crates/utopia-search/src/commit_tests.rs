@@ -137,6 +137,42 @@ fn writes_in_one_commit_apply_in_the_order_they_were_asked_for() {
     assert_eq!(index.len(), 2);
 }
 
+#[test]
+fn a_clear_commits_alone_so_a_document_written_before_it_does_not_come_back() {
+    let (_dir, index) = open();
+    index
+        .reindex_document("kb", "kept", &chunk("c-old", "word"))
+        .unwrap();
+    let held = index.writer.lock().unwrap();
+    let first = {
+        let index = index.clone();
+        std::thread::spawn(move || index.reindex_document("kb", "other", &chunk("c0", "word")))
+    };
+    let started = Instant::now();
+    while !index.waiting.lock().unwrap().committing {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Queued in this order behind the held commit: a write, the clear, a write
+    let mut callers = Vec::new();
+    for (n, write) in ["before", "clear", "after"].into_iter().enumerate() {
+        let writer = index.clone();
+        callers.push(std::thread::spawn(move || match write {
+            "clear" => writer.clear(),
+            text => writer.reindex_document("kb", text, &chunk(text, "word")),
+        }));
+        until_waiting(&index, n + 1);
+    }
+    drop(held);
+    first.join().unwrap().unwrap();
+    for caller in callers {
+        caller.join().unwrap().unwrap();
+    }
+    assert_eq!(found(&index, "word"), ["after"]);
+    // The first write, the one before the clear, the clear, the one after it
+    assert_eq!(index.commits(), 1 + 4);
+}
+
 /// How much faster: printed, not asserted, since it depends on the disk. Run with `--ignored --nocapture`.
 #[test]
 #[ignore]

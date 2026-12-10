@@ -28,7 +28,12 @@ once, as before. ([validated by writes_that_arrive_during_a_commit_share_the_nex
 written again, ends as its last write says.
 ([validated by writes_in_one_commit_apply_in_the_order_they_were_asked_for](crates/utopia-search/src/commit_tests.rs#L105))
 
-A commit carries at most 256 writes. When a commit fails, nothing of it is kept and every caller in it gets the error,
+**Clearing the index commits alone.** Tantivy's clear drops the committed segments but not documents staged before it
+in the same commit, so a document written just before a clear would come back with it.
+([validated by a_clear_commits_alone_so_a_document_written_before_it_does_not_come_back](crates/utopia-search/src/commit_tests.rs#L141))
+
+A commit carries at most 256 writes. The document pipeline hands its chunks over (`reindex_document_owned`), so a
+waiting write holds its text once. When a commit fails, nothing of it is kept and every caller in it gets the error,
 so each job retries its own document. A caller that panics while committing still reports to the others.
 
 ## Consequences
@@ -40,4 +45,6 @@ The number of callers that can wait is the number of worker slots plus the API's
 without a caller blocked on it. The worker's gates on memory and database connections are unchanged, and they now
 meet a higher rate of finished documents: what limits `process_document` after this is not known yet.
 
-One failed write fails the other writes of its commit. They are retried by their jobs.
+One failed write fails the other writes of its commit. A document job retries its own. A deletion asked for through
+the API is not retried by anyone, as it was not when its own commit failed; what can fail here is the writer or the
+disk, which fails every write, not one document's content.
