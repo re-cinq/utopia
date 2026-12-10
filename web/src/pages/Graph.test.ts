@@ -4,7 +4,8 @@
 // previously it showed "2024-03-15 ~ 2024-03-15" (the write side folds from/to into the same moment,
 // and the UI still drew it as an interval); now it returns from alone.
 
-import { createElement } from "react";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -21,6 +22,7 @@ vi.hoisted(() => {
 });
 
 import {
+  canvasOverlay,
   fmtInterval,
   GraphLoadFailure,
   proofIndentClass,
@@ -28,6 +30,7 @@ import {
   walkProofSteps,
 } from "./Graph";
 import type { EntityFact, ProofStep } from "../api";
+import { S } from "../i18n";
 
 const base: EntityFact = {
   id: "f",
@@ -295,5 +298,49 @@ describe("GraphLoadFailure", () => {
   it("shows the load failure message and a retry button", () => {
     const html = renderToStaticMarkup(createElement(GraphLoadFailure, { onRetry: () => {} }));
     expect(html).toMatch(/could not be loaded[\s\S]*\bbutton\b[^>]*>[^<]*Retry/i);
+  });
+});
+
+function findElements(node: ReactNode, matches: (element: ReactElement) => boolean): ReactElement[] {
+  if (Array.isArray(node)) return node.flatMap((child) => findElements(child, matches));
+  if (!isValidElement(node)) return [];
+  const element = node as ReactElement<{ children?: ReactNode }>;
+  const own = matches(element) ? [element] : [];
+  return [...own, ...findElements(element.props.children, matches)];
+}
+
+describe("GraphLoadFailure retry", () => {
+  it("calls the retry handler once when Retry is pressed", () => {
+    const onRetry = vi.fn();
+    const retryButtons = findElements(
+      GraphLoadFailure({ onRetry }),
+      (element) =>
+        typeof (element.props as { onClick?: unknown }).onClick === "function" &&
+        (element.props as { children?: ReactNode }).children === S.graph.retry,
+    );
+    (retryButtons[0].props as { onClick: () => void }).onClick();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("canvasOverlay", () => {
+  const key = ["graph-overlay"];
+  const fail = () => Promise.reject(new Error("network down"));
+
+  it("returns no overlay when a refetch failed and 12 nodes are still drawn", async () => {
+    const client = new QueryClient();
+    client.setQueryData(key, { nodes: new Array(12).fill(null) });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, retry: false, staleTime: 0 });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 12 })).toBe(null);
+  });
+
+  it("returns failed when the first load failed with no data", async () => {
+    const client = new QueryClient();
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, retry: false });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("failed");
   });
 });
