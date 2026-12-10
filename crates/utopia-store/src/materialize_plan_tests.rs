@@ -33,30 +33,230 @@ async fn a_recompute_leaves_none_of_its_whole_base_statements_cached_on_its_conn
     Ok(())
 }
 
+/// The base's bound bindings and the relation types they spread over, as on the internal cluster.
+const CLEANUP_BOUND: u32 = 1_767;
+const CLEANUP_PREDICATES: u32 = 45;
+/// The base's other bindings: undecided phrases carry no direction, so the planner, reading
+/// `status` and `direction` as independent, sees few rows that are both bound and directed.
+const CLEANUP_UNBOUND: u32 = 34_000;
+/// Small enough that the seed stays a few seconds when the whole suite shares the database.
+const CLEANUP_ROWS: u32 = 5_000;
+const CLEANUP_ENTITIES: u32 = 1_000;
+const CLEANUP_OTHER_FACTS: u32 = 15_000;
+
+/// On the internal cluster the planner estimated 34 bound bindings for a base with 1,767 and
+/// drove the holding set from them: for each, every live row of its predicate, the row's
+/// sources and their statements, the phrase compared last, over an hour under the base's lock.
+/// The bindings must be read per source, by the source's phrase, however few the planner thinks
+/// there are.
 #[tokio::test]
-async fn the_source_cleanup_plans_the_sources_that_hold_once_as_a_cte_the_delete_scans(
-) -> anyhow::Result<()> {
+async fn the_source_cleanup_does_not_loop_over_the_bindings_it_underestimates() -> anyhow::Result<()>
+{
     let Some(url) = crate::test_db::url() else {
         return Ok(());
     };
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        source_cleanup_plan_case(&url),
+    )
+    .await?
+}
+
+async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
+    let pool = PgPoolOptions::new().max_connections(1).connect(url).await?;
+    let (base, other) = (Uuid::now_v7(), Uuid::now_v7());
+    let (subject_class, object_class) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut tx = pool.begin().await?;
+    for table in [
+        "facts",
+        "typed_fact_sources",
+        "phrase_bindings",
+        "entities",
+        "statement_qualifiers",
+        "chunks",
+        "documents",
+        "fact_evidence",
+    ] {
+        sqlx::raw_sql(&format!(
+            "CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL) ON COMMIT DROP"
+        ))
+        .execute(&mut *tx)
         .await?;
+    }
+    sqlx::raw_sql(&format!(
+        "CREATE TEMP TABLE predicates ON COMMIT DROP AS
+              SELECT n AS k, gen_random_uuid() AS id FROM generate_series(0, {CLEANUP_PREDICATES} - 1) n;
+         INSERT INTO entities (id, kb_id, type_id, canonical_name)
+              SELECT gen_random_uuid(), '{base}',
+                     CASE WHEN n % 2 = 0 THEN '{subject_class}'::uuid ELSE '{object_class}'::uuid END,
+                     'entity ' || n
+                FROM generate_series(0, {CLEANUP_ENTITIES} - 1) n;
+         INSERT INTO entities (id, kb_id, canonical_name)
+              SELECT gen_random_uuid(), '{other}', 'other ' || n
+                FROM generate_series(0, {CLEANUP_ENTITIES} - 1) n;
+         -- only bound bindings carry a direction (the shape check of phrase_bindings)
+         INSERT INTO phrase_bindings (id, kb_id, phrase, subject_type_id, object_type_id,
+                                      object_is_value, relation_type_id, direction, status)
+              SELECT gen_random_uuid(), '{base}', 'bound ' || n, '{subject_class}', '{object_class}',
+                     false, p.id, 'forward', 'bound'
+                FROM generate_series(0, {CLEANUP_BOUND} - 1) n
+                JOIN predicates p ON p.k = n % {CLEANUP_PREDICATES};
+         INSERT INTO phrase_bindings (id, kb_id, phrase, object_is_value, status)
+              SELECT gen_random_uuid(), '{base}', 'undecided ' || n, true, 'none'
+                FROM generate_series(1, {CLEANUP_UNBOUND}) n;
+         -- one statement per typed row, spread over the bound phrases, its subject of the
+         -- binding's subject class and its object of the object class, so every source holds
+         CREATE TEMP TABLE numbered ON COMMIT DROP AS
+              SELECT row_number() OVER (PARTITION BY kb_id, type_id ORDER BY id) - 1 AS k,
+                     id, kb_id, type_id
+                FROM entities;
+         INSERT INTO facts (id, kb_id, subject_id, object_id, layer, phrase)
+              SELECT gen_random_uuid(), '{base}', a.id, b.id, 'open', 'Bound  ' || (n % {CLEANUP_BOUND})
+                FROM generate_series(0, {CLEANUP_ROWS} - 1) n
+                JOIN numbered a ON a.kb_id = '{base}' AND a.type_id = '{subject_class}'
+                               AND a.k = n % ({CLEANUP_ENTITIES} / 2)
+                JOIN numbered b ON b.kb_id = '{base}' AND b.type_id = '{object_class}'
+                               AND b.k = (7 * n + 1) % ({CLEANUP_ENTITIES} / 2);
+         INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer, from_statement_id)
+              SELECT gen_random_uuid(), '{base}', s.subject_id, p.id, s.object_id, 'typed', s.id
+                FROM facts s
+                JOIN predicates p ON p.k = substring(s.phrase from 8)::int % {CLEANUP_PREDICATES};
+         INSERT INTO typed_fact_sources (fact_id, statement_id)
+              SELECT id, from_statement_id FROM facts WHERE layer = 'typed';
+         -- other bases fill the table, so a scan of the base's rows looks dear next to the loop
+         INSERT INTO facts (id, kb_id, subject_id, object_value, layer, phrase)
+              SELECT gen_random_uuid(), '{other}', o.id, '1'::jsonb, 'open', 'other ' || (n % 500)
+                FROM generate_series(1, {CLEANUP_OTHER_FACTS}) n
+                JOIN numbered o ON o.kb_id = '{other}' AND o.k = n % {CLEANUP_ENTITIES};
+         INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_value, layer, from_statement_id)
+              SELECT gen_random_uuid(), '{other}', subject_id, gen_random_uuid(), '1'::jsonb, 'typed', id
+                FROM facts WHERE kb_id = '{other}';
+         INSERT INTO typed_fact_sources (fact_id, statement_id)
+              SELECT id, from_statement_id FROM facts WHERE kb_id = '{other}' AND layer = 'typed';
+         -- statistics from every row, not a random sample, and the cluster's planner settings, so
+         -- the plan is the same on every run and every server
+         SET LOCAL default_statistics_target = 1000;
+         ANALYZE pg_temp.facts; ANALYZE pg_temp.typed_fact_sources; ANALYZE pg_temp.phrase_bindings;
+         ANALYZE pg_temp.entities; ANALYZE pg_temp.statement_qualifiers; ANALYZE pg_temp.chunks;
+         ANALYZE pg_temp.documents; ANALYZE pg_temp.fact_evidence;
+         SET LOCAL random_page_cost = 1.1; SET LOCAL work_mem = '32MB'; SET LOCAL jit = off;
+         SET LOCAL max_parallel_workers_per_gather = 0"
+    ))
+    .execute(&mut *tx)
+    .await?;
 
-    let plan_lines: Vec<String> =
-        sqlx::query_scalar(&format!("EXPLAIN {}", super::source_cleanup_sql()))
-            .persistent(false)
-            .bind(Uuid::now_v7())
-            .fetch_all(&pool)
-            .await?;
-    let plan = plan_lines.join("\n");
+    // the seed has the size it claims: every base source holds, the other base fills the tables
+    let (base_sources, holding_sources, other_sources): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE t.kb_id = $1),
+                count(*) FILTER (WHERE t.kb_id = $1 AND se.type_id = $3 AND oe.type_id = $4),
+                count(*) FILTER (WHERE t.kb_id = $2)
+           FROM typed_fact_sources src
+           JOIN facts t ON t.id = src.fact_id
+           JOIN facts s ON s.id = src.statement_id
+           JOIN entities se ON se.id = s.subject_id
+      LEFT JOIN entities oe ON oe.id = s.object_id",
+    )
+    .bind(base)
+    .bind(other)
+    .bind(subject_class)
+    .bind(object_class)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        (base_sources, holding_sources, other_sources),
+        (
+            i64::from(CLEANUP_ROWS),
+            i64::from(CLEANUP_ROWS),
+            i64::from(CLEANUP_OTHER_FACTS)
+        )
+    );
 
+    // the seed misleads the planner as the cluster did: bound and directed, estimated far too low
+    let estimate: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (FORMAT JSON) SELECT 1 FROM phrase_bindings b
+          WHERE b.kb_id = $1 AND b.status = 'bound'
+            AND (b.direction = 'forward' OR b.direction = 'reverse')",
+    )
+    .persistent(false)
+    .bind(base)
+    .fetch_one(&mut *tx)
+    .await?;
+    let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (FORMAT JSON) {}",
+        super::source_cleanup_sql()
+    ))
+    .persistent(false)
+    .bind(base)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+
+    let estimated = estimate[0]["Plan"]["Plan Rows"].as_f64().unwrap_or(0.0);
     assert!(
-        plan.contains("CTE holding") && plan.contains("CTE Scan on holding"),
-        "the delete must anti-join a CTE built once, not rescan the binding match per source, got:\n{plan}"
+        estimated < f64::from(CLEANUP_BOUND) / 10.0,
+        "the seed must make the planner underestimate the bound bindings, got {estimated}"
+    );
+    let mut probes = Vec::new();
+    binding_probes(&plan[0]["Plan"], false, &mut probes);
+    assert!(
+        !probes.is_empty()
+            && probes
+                .iter()
+                .all(|(in_subplan, index_cond)| { *in_subplan && index_cond.contains("phrase =") }),
+        "the bindings must be probed per source by phrase, never scanned to drive a loop, \
+         got (in a per-source subplan, index condition) {probes:?}: {plan:#}"
+    );
+    let mut statement_reads = Vec::new();
+    statement_scans(&plan[0]["Plan"], false, &mut statement_reads);
+    assert!(
+        !statement_reads.is_empty()
+            && statement_reads.iter().all(|(in_subplan, index_cond)| {
+                *in_subplan && index_cond.contains("id = src.statement_id")
+            }),
+        "each source's statement must be read by its key inside the per-source subplan, \
+         got (in a per-source subplan, index condition) {statement_reads:?}: {plan:#}"
     );
     Ok(())
+}
+
+/// The index condition of a scan; a bitmap heap scan has it on its bitmap index scan.
+fn index_cond(node: &serde_json::Value) -> &str {
+    node["Index Cond"]
+        .as_str()
+        .or_else(|| node["Plans"][0]["Index Cond"].as_str())
+        .unwrap_or("")
+}
+
+/// For every scan of the statements (`facts` read as `s`): whether it runs inside a subplan, and
+/// its index condition.
+fn statement_scans<'a>(
+    node: &'a serde_json::Value,
+    in_subplan: bool,
+    out: &mut Vec<(bool, &'a str)>,
+) {
+    let in_subplan = in_subplan || node["Parent Relationship"].as_str() == Some("SubPlan");
+    if node["Relation Name"].as_str() == Some("facts") && node["Alias"].as_str() == Some("s") {
+        out.push((in_subplan, index_cond(node)));
+    }
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        statement_scans(child, in_subplan, out);
+    }
+}
+
+/// For every scan of `phrase_bindings`: whether it runs inside a subplan (once per outer row, so
+/// it cannot drive the plan), and its index condition.
+fn binding_probes<'a>(
+    node: &'a serde_json::Value,
+    in_subplan: bool,
+    out: &mut Vec<(bool, &'a str)>,
+) {
+    let in_subplan = in_subplan || node["Parent Relationship"].as_str() == Some("SubPlan");
+    if node["Relation Name"].as_str() == Some("phrase_bindings") {
+        out.push((in_subplan, index_cond(node)));
+    }
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        binding_probes(child, in_subplan, out);
+    }
 }
 
 /// More entities than the bound phrases' statements need, so a read of all of them per binding

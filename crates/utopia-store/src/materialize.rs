@@ -25,14 +25,6 @@ use uuid::Uuid;
 use crate::graph::{insert_fact_on, FactObject, Validity};
 use serde_json::Value;
 
-/// The condition for a statement and a binding to match: after phrase normalization they are equal, the classes at both ends are the same (empty matches empty), and whether the object is a literal matches.
-/// `s` is the open statement (facts), `se`/`oe` are its two entities, `b` is the phrase_bindings
-const MATCH: &str = "b.kb_id = s.kb_id
-       AND b.phrase = lower(btrim(regexp_replace(s.phrase, '\\s+', ' ', 'g')))
-       AND b.subject_type_id IS NOT DISTINCT FROM se.type_id
-       AND b.object_is_value = (s.object_id IS NULL)
-       AND (s.object_id IS NULL OR b.object_type_id IS NOT DISTINCT FROM oe.type_id)";
-
 /// How a statement that states just one moment (start equals end) bound to a state attribute is read, see [`span_of`]: the binding says
 /// `start` runs from that moment on, `end` runs up to that moment, and a binding that says `none` or says nothing reads the span named by that date
 /// (0053 revision 2026-10-22). Previously `none` and unstated did not make typed rows (`MOMENT_UNREAD`), and every annual figure in four company
@@ -1796,31 +1788,50 @@ fn due_sql() -> String {
     )
 }
 
-/// The statement for step 1: sources that still hold are computed once (a CTE), then the rest are deleted by an anti-join.
-/// When written as a correlated NOT EXISTS, the planner estimated the binding match as one row and rescanned for each source:
-/// on a KB with 690k sources it ran for twelve hours; written this way it takes two minutes. The condition and the deleted rows are unchanged.
+/// The statement for step 1: delete the base's sources that no longer hold.
+///
+/// A source holds while its typed row `t` and its statement `s` are live in the base, the statement's subject entity exists, no mood speaks on the
+/// statement, and a bound binding of the base matches: its phrase equals the statement's phrase normalized as kind words are, its relation type is
+/// the row's predicate, the classes at both ends are the same (empty matches empty), whether the object is a literal matches, and the row's subject
+/// is the statement's subject (`forward`) or its object (`reverse`).
+///
+/// Written as a correlated NOT EXISTS over a join with `phrase_bindings`, the planner estimated the binding match as one row and rescanned it for
+/// each source: on a KB with 690k sources it ran for twelve hours. Built once as a CTE it took two minutes, but that CTE started from
+/// `phrase_bindings`: the planner read `status = 'bound'` and the `direction` the OR implies as independent, though only bound rows carry a
+/// direction, estimated 34 bound rows for a base with 1,767, and for each one read every live row of the predicate, its sources and their
+/// statements: over an hour under the base's lock on a base of 2.8 million live typed rows. Starting from the sources with the set
+/// materialized needed several GB of temporary files on such a base, past the cluster's `temp_file_limit`.
+///
+/// Now each of the base's sources is checked on its own: its statement is read by key, then its two entities, then the bindings of that phrase
+/// through the unique index on (`kb_id`, `phrase`, `subject_type_id`, `object_type_id`, `object_is_value`). A phrase can have several bindings
+/// there, one per class signature; only with the classes and `object_is_value` pinned to the statement's can at most one match, and `LIMIT 1`
+/// stops the lookup at the first. The check sits under `NOT (... AND EXISTS ...)`, which the planner keeps as
+/// a subplan per source rather than a join, and the bindings are a `LATERAL` subquery with `LIMIT 1`, which is never flattened: no plan can start
+/// from the bindings, and nothing is hashed or sorted for the check. The direction is tested with a `CASE`, which adds no `direction` filter to
+/// the binding estimate. The condition and the deleted rows are unchanged.
 fn source_cleanup_sql() -> String {
     format!(
-        "WITH holding AS MATERIALIZED (
-             SELECT src.fact_id, src.statement_id
-               FROM typed_fact_sources src
-               JOIN facts t ON t.id = src.fact_id AND t.kb_id = $1 AND t.invalidated_at IS NULL
-               JOIN facts s ON s.id = src.statement_id AND s.kb_id = $1
-                           AND s.invalidated_at IS NULL
-               JOIN entities se ON se.id = s.subject_id
-          LEFT JOIN entities oe ON oe.id = s.object_id
-               JOIN phrase_bindings b ON {MATCH}
-              WHERE b.status = 'bound'
-                AND b.relation_type_id = t.predicate_id
-                AND ((b.direction = 'forward' AND t.subject_id = s.subject_id)
-                  OR (b.direction = 'reverse' AND t.subject_id = s.object_id))
-                AND {NO_MOOD})
-         DELETE FROM typed_fact_sources src
+        "DELETE FROM typed_fact_sources src
           USING facts t
           WHERE src.fact_id = t.id AND t.kb_id = $1
-            AND NOT EXISTS (SELECT 1 FROM holding h
-                             WHERE h.fact_id = src.fact_id
-                               AND h.statement_id = src.statement_id)",
+            AND NOT (t.invalidated_at IS NULL AND EXISTS (
+                SELECT 1
+                  FROM facts s
+                  JOIN entities se ON se.id = s.subject_id
+             LEFT JOIN entities oe ON oe.id = s.object_id
+            CROSS JOIN LATERAL (
+                       SELECT 1 FROM phrase_bindings b
+                        WHERE b.kb_id = $1 AND b.phrase = {NORM}
+                          AND b.status = 'bound' AND b.relation_type_id = t.predicate_id
+                          AND b.subject_type_id IS NOT DISTINCT FROM se.type_id
+                          AND b.object_is_value = (s.object_id IS NULL)
+                          AND (s.object_id IS NULL OR b.object_type_id IS NOT DISTINCT FROM oe.type_id)
+                          AND CASE b.direction WHEN 'forward' THEN t.subject_id = s.subject_id
+                                               WHEN 'reverse' THEN t.subject_id = s.object_id END
+                        LIMIT 1) binding
+                 WHERE s.id = src.statement_id AND s.kb_id = $1 AND s.invalidated_at IS NULL
+                   AND {NO_MOOD}))",
+        NORM = kind_word_sql("s.phrase"),
         NO_MOOD = no_mood_spoken(),
     )
 }
@@ -1832,6 +1843,10 @@ mod delivery_tests;
 #[cfg(test)]
 #[path = "materialize_plan_tests.rs"]
 mod plan_tests;
+
+#[cfg(test)]
+#[path = "materialize_source_cleanup_tests.rs"]
+mod source_cleanup_tests;
 
 #[cfg(test)]
 #[path = "materialize_unreadable_tests.rs"]
