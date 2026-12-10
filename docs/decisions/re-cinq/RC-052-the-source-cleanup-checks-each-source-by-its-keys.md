@@ -30,8 +30,10 @@ for a larger `work_mem`.
 
 **Each of the base's sources is checked on its own, from its keys. The statement reads the source's
 statement by primary key, then its two entities by primary key, then that phrase's bindings through
-the unique index on (`kb_id`, `phrase`, …), at most one. The base's sources that fail the check are
-deleted.** The check is an `EXISTS` under `NOT (t.invalidated_at IS NULL AND EXISTS …)`. The
+the unique index on (`kb_id`, `phrase`, `subject_type_id`, `object_type_id`, `object_is_value`).
+A phrase can have several bindings there, one per class signature. Only once the classes and
+`object_is_value` are pinned to the statement's can at most one binding match, and `LIMIT 1` stops
+the lookup at the first. The base's sources that fail the check are deleted.** The check is an `EXISTS` under `NOT (t.invalidated_at IS NULL AND EXISTS …)`. The
 planner keeps that as a subplan run once per source, not as a join it could reorder. The bindings
 are a `LATERAL` subquery with `LIMIT 1`, which is never flattened. So no plan can start from the
 bindings, and the check hashes and sorts nothing. ([validated by the_source_cleanup_does_not_loop_over_the_bindings_it_underestimates](crates/utopia-store/src/materialize_plan_tests.rs#L52))
@@ -68,9 +70,11 @@ other bases are not touched.** ([validated by the_source_cleanup_deletes_exactly
   the base's facts (16 batches), and their size depends on how many facts the base has, not on
   how wide the rows in the heap are. On the cluster the base has about 8.1 million live facts, so
   the same peak is expected there.
-
-- The `holding` CTE and its plan test are gone. Each source is now checked by a correlated subplan,
-  the shape that once took twelve hours. That shape rescanned a join with the bindings for every
-  source. Here every step of the subplan is a key lookup, and the plan test fails if the bindings
-  are read other than by phrase.
+- The `holding` CTE is gone, and so is the plan test that required it
+  (`the_source_cleanup_plans_the_sources_that_hold_once_as_a_cte_the_delete_scans`). Each source is
+  now checked by a correlated subplan, the shape that once took twelve hours. That shape rescanned
+  a join with the bindings for every source. Here every step of the subplan is a key lookup. The
+  remaining plan test, `the_source_cleanup_does_not_loop_over_the_bindings_it_underestimates`,
+  asserts it: inside the per-source subplan, the bindings are probed with `phrase =` in the index
+  condition and the statement is read with `id = src.statement_id`.
 - No migration, no new index, no extended statistics. No model calls are added or removed.

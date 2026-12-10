@@ -1476,7 +1476,9 @@ fn due_sql() -> String {
 /// materialized needed several GB of temporary files on such a base, past the cluster's `temp_file_limit`.
 ///
 /// Now each of the base's sources is checked on its own: its statement is read by key, then its two entities, then the bindings of that phrase
-/// through the unique index on (`kb_id`, `phrase`, ...), at most one. The check sits under `NOT (... AND EXISTS ...)`, which the planner keeps as
+/// through the unique index on (`kb_id`, `phrase`, `subject_type_id`, `object_type_id`, `object_is_value`). A phrase can have several bindings
+/// there, one per class signature; only with the classes and `object_is_value` pinned to the statement's can at most one match, and `LIMIT 1`
+/// stops the lookup at the first. The check sits under `NOT (... AND EXISTS ...)`, which the planner keeps as
 /// a subplan per source rather than a join, and the bindings are a `LATERAL` subquery with `LIMIT 1`, which is never flattened: no plan can start
 /// from the bindings, and nothing is hashed or sorted for the check. The direction is tested with a `CASE`, which adds no `direction` filter to
 /// the binding estimate. The condition and the deleted rows are unchanged.
