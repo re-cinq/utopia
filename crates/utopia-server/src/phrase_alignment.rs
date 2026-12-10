@@ -221,6 +221,10 @@ fn settled(
         || (b.decided_by == "ontology"
             && b.relation_type_id.is_some()
             && declared(sig, props, closure).map(|p| p.id) == b.relation_type_id)
+        // Left to a person by the ontology for its size (RC-054): while the relation is still declared, the aligner
+        // does not judge it either. A vote of "none" would take it out of the queue, and the next push would count
+        // the base again to put it back
+        || (b.decided_by == "ontology" && b.left_for_size && declared(sig, props, closure).is_some())
 }
 
 /// Among these signatures, those the ontology can judge (`declared`), and that no one has judged yet nor judged against the relation currently declared (`settled`).
@@ -238,7 +242,7 @@ fn undecided(
             declared(&sig, props, closure).is_some()
                 && !existing
                     .get(key)
-                    .is_some_and(|b| b.left_for_size || settled(b, &sig, props, closure))
+                    .is_some_and(|b| settled(b, &sig, props, closure))
         })
         .collect()
 }
@@ -295,7 +299,7 @@ pub(crate) async fn bind_declared(
             Direction::Forward.as_str(),
         ) {
             // Written down, so the queue shows it to a person even where no model is configured, and so the next
-            // push sees the row and does not count the base's signatures again to reach the same answer (`undecided`)
+            // push finds it settled and does not count the base's signatures again to reach the same answer
             phrase_bindings::decide(
                 pool,
                 kb_id,
@@ -829,16 +833,6 @@ async fn align_phrases_locked(
         .into_iter()
         .map(|b| (b.key(), b))
         .collect();
-    // A person binds from the stored row, so the stored count of a signature near the limit follows this round's count
-    let recounted: Vec<&PhraseSignature> = sigs
-        .iter()
-        .filter(|s| {
-            existing
-                .get(&s.key())
-                .is_some_and(|b| phrase_bindings::count_matters(b.statement_count, s.count))
-        })
-        .collect();
-    phrase_bindings::refresh_counts(pool, kb_id, &recounted).await?;
     // The candidates and fingerprint of each live signature at this moment. Candidates are matched through inheritance; if there are many, they are cut to a short list by relevance; the fingerprint covers all
     // inputs to the judgement (0053), and the short list is included: if the list changes, ask again
     let full = consider(&sigs, &props, &closure, &versions, None);

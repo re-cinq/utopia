@@ -730,7 +730,13 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 let copy = utopia_store::materialize::copy_provenance_job(&st.pool, kb_id).await;
                 return provenance_follow_up(&st.pool, kb_id, copy).await;
             }
-            match utopia_store::materialize::try_materialize(&st.pool, kb_id).await? {
+            // The run after one that stopped at its limit takes the statements it left, without the cleanup (RC-054)
+            let recompute = if utopia_store::materialize::is_rest_only(&job.payload) {
+                utopia_store::materialize::try_materialize_rest(&st.pool, kb_id).await?
+            } else {
+                utopia_store::materialize::try_materialize(&st.pool, kb_id).await?
+            };
+            match recompute {
                 Some(typed) => {
                     if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
                         let _ = utopia_store::audit::record(

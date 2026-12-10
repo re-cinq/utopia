@@ -1622,31 +1622,31 @@ async fn a_base_with_no_properties_queues_propose_ontology_once_twenty_signature
     run
 }
 
-/// One judgment binds at most `BIND_AT_ONCE_LIMIT` statements (RC-052). The aligner's two agreeing votes are kept and the
-/// signature goes to a person; a person who binds it is told why it cannot be bound; one that already stands bound the
-/// same way may be judged again, since that projects nothing new.
+/// The aligner binds at most `BIND_AT_ONCE_LIMIT` statements in one judgment (RC-054). Its two agreeing votes are kept
+/// and the signature goes to a person, who may bind it.
 #[tokio::test]
-async fn a_signature_too_large_to_bind_at_once_is_left_to_a_person_who_is_told_why(
+async fn a_signature_too_large_for_the_aligner_is_left_to_a_person_who_may_bind_it(
 ) -> anyhow::Result<()> {
     let Some(f) = Fx::new().await? else {
         return Ok(());
     };
     let run = async {
-        let grow = "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
-                    SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
-                      FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
-                           generate_series(1, $2)";
-        sqlx::query(grow)
-            .bind(f.kb)
-            .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
-            .execute(&f.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
+             SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
+               FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
+                    generate_series(1, $2)",
+        )
+        .bind(f.kb)
+        .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+        .execute(&f.pool)
+        .await?;
         f.script(bound());
         f.run().await?;
         let b = f.binding().await?;
         assert_eq!(b.status, "undecided");
         assert_eq!(b.decided_by, "agent");
-        assert_eq!(f.reason().await?.as_deref(), Some("too_many_statements"));
+        assert!(b.left_for_size);
         let (first, statements): (Option<String>, Option<i64>) = sqlx::query_as(
             "SELECT votes->'first'->>'property', (votes->>'statements')::bigint
                FROM phrase_bindings WHERE kb_id=$1",
@@ -1667,118 +1667,29 @@ async fn a_signature_too_large_to_bind_at_once_is_left_to_a_person_who_is_told_w
         f.run().await?;
         assert_eq!(f.requests().len(), asked);
 
-        let person = |votes| Decision {
-            relation_type_id: Some(f.based_in),
-            direction: Some("forward"),
-            status: "bound",
-            votes,
-            decided_by: "person",
-            basis: None,
-            marks: None,
-            marks_asked: false,
-        };
+        // The person decides, whatever the size
         let votes = json!({ "person": { "property": "based_in", "direction": "forward" } });
         let sig = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
-        let refused = phrase_bindings::decide(&f.pool, f.kb, &sig, person(&votes)).await;
-        let Err(utopia_core::AppError::Validation(why)) = refused else {
-            anyhow::bail!(
-                "a person bound {} statements at once: {refused:?}",
-                sig.count
-            );
-        };
-        assert!(why.contains("100001 statements"), "{why}");
-        assert_eq!(f.binding().await?.status, "undecided");
-
-        // Bound while it was small, then grown past the limit: judging it the same way again is allowed
-        sqlx::query(
-            "DELETE FROM facts WHERE kb_id=$1 AND layer='open'
-               AND id <> (SELECT min(id::text)::uuid FROM facts WHERE kb_id=$1 AND layer='open')",
-        )
-        .bind(f.kb)
-        .execute(&f.pool)
-        .await?;
-        let small = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
-        assert!(phrase_bindings::decide(&f.pool, f.kb, &small, person(&votes)).await?);
-        sqlx::query(grow)
-            .bind(f.kb)
-            .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
-            .execute(&f.pool)
-            .await?;
-        let grown = phrase_bindings::signatures(&f.pool, f.kb).await?.remove(0);
-        assert_eq!(grown.count, phrase_bindings::BIND_AT_ONCE_LIMIT + 1);
-        assert!(phrase_bindings::decide(&f.pool, f.kb, &grown, person(&votes)).await?);
-        assert_eq!(f.binding().await?.status, "bound");
-        anyhow::Ok(())
-    }
-    .await;
-    f.cleanup().await?;
-    run
-}
-
-/// A person binds from the stored row, so its count follows the base (RC-052): a signature left undecided while it was
-/// small and grown past the limit since is refused through the stored row too, without another model call.
-#[tokio::test]
-async fn the_stored_count_of_a_signature_near_the_limit_follows_the_base() -> anyhow::Result<()> {
-    let Some(f) = Fx::new().await? else {
-        return Ok(());
-    };
-    let run = async {
-        // Two votes that disagree: undecided, with one statement counted
-        f.script(vec![
-            vote(Some("based_in"), Some("forward")),
-            vote(None, None),
-        ]);
-        f.run().await?;
-        assert_eq!(f.binding().await?.status, "undecided");
-        assert_eq!(f.binding().await?.statement_count, 1);
-        sqlx::query(
-            "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
-             SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
-               FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
-                    generate_series(1, $2)",
-        )
-        .bind(f.kb)
-        .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
-        .execute(&f.pool)
-        .await?;
-        let asked = f.requests().len();
-        f.run().await?;
-        assert_eq!(f.requests().len(), asked, "counting asks no model");
-        assert_eq!(
-            f.binding().await?.statement_count,
-            phrase_bindings::BIND_AT_ONCE_LIMIT + 1
-        );
-
-        // What the review route does: the signature as its stored row has it
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM phrase_bindings WHERE kb_id=$1")
-            .bind(f.kb)
-            .fetch_one(&f.pool)
-            .await?;
-        let stored = phrase_bindings::signature_of(&f.pool, f.kb, id)
-            .await?
-            .context("the stored signature")?;
-        let votes = json!({ "person": { "property": "based_in", "direction": "forward" } });
-        let refused = phrase_bindings::decide_with_delivery(
-            &f.pool,
-            f.kb,
-            &stored,
-            Decision {
-                relation_type_id: Some(f.based_in),
-                direction: Some("forward"),
-                status: "bound",
-                votes: &votes,
-                decided_by: "person",
-                basis: None,
-                marks: None,
-                marks_asked: false,
-            },
-        )
-        .await;
         assert!(
-            matches!(refused, Err(utopia_core::AppError::Validation(_))),
-            "{refused:?}"
+            phrase_bindings::decide(
+                &f.pool,
+                f.kb,
+                &sig,
+                Decision {
+                    relation_type_id: Some(f.based_in),
+                    direction: Some("forward"),
+                    status: "bound",
+                    votes: &votes,
+                    decided_by: "person",
+                    basis: None,
+                    marks: None,
+                    marks_asked: false,
+                },
+            )
+            .await?
         );
-        assert_eq!(f.binding().await?.status, "undecided");
+        assert_eq!(f.binding().await?.status, "bound");
+
         anyhow::Ok(())
     }
     .await;

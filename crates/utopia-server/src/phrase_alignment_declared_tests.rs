@@ -521,7 +521,7 @@ async fn a_signature_the_ontology_cannot_bind_is_not_undecided() -> anyhow::Resu
 }
 
 /// The ontology binds a declared relation without a model, but not more statements than one judgment may bind at once
-/// (RC-052): such a signature gets no row from it, and the aligner records it for a person.
+/// (RC-054): such a signature gets no row from it, and the aligner records it for a person.
 #[tokio::test]
 async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyhow::Result<()> {
     let Some(rig) = Rig::new().await? else {
@@ -553,7 +553,6 @@ async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyh
         assert_eq!(left[0].status, "undecided");
         assert_eq!(left[0].decided_by, "ontology");
         assert!(left[0].left_for_size);
-        assert_eq!(left[0].statement_count, phrase_bindings::BIND_AT_ONCE_LIMIT + 1);
         let before = left[0].decided_at;
         assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 0);
         assert_eq!(rig.bindings().await?[0].decided_at, before, "not judged again on every push");
