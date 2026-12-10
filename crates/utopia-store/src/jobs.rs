@@ -918,6 +918,7 @@ async fn persist_outcome(
     } else {
         ("failed", "failed")
     };
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "UPDATE jobs SET status = $3, last_error = $4,
                 run_at = CASE WHEN $5::float8 IS NULL THEN run_at
@@ -931,9 +932,34 @@ async fn persist_outcome(
     .bind(error)
     .bind(backoff_secs.map(|secs| secs as f64))
     .bind(completed_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok((res.rows_affected() > 0).then_some(label))
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    // 抽取失败时文档的状态跟着这里的决定写（#1581）：还会重试就留在 queued、带着这次的错误，
+    // 不再跑了才是 failed。处理器自己写不了——它不知道这是不是最后一次，Terminal 也是
+    // 它返回之后才挂上的。从前它一失败就写 failed，客户端看见 failed 也分不出还有没有下一次
+    if EXTRACTION_KINDS.contains(&job.kind.as_str()) {
+        if let Some(document_id) = job
+            .payload
+            .get("document_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Uuid>().ok())
+        {
+            sqlx::query(
+                "UPDATE documents SET graph_status = $2, graph_error = $3, updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(document_id)
+            .bind(status)
+            .bind(error)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(Some(label))
 }
 
 /// The single write-back entry point for integration tests; in the worker, persist_with_retry writes back after the result is saved.

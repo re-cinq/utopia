@@ -976,7 +976,7 @@ async fn an_identity_tombstoned_while_the_read_waits_for_its_row_reads_back_as_4
     f.cleanup().await
 }
 
-/// The read back queries through the interactive pool: with every interactive connection held it answers 500,
+/// The read back queries through the interactive pool: with every interactive connection held it answers 504 `timed_out`,
 /// and once they are free it serves the document, while the main pool stays free throughout
 #[tokio::test]
 async fn reading_back_by_external_id_waits_on_the_interactive_pool() -> anyhow::Result<()> {
@@ -1009,7 +1009,11 @@ async fn reading_back_by_external_id_waits_on_the_interactive_pool() -> anyhow::
 
     let held = (interactive.acquire().await?, interactive.acquire().await?);
     let (while_held, body) = read_back(app.clone(), f.kb, f.source, &token, "obs-000412").await?;
-    assert_eq!(while_held, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        (while_held, &body["code"]),
+        (StatusCode::GATEWAY_TIMEOUT, &json!("timed_out")),
+        "{body}"
+    );
     drop(held);
     let (once_free, body) = read_back(app, f.kb, f.source, &token, "obs-000412").await?;
     assert_eq!(

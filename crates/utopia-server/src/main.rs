@@ -235,20 +235,13 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let interactive_pool_size =
-        utopia_store::db::interactive_pool_size(pool.options().get_max_connections());
     let interactive_pool = utopia_store::db::connect_interactive(
         &cfg.database_url,
-        interactive_pool_size,
+        utopia_store::db::interactive_pool_size(pool.options().get_max_connections()),
         INTERACTIVE_STATEMENT_TIMEOUT,
     )
     .await
     .map_err(explain_db_error)?;
-    tracing::info!(
-        max_connections = interactive_pool_size,
-        "interactive database connection pool established"
-    );
-
     let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
         .with_interactive_pool(interactive_pool);
     api::oidc_routes::warn_about_password_login(&state);
@@ -274,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(telemetry) = &telemetry {
         telemetry::observe_worker(&telemetry.meter(), &pool, &worker_gauges);
     }
+    let outcome_state = state.clone();
     let job_metrics = telemetry
         .as_ref()
         .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
@@ -311,6 +305,19 @@ async fn main() -> anyhow::Result<()> {
                         duration,
                     },
                 );
+            }
+            // 抽取失败时，文档状态随任务结果一起写下（queued 还会重试，failed 不会，#1581）；
+            // 写下之后才通知页面，页面重读时读到的就是这个结果
+            if utopia_store::jobs::EXTRACTION_KINDS.contains(&job.kind.as_str()) && outcome != "ok"
+            {
+                if let Ok(id) = payload_document_id(&job.payload) {
+                    let st = outcome_state.clone();
+                    tokio::spawn(async move {
+                        if let Ok(doc) = utopia_store::documents::get(&st.pool, id).await {
+                            st.emit_document(doc.kb_id, id);
+                        }
+                    });
+                }
             }
         },
         utopia_store::jobs::WorkerOptions {

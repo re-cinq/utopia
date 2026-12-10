@@ -2518,15 +2518,6 @@ function ImportPanel({
   const pick = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
-  // Exporting the ontology needs at least Admin (the same gate as exporting a whole base, task 13). The list endpoint does not carry
-  // my_role, so the detail is fetched once here: the ontology page needs to know whether it may export anyway
-  const kbDetail = useQuery({
-    queryKey: ["kbOne", kbId],
-    queryFn: () => api.kbDetail(kbId),
-    enabled: !!kbId,
-  });
-  const canExport = ["admin", "owner"].includes(kbDetail.data?.my_role ?? "");
-
   const exportOntology = () => {
     window.open(
       `/api/v1/kbs/${kbId}/export?format=turtle&scope=ontology`,
@@ -2736,22 +2727,19 @@ function ImportPanel({
         </div>
       )}
 
-      {/* Ontology export (task 5): the two ends of the same contract as import. Only admin/owner see
-          this card, the backend has the same gate (Role::Admin and up, task 13) */}
-      {canExport && (
-        <div className="mt-4">
-          <SettingsCard
-            title={S.ontology.exportTitle}
-            hint={S.ontology.exportHint}
-            action={
-              <Button variant="secondary" size="sm" onClick={exportOntology}>
-                <Download size={14} />
-                {S.ontology.exportAction}
-              </Button>
-            }
-          />
-        </div>
-      )}
+      {/* 本体导出：与导入同一份契约的两端。可见性与设置页的整库导出一致 */}
+      <div className="mt-4">
+        <SettingsCard
+          title={S.ontology.exportTitle}
+          hint={S.ontology.exportHint}
+          action={
+            <Button variant="secondary" size="sm" onClick={exportOntology}>
+              <Download size={14} />
+              {S.ontology.exportAction}
+            </Button>
+          }
+        />
+      </div>
 
       {/* Who touched the ontology, when, with which file, and what actually came in that time */}
       <ImportHistory kbId={kbId} />

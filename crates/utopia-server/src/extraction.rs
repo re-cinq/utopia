@@ -173,7 +173,6 @@ pub(crate) fn incomplete_reason(unextracted: &[(i32, String)], attempted: usize)
 
 /// `proposer`: if this document is a memory log, the extracted facts wait for a person's nod, and the record notes who said it:
 /// the person, and, via MCP, the agent (the token of 0014). Documents in a bulk ingest pass the default: that path does not go through the pending-confirmation queue, so neither of those is used
-/// The reason is stored with the status: an error that only goes to the log is no error at all
 pub async fn extract_document(
     state: &AppState,
     document_id: Uuid,
@@ -190,22 +189,9 @@ pub(crate) async fn extract_document_work(
     document_id: Uuid,
     proposer: Proposer,
 ) -> anyhow::Result<crate::extraction_open::OpenWork> {
-    match run(state, document_id, proposer).await {
-        Ok(work) => Ok(work),
-        Err(e) => {
-            // The reason is stored with the status: an error that only goes to the log is no error at all
-            let _ = utopia_store::documents::set_graph_failed(
-                &state.pool,
-                document_id,
-                &format!("{e:#}"),
-            )
-            .await;
-            if let Ok(doc) = utopia_store::documents::get(&state.pool, document_id).await {
-                state.emit_document(doc.kb_id, document_id);
-            }
-            Err(e)
-        }
-    }
+    // The failed status and its reason are not stored here: whether to try again is the job queue's decision, and the document follows it
+    // (`jobs::persist_outcome`, #1581); the worker's `on_outcome` tells the page
+    run(state, document_id, proposer).await
 }
 
 /// Resolve without the document's name cache. Handles use this path so two identities claimed

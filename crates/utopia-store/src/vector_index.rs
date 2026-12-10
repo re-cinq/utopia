@@ -344,24 +344,40 @@ pub async fn drop(pool: &PgPool, target: Target, dims: usize) -> AppResult<()> {
 
 /// `hnsw.iterative_scan` is a parameter that only pgvector 0.8 has. On older versions it is probed once and remembered in-process:
 /// if the probe fails, it is not set — queries are still correct, only small KBs on a shared table may return a few fewer rows,
-/// which is exactly what 0.8 fixed
-async fn iterative_scan_available(pool: &PgPool) -> bool {
+/// 那正是 0.8 修的事。
+///
+/// 在近邻查询自己的事务上探：另取一个连接的话，池子满时这一下等不到，等不到又被记成
+/// 「没有」。参数是 pgvector 的库加载时才登记的，没碰过向量的会话里读出来是 NULL，
+/// 所以先把一个向量字面量解析一遍
+async fn iterative_scan_available(connection: &mut PgConnection) -> AppResult<bool> {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if let Some(v) = AVAILABLE.get() {
-        return *v;
+    remembered(&AVAILABLE, async {
+        let seen: Option<String> = sqlx::query_scalar(
+            "SELECT current_setting('hnsw.iterative_scan', true) FROM (SELECT '[1]'::vector) loaded",
+        )
+        .fetch_one(connection)
+        .await?;
+        Ok(seen.is_some())
+    })
+    .await
+}
+
+/// 记住探到的答案；探的时候出错不记，下次再探
+async fn remembered(
+    answer: &OnceLock<bool>,
+    probe: impl std::future::Future<Output = AppResult<bool>>,
+) -> AppResult<bool> {
+    if let Some(known) = answer.get() {
+        return Ok(*known);
     }
-    let seen: Result<Option<String>, _> =
-        sqlx::query_scalar("SELECT current_setting('hnsw.iterative_scan', true)")
-            .fetch_one(pool)
-            .await;
-    let ok = matches!(seen, Ok(Some(_)));
-    let _ = AVAILABLE.set(ok);
-    ok
+    let found = probe.await?;
+    let _ = answer.set(found);
+    Ok(found)
 }
 
 /// Session settings for the read path (rule 3). `SET LOCAL` takes effect only inside a transaction, so nearest-neighbour queries each wrap one transaction
-pub async fn relaxed_order(pool: &PgPool, tx: &mut Transaction<'_, Postgres>) -> AppResult<()> {
-    if iterative_scan_available(pool).await {
+pub async fn relaxed_order(tx: &mut Transaction<'_, Postgres>) -> AppResult<()> {
+    if iterative_scan_available(tx).await? {
         (&mut **tx)
             .execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
             .await?;
@@ -380,6 +396,18 @@ pub async fn relaxed_order(pool: &PgPool, tx: &mut Transaction<'_, Postgres>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_probe_is_not_remembered_and_the_next_answer_is() {
+        let answer = OnceLock::new();
+        let failed = remembered(&answer, async { Err(AppError::NotFound) }).await;
+        let asked_again = remembered(&answer, async { Ok(true) }).await;
+        let remembered_answer = remembered(&answer, async { Ok(false) }).await;
+        assert_eq!(
+            (failed.is_err(), asked_again.ok(), remembered_answer.ok()),
+            (true, Some(true), Some(true))
+        );
+    }
 
     #[test]
     fn the_index_name_carries_table_column_and_dims() {
