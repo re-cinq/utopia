@@ -770,9 +770,7 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     // The recompute committed and was reported above; what the copy for the rest of the base left decides what follows (RC-019, RC-045)
                     provenance_follow_up(&st.pool, kb_id, typed.provenance).await
                 }
-                None => Err(anyhow::anyhow!("typed projection busy").context(
-                    utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
-                )),
+                None => Err(utopia_store::materialize::busy_error()),
             }
         }
         // The readings the approved entailment rule needs (0044 decision 3, fifth slice): ask the model, fill the cache, queue materialisation
