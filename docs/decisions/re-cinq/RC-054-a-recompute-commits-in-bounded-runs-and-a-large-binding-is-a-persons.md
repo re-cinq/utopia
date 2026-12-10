@@ -22,8 +22,11 @@ Reading the rows in pages (#205) bounds the memory. It does not bound the transa
 
 ## Decision
 
-**A recompute writes at most 100,000 typed rows from bound statements, commits them, and queues the next run in the same
-transaction (`materialize::WRITTEN_PER_RUN`).** At 50 rows a second that is about half an hour. Nothing else is stored
+**A recompute writes at most 10,000 typed rows from bound statements, commits them, and queues the next run in the same
+transaction (`materialize::WRITTEN_PER_RUN`).** Until it commits, the run holds row locks on the facts it touched, and
+other jobs wait for them. The first limit, 100,000, was a transaction of nearly two hours at the 15 rows a second the
+base wrote under load on 10 Dec 2026, and statement extractions waiting for its locks took all 44 pool connections and
+stopped the worker. 10,000 rows are about ten minutes there. Nothing else is stored
 to resume: a statement that has its typed row is no longer due, so the next run starts with the rest.
 **The next run does not repeat the cleanup of sources and rows that no longer hold.** The stopped run did it, and on
 that base it took over an hour (RC-052). A binding changed in between has queued a whole recompute of its own.
