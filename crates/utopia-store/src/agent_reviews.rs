@@ -28,6 +28,17 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Review>> {
 
 /// Records a shape reviewed in a round. Reviewing the same shape again refreshes it.
 pub async fn record(pool: &PgPool, kb_id: Uuid, items: &[Review]) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
+    record_tx(&mut tx, kb_id, items).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn record_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    items: &[Review],
+) -> AppResult<()> {
     for it in items {
         sqlx::query(
             "INSERT INTO ontology_agent_reviews (kb_id, kind, shape, outcome, target, basis)
@@ -42,7 +53,7 @@ pub async fn record(pool: &PgPool, kb_id: Uuid, items: &[Review]) -> AppResult<(
         .bind(&it.outcome)
         .bind(&it.target)
         .bind(&it.basis)
-        .execute(pool)
+        .execute(&mut **tx)
         .await?;
     }
     Ok(())

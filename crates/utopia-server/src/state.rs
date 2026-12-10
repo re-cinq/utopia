@@ -164,6 +164,14 @@ impl AppState {
         });
     }
 
+    pub fn emit_ontology_proposals(&self, kb_id: Uuid) {
+        let _ = self.events.send(AppEvent {
+            kb_id: Some(kb_id),
+            kind: "ontology_proposals",
+            document_id: None,
+        });
+    }
+
     /// The graph changed. After reasoning adds edges to the graph, fire this once: it does not go through the document pipeline,
     /// while the `document` event is for the document pipeline only
     pub fn emit_graph(&self, kb_id: Uuid) {
