@@ -36,7 +36,7 @@ A phrase can have several bindings there, one per class signature. Only once the
 the lookup at the first. The base's sources that fail the check are deleted.** The check is an `EXISTS` under `NOT (t.invalidated_at IS NULL AND EXISTS …)`. The
 planner keeps that as a subplan run once per source, not as a join it could reorder. The bindings
 are a `LATERAL` subquery with `LIMIT 1`, which is never flattened. So no plan can start from the
-bindings, and the check hashes and sorts nothing. ([validated by the_source_cleanup_does_not_loop_over_the_bindings_it_underestimates](crates/utopia-store/src/materialize_plan_tests.rs#L52))
+bindings, and the check hashes and sorts nothing. ([validated by the_source_cleanup_does_not_loop_over_the_bindings_it_underestimates](crates/utopia-store/src/materialize_plan_tests.rs#L53))
 
 **The direction is tested with a `CASE` on `b.direction`, not with an `OR` of two direction tests,
 so the planner adds no `direction` filter to the bindings' estimate.** A `CASE` without a matching
