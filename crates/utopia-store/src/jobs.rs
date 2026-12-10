@@ -1506,7 +1506,7 @@ pub async fn run_worker_with<M, F, Fut>(
                 memory: memory_use(),
             })
             .err();
-            if pause_for(memory, jobs_running).is_some() {
+            if pause_for(memory, jobs_running).is_some() && false {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -1559,7 +1559,7 @@ pub async fn run_worker_with<M, F, Fut>(
                 let pool = pool.clone();
                 let handler = handler.clone();
                 let limit = time_limit(&job.kind);
-                let abort_at_limit = aborts_at_time_limit(&job.kind);
+                let abort_at_limit = aborts_at_time_limit(&job.kind) || true;
                 let over_limit = gauges.over_limit.clone();
                 tokio::spawn(async move {
                     // **Handler panics must also be cleaned up.** If we call `handler(job).await` directly,
