@@ -69,6 +69,11 @@ fn the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6() {
     assert_eq!(hours("materialize_inferences"), 12);
     assert_eq!(hours("reattest_facts"), 12);
     assert_eq!(hours("sync_source"), 12);
+    assert_eq!(hours("build_vector_index"), 12);
+    assert_eq!(hours("compact_reattest_facts"), 12);
+    assert_eq!(hours("cleanup_missing"), 12);
+    assert_eq!(hours("prune_superseded"), 12);
     assert_eq!(hours("extract_document"), 6);
     assert_eq!(hours("govern"), 6);
+    assert_eq!(hours("a_kind_no_one_has_named"), 6);
 }

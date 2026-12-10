@@ -53,7 +53,7 @@ A memory pause is not checked this way: memory has no such counter to doubt.
 **A job that needs the typed recompute does not wait for the base's `typed_materialize` lock.
 `align_phrases` calls `materialize::materialize_or_queue`: it recomputes when it gets the lock, and
 otherwise queues a `materialize_typed` job of the base, unless one is queued already, and goes on at
-once.** ([validated by a_busy_recompute_is_left_to_a_queued_job](crates/utopia-store/tests/store/a_busy_recompute_is_left_to_a_queued_job.rs#L9))
+once.** ([validated by a_busy_recompute_is_left_to_a_queued_job](crates/utopia-store/tests/store/a_busy_recompute_is_left_to_a_queued_job.rs#L9), [two_busy_recomputes_queue_one_job](crates/utopia-store/tests/store/a_busy_recompute_is_left_to_a_queued_job.rs#L49))
 The queued job reads the binding when it runs, after the run that holds the lock, so nothing the
 alignment decided is left unprojected. The blocking `materialize::materialize` stays for tests; no
 job calls it.
