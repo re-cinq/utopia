@@ -64,9 +64,11 @@ fn the_pool_is_checked_at_most_once_every_5_seconds() {
 }
 
 #[test]
-fn the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6() {
+fn each_graph_page_and_ontology_round_has_a_thirty_minute_limit() {
     let hours = |kind: &str| time_limit_for(kind).as_secs() / 3600;
-    assert_eq!(hours("materialize_typed"), 24);
+    for kind in ["materialize_typed", "propose_ontology"] {
+        assert_eq!(time_limit_for(kind), Duration::from_secs(30 * 60));
+    }
     assert_eq!(hours("align_phrases"), 24);
     assert_eq!(hours("materialize_inferences"), 12);
     assert_eq!(hours("reattest_facts"), 12);
@@ -84,6 +86,7 @@ fn the_full_recompute_gets_24_hours_whole_base_work_12_and_other_work_6() {
 fn only_kinds_checked_to_leave_nothing_behind_are_aborted() {
     for kind in [
         "materialize_typed",
+        "propose_ontology",
         "materialize_inferences",
         "reattest_facts",
     ] {

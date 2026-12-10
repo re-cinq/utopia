@@ -43,7 +43,7 @@ const MATCH: &str = "b.kb_id = s.kb_id
 const SHAPE: &str = "CASE WHEN rt.kind = 'attribute' THEN rt.datatype END AS datatype, rt.unit";
 
 /// What one round of recomputation wrote.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     /// Voided typed rows (their sources were all gone)
     pub retired: u64,
@@ -64,7 +64,7 @@ pub struct Outcome {
 
 /// How the copy of evidence and role words for the whole base ended, after the recompute
 /// committed (RC-019).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProvenanceCopy {
     /// Nothing was left to copy: no mark of the base, and its full walk finished (RC-045)
     #[default]
@@ -140,6 +140,21 @@ pub async fn enqueue_provenance_copy(pool: &PgPool, kb_id: Uuid) -> AppResult<()
     Ok(())
 }
 
+/// A completed recompute owes the base at least one provenance batch, even when another
+/// recompute is already queued. Its separate job holds a worker for just that first batch.
+pub const PROVENANCE_FIRST_BATCH: &str = "provenance_first_batch";
+
+pub async fn copy_provenance_first_batch_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
+    copy_rest(
+        pool,
+        kb_id,
+        PROVENANCE_BATCH,
+        std::time::Duration::ZERO,
+        CopyRun::AfterRecompute,
+    )
+    .await
+}
+
 /// The copy-only continuation's run: the copy for the base, within [`PROVENANCE_BUDGET`], without
 /// a recompute (RC-045).
 pub async fn copy_provenance_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
@@ -152,6 +167,10 @@ pub async fn copy_provenance_job(pool: &PgPool, kb_id: Uuid) -> ProvenanceCopy {
     )
     .await
 }
+
+#[path = "materialize_batches.rs"]
+mod batches;
+pub use batches::{try_materialize_batch, BatchOutcome};
 
 /// Keep the candidate snapshot in Postgres while the same transaction applies each row.
 /// A SQLx row stream would borrow the connection across the writes. A non-holdable cursor
@@ -226,7 +245,7 @@ struct Due {
 /// Recomputes one KB, waiting for the base's `typed_materialize` lock as long as another run holds it.
 ///
 /// No job takes this path any more (RC-051): a job waiting here held its worker slot and a connection behind a full recompute, once for
-/// eight hours. Jobs call [`materialize_or_queue`] or [`try_materialize`]; the tests that need a recompute to happen now call this.
+/// eight hours. Workers call [`try_materialize_batch`]. This synchronous entry point is also the reference used by equivalence tests.
 pub async fn materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Outcome> {
     // A worker and a human review can recompute the same base concurrently.
     // Serialize before reading due statements, and use this connection for the
@@ -259,14 +278,9 @@ async fn reconcile_written(
     Ok(outcome)
 }
 
-/// The entry point inside a task (0051): **try the lock, do not wait.** If it gets `typed_materialize`, it runs the full recomputation
-/// on this connection and commits; if it cannot get the lock, it rolls back and returns `None`, and the caller marks it `Deferred` to come back later.
-///
-/// Why not wait for the lock as `materialize` does: waiting for the lock holds a connection from the pool, so several decisions clicked in a row each
-/// queue a job holding a connection, and the pool empties (0051 §Alternatives). Nor is it like the old
-/// human entry point with its 2-second wait budget: a job has nobody in front of a screen, so a timeout merely pushes the same recomputation
-/// to the next retry; it is better not to wait at all. A human's single click commits only the decision and this job (same transaction,
-/// `phrase_bindings::decide_with_delivery`); what the screen waits on is an event, not a lock.
+/// Synchronous compatibility entry point. Returns `None` if another transaction owns the
+/// base lock. Worker dispatch uses [`try_materialize_batch`] so a whole-base pass does not
+/// occupy a slot or transaction.
 pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
     let mut tx = pool.begin().await?;
     let acquired: bool = sqlx::query_scalar(
@@ -351,17 +365,34 @@ pub(crate) async fn copy_rest(
     }
 }
 
-async fn materialize_in_tx(
+async fn execute_cleanup(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     kb_id: Uuid,
-) -> AppResult<(Outcome, Vec<Uuid>)> {
-    // The statements that scan the whole base (steps 0 to 3, the implication scans and the
-    // attestation sync) are not cached: a cached statement switches to a generic plan after a few
-    // runs, and a generic plan cannot see how many rows `kb_id = $1` selects. The source cleanup's
-    // generic plan ran for hours on a production base where the plan for its own id takes two
-    // seconds (#1298). The per-row statements in the loops stay cached.
-    // The rows written this round (newly created and merged) are reconciled after commit
-    let mut written: Vec<Uuid> = Vec::new();
+    only: Option<&[Uuid]>,
+    sql: &str,
+) -> AppResult<u64> {
+    let mut query = sqlx::query(sql).persistent(false).bind(kb_id);
+    if let Some(ids) = only {
+        query = query.bind(ids);
+    }
+    Ok(query.execute(&mut **tx).await?.rows_affected())
+}
+
+async fn cleanup(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    only: Option<&[Uuid]>,
+) -> AppResult<u64> {
+    let rows = if only.is_some() {
+        "AND t.id = ANY($2)"
+    } else {
+        ""
+    };
+    let implied_rows = if only.is_some() {
+        "AND i.fact_id = ANY($2)"
+    } else {
+        ""
+    };
     // 0. A materialized state row whose start equals its end (copied as-is before #966 wrote a moment) holds at no moment: void it; its statement
     //    is recomputed in step 3 with the reading the binding gives — "joined that day" and "since that day" settle again into a span starting that day.
     //    Only copies are recognized: it has a source statement whose two ends are exactly this moment (typed rows check typed_fact_sources; implied rows
@@ -370,10 +401,14 @@ async fn materialize_in_tx(
     //    the invariant blocks new ones from now on, and humans fix the old ones by hand. It runs before step 1: until the binding gives the reading, a statement at that moment does not count as a source, and step 1 would delete this link first.
     //    Only computed rows are touched (from_statement_id or
     //    implied, the same guard as step 2): a row a human wrote that absorbed a statement also has source links, but it is not computed
-    let emptied = sqlx::query(
-        "UPDATE facts t
+    let emptied = execute_cleanup(
+        tx,
+        kb_id,
+        only,
+        &format!(
+            "UPDATE facts t
             SET invalidated_at = now()
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+          WHERE t.kb_id = $1 {rows} AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND t.valid_from IS NOT NULL AND t.valid_to = t.valid_from
             AND (t.from_statement_id IS NOT NULL OR t.implied)
             AND EXISTS (SELECT 1 FROM relation_types r
@@ -384,26 +419,19 @@ async fn materialize_in_tx(
                                           WHERE ts.fact_id = t.id)
                              OR s.id IN (SELECT i.statement_id FROM implied_fact_sources i
                                           WHERE i.fact_id = t.id)))",
+        ),
     )
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
+    .await?;
 
     // 1. Delete sources that no longer hold: the statement is dead, the row is dead, the signature no longer binds, the attribute or direction changed, or the statement now carries a mood
-    sqlx::query(&source_cleanup_sql())
-        .persistent(false)
-        .bind(kb_id)
-        .execute(&mut **tx)
-        .await?;
+    execute_cleanup(tx, kb_id, only, &source_cleanup_for(rows)).await?;
 
     // 1b. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word:
     //     delete the source; same rule as 1, only the source table is different (implied_fact_sources)
-    sqlx::query(&format!(
+    execute_cleanup(tx,kb_id,only,&format!(
         "DELETE FROM implied_fact_sources i
           USING implication_rules r
-          WHERE i.rule_id = r.id AND r.kb_id = $1
+          WHERE i.rule_id = r.id AND r.kb_id = $1 {implied_rows}
             AND (r.status <> 'approved'
                  OR (i.statement_id IS NOT NULL AND NOT EXISTS (
                         SELECT 1 FROM facts s
@@ -418,27 +446,38 @@ async fn materialize_in_tx(
         RULE_MATCH = crate::implication_rules::RULE_MATCH,
         KIND = kind_word_sql("e.specific_type"),
     ))
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
     .await?;
 
     // 2. Void typed rows whose sources are all gone: only computed rows are touched (those with from_statement_id, or rule-derived); human-written rows are left alone
-    let retired = sqlx::query(
-        "UPDATE facts t
+    let retired = execute_cleanup(
+        tx,
+        kb_id,
+        only,
+        &format!(
+            "UPDATE facts t
             SET invalidated_at = now()
-          WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+          WHERE t.kb_id = $1 {rows} AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND (t.from_statement_id IS NOT NULL OR t.implied)
             AND NOT EXISTS (SELECT 1 FROM typed_fact_sources src WHERE src.fact_id = t.id)
             AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)",
+        ),
     )
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    let retired = retired + emptied;
+    .await?;
+    Ok(retired + emptied)
+}
 
+async fn materialize_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+) -> AppResult<(Outcome, Vec<Uuid>)> {
+    // The statements that scan the whole base (steps 0 to 3, the implication scans and the
+    // attestation sync) are not cached: a cached statement switches to a generic plan after a few
+    // runs, and a generic plan cannot see how many rows `kb_id = $1` selects. The source cleanup's
+    // generic plan ran for hours on a production base where the plan for its own id takes two
+    // seconds (#1298). The per-row statements in the loops stay cached.
+    // The rows written this round (newly created and merged) are reconciled after commit
+    let mut written: Vec<Uuid> = Vec::new();
+    let retired = cleanup(tx, kb_id, None).await?;
     // 3. (statement, binding) pairs that should exist but do not: the statement is alive, the signature is bound, no mood, and no live row yet has it as a source
     //    with the same predicate. reverse only makes sense for a relation between two things (a literal cannot be a subject)
     sqlx::query(&format!(
@@ -451,126 +490,14 @@ async fn materialize_in_tx(
     .await?;
     let mut due = CandidateRows::<Due>::new(vec!["FETCH FORWARD 256 FROM utopia_due"]);
 
-    let (mut added, mut merged) = (0u64, 0u64);
+    let mut outcome = Outcome {
+        retired,
+        ..Outcome::default()
+    };
     // Bound values that cannot be read under their datatype: (statement, attribute, the original word), recorded as discarded rows at the end
     let mut unreadable = UnreadableRows::default();
     while let Some(d) = due.next(tx).await? {
-        let reverse = d.direction == "reverse";
-        // A moment statement under a state attribute is read as the binding says (#966, 0053 revision 2026-10-22): a start is written as from that moment
-        // on, an end as up to that moment (through the `insert_fact_on` "ended on some day" path, closing the open span),
-        // and if neither or nothing is said, the attribute is read as the span named by that date, and a relation writes nothing (see `span_of`)
-        let Some(validity) = span_of(
-            d.kind == "attribute",
-            d.temporal.as_deref() == Some("state"),
-            d.marks.as_deref(),
-            d.valid_from,
-            d.valid_from_precision.as_deref(),
-            d.valid_from_grade.as_deref(),
-            d.valid_to,
-            d.valid_to_precision.as_deref(),
-            d.attested_from,
-        ) else {
-            continue;
-        };
-        // A text attribute bound to a statement whose object is an entity: the object's name is the value (0044 revision 2026-10-22)
-        let named_value = (d.kind == "attribute")
-            .then(|| {
-                d.object_name
-                    .as_deref()
-                    .map(|n| serde_json::json!({ "value": n }))
-            })
-            .flatten();
-        let object_value = named_value.as_ref().or(d.object_value.as_ref());
-        let object_id = if d.kind == "attribute" {
-            None
-        } else {
-            d.object_id
-        };
-        let (fact, new) = match (reverse, object_id, object_value) {
-            (true, Some(object), _) => {
-                insert_fact_on(
-                    tx,
-                    kb_id,
-                    object,
-                    Some(d.property),
-                    FactObject::Entity(d.subject_id),
-                    validity,
-                    d.confidence,
-                )
-                .await?
-            }
-            (false, Some(object), _) => {
-                insert_fact_on(
-                    tx,
-                    kb_id,
-                    d.subject_id,
-                    Some(d.property),
-                    FactObject::Entity(object),
-                    validity,
-                    d.confidence,
-                )
-                .await?
-            }
-            (false, None, Some(value)) => {
-                // A value that cannot be read as the attribute's datatype: the statement stays in the open graph and this pair is not written — but a row must be recorded
-                // (`attr_datatype`); before, nothing was said, and a number missing from the graph went unexplained
-                let Some(value) = attribute_value(value, d.datatype.as_deref(), d.unit.as_deref())
-                else {
-                    unreadable.push(tx, d.statement, d.property, value).await?;
-                    continue;
-                };
-                insert_fact_on(
-                    tx,
-                    kb_id,
-                    d.subject_id,
-                    Some(d.property),
-                    FactObject::Value(&value),
-                    validity,
-                    d.confidence,
-                )
-                .await?
-            }
-            _ => continue,
-        };
-        written.push(fact);
-        if new {
-            added += 1;
-            sqlx::query("UPDATE facts SET from_statement_id = $2 WHERE id = $1 AND from_statement_id IS NULL")
-                .bind(fact)
-                .bind(d.statement)
-                .execute(&mut **tx)
-                .await?;
-            // A new row replaces a bare row (time refinement, on the supersedes chain): the replaced row's sources move along with it,
-            // so this round converges, instead of waiting for the next round to delete the old sources as "no longer holding" and re-add them
-            sqlx::query(
-                "INSERT INTO typed_fact_sources (fact_id, statement_id)
-                 SELECT $1, src.statement_id
-                   FROM facts n JOIN typed_fact_sources src ON src.fact_id = n.supersedes
-                  WHERE n.id = $1
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(fact)
-            .execute(&mut **tx)
-            .await?;
-            sqlx::query(
-                "DELETE FROM typed_fact_sources src
-                  USING facts n
-                  WHERE n.id = $1 AND src.fact_id = n.supersedes",
-            )
-            .bind(fact)
-            .execute(&mut **tx)
-            .await?;
-        } else {
-            merged += 1;
-        }
-        sqlx::query(
-            "INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(fact)
-        .bind(d.statement)
-        .execute(&mut **tx)
-        .await?;
+        apply_due(tx, kb_id, d, &mut outcome, &mut written, &mut unreadable).await?;
     }
     sqlx::query("CLOSE utopia_due").execute(&mut **tx).await?;
     // 3a. Computed implied rows from approved rules (piece 5 of decision 3 of 0044). Readings only check the cache: this round does not compute those missing from the cache;
@@ -586,18 +513,137 @@ async fn materialize_in_tx(
     //     Runs after 3a: rule-derived rows are written this way too.
     //     Existing rows whose witness moved, together with newly written rows, are reconciled after commit: the witness is the moment the timeline uses for ordering.
     written.extend(sync_typed_attestation(&mut **tx, kb_id, None).await?);
-    Ok((
-        Outcome {
-            retired,
-            added,
-            merged,
-            implied,
-            corrected: 0,
-            conflicts: 0,
-            provenance: ProvenanceCopy::Done,
-        },
-        written,
-    ))
+    outcome.implied = implied;
+    Ok((outcome, written))
+}
+
+async fn apply_due(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    d: Due,
+    outcome: &mut Outcome,
+    written: &mut Vec<Uuid>,
+    unreadable: &mut UnreadableRows,
+) -> AppResult<()> {
+    let reverse = d.direction == "reverse";
+    // A moment statement under a state attribute is read as the binding says (#966, 0053 revision 2026-10-22): a start is written as from that moment
+    // on, an end as up to that moment (through the `insert_fact_on` "ended on some day" path, closing the open span),
+    // and if neither or nothing is said, the attribute is read as the span named by that date, and a relation writes nothing (see `span_of`)
+    let Some(validity) = span_of(
+        d.kind == "attribute",
+        d.temporal.as_deref() == Some("state"),
+        d.marks.as_deref(),
+        d.valid_from,
+        d.valid_from_precision.as_deref(),
+        d.valid_from_grade.as_deref(),
+        d.valid_to,
+        d.valid_to_precision.as_deref(),
+        d.attested_from,
+    ) else {
+        return Ok(());
+    };
+    // A text attribute bound to a statement whose object is an entity: the object's name is the value (0044 revision 2026-10-22)
+    let named_value = (d.kind == "attribute")
+        .then(|| {
+            d.object_name
+                .as_deref()
+                .map(|n| serde_json::json!({ "value": n }))
+        })
+        .flatten();
+    let object_value = named_value.as_ref().or(d.object_value.as_ref());
+    let object_id = if d.kind == "attribute" {
+        None
+    } else {
+        d.object_id
+    };
+    let (fact, new) = match (reverse, object_id, object_value) {
+        (true, Some(object), _) => {
+            insert_fact_on(
+                tx,
+                kb_id,
+                object,
+                Some(d.property),
+                FactObject::Entity(d.subject_id),
+                validity,
+                d.confidence,
+            )
+            .await?
+        }
+        (false, Some(object), _) => {
+            insert_fact_on(
+                tx,
+                kb_id,
+                d.subject_id,
+                Some(d.property),
+                FactObject::Entity(object),
+                validity,
+                d.confidence,
+            )
+            .await?
+        }
+        (false, None, Some(value)) => {
+            // A value that cannot be read as the attribute's datatype: the statement stays in the open graph and this pair is not written — but a row must be recorded
+            // (`attr_datatype`); before, nothing was said, and a number missing from the graph went unexplained
+            let Some(value) = attribute_value(value, d.datatype.as_deref(), d.unit.as_deref())
+            else {
+                unreadable.push(tx, d.statement, d.property, value).await?;
+                return Ok(());
+            };
+            insert_fact_on(
+                tx,
+                kb_id,
+                d.subject_id,
+                Some(d.property),
+                FactObject::Value(&value),
+                validity,
+                d.confidence,
+            )
+            .await?
+        }
+        _ => return Ok(()),
+    };
+    written.push(fact);
+    if new {
+        outcome.added += 1;
+        sqlx::query(
+            "UPDATE facts SET from_statement_id = $2 WHERE id = $1 AND from_statement_id IS NULL",
+        )
+        .bind(fact)
+        .bind(d.statement)
+        .execute(&mut **tx)
+        .await?;
+        // A new row replaces a bare row (time refinement, on the supersedes chain): the replaced row's sources move along with it,
+        // so this round converges, instead of waiting for the next round to delete the old sources as "no longer holding" and re-add them
+        sqlx::query(
+            "INSERT INTO typed_fact_sources (fact_id, statement_id)
+                 SELECT $1, src.statement_id
+                   FROM facts n JOIN typed_fact_sources src ON src.fact_id = n.supersedes
+                  WHERE n.id = $1
+                 ON CONFLICT DO NOTHING",
+        )
+        .bind(fact)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM typed_fact_sources src
+                  USING facts n
+                  WHERE n.id = $1 AND src.fact_id = n.supersedes",
+        )
+        .bind(fact)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        outcome.merged += 1;
+    }
+    sqlx::query(
+        "INSERT INTO typed_fact_sources (fact_id, statement_id) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+    )
+    .bind(fact)
+    .bind(d.statement)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// How many live typed rows one batch of [`copy_provenance`] covers, in the walk and after it
@@ -1329,16 +1375,11 @@ struct Implied {
     unit: Option<String>,
 }
 
-async fn imply_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    kb_id: Uuid,
-    written: &mut Vec<Uuid>,
-    unreadable: &mut UnreadableRows,
-) -> AppResult<u64> {
-    // Phrase rules: live statements without mood under the signature; the object is the reading's answer (the entity or value from the cache),
-    // with no reading, it is the statement's object. Those that already have a live implied row with this statement as the source are not computed again
-    sqlx::query(&format!(
-        "DECLARE utopia_by_statement NO SCROLL CURSOR FOR SELECT r.id AS rule, s.id AS statement, NULL::uuid AS entity,
+// Phrase rules: live statements without mood under the signature; the object is the reading's answer (the entity or value from the cache),
+// with no reading, it is the statement's object. Those that already have a live implied row with this statement as the source are not computed again
+fn implied_statement_sql(scope: &str, limit: &str) -> String {
+    format!(
+        "SELECT r.id AS rule, s.id AS statement, NULL::uuid AS entity,
                 s.subject_id, r.conclude_property_id AS property,
                 CASE WHEN r.reading IS NULL THEN s.object_id ELSE pr.entity_id END AS object_id,
                 CASE WHEN r.reading IS NULL THEN s.object_value ELSE pr.value END AS object_value,
@@ -1351,7 +1392,7 @@ async fn imply_in_tx(
       LEFT JOIN entities oe ON oe.id = s.object_id
       LEFT JOIN phrase_readings pr ON r.reading IS NOT NULL AND pr.kb_id = r.kb_id
                                    AND pr.reading = r.reading AND pr.phrase = {TEXT}
-          WHERE r.kb_id = $1 AND r.status = 'approved' AND r.trigger = 'phrase'
+          WHERE r.kb_id = $1 {scope} AND r.status = 'approved' AND r.trigger = 'phrase'
             AND {RULE_MATCH}
             AND {NO_MOOD}
             AND (r.reading IS NULL OR pr.entity_id IS NOT NULL OR pr.value IS NOT NULL)
@@ -1360,18 +1401,17 @@ async fn imply_in_tx(
                                AND ea.status = 'applied' AND ea.action IN ('retract', 'revise'))
             AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i JOIN facts t ON t.id = i.fact_id
                              WHERE i.rule_id = r.id AND i.statement_id = s.id AND t.invalidated_at IS NULL)
-          ORDER BY s.id",
+          ORDER BY s.id, r.id {limit}",
         TEXT = crate::implication_rules::object_text_sql(),
         RULE_MATCH = crate::implication_rules::RULE_MATCH,
         NO_MOOD = no_mood_spoken(),
-    ))
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
-    // Category-word rules: live entities carrying this category word; the object must come from a reading (the category word itself has no object)
-    sqlx::query(&format!(
-        "DECLARE utopia_by_entity NO SCROLL CURSOR FOR SELECT r.id AS rule, NULL::uuid AS statement, e.id AS entity,
+    )
+}
+
+// Category-word rules: live entities carrying this category word; the object must come from a reading (the category word itself has no object)
+fn implied_entity_sql(scope: &str, limit: &str) -> String {
+    format!(
+        "SELECT r.id AS rule, NULL::uuid AS statement, e.id AS entity,
                 e.id AS subject_id, r.conclude_property_id AS property,
                 pr.entity_id AS object_id, pr.value AS object_value,
                 NULL::timestamptz AS valid_from, NULL::text AS valid_from_precision, NULL::text AS valid_from_grade,
@@ -1381,89 +1421,117 @@ async fn imply_in_tx(
            JOIN relation_types rt ON rt.id = r.conclude_property_id
            JOIN entities e ON e.kb_id = r.kb_id AND e.merged_into IS NULL AND {KIND} = r.phrase
            JOIN phrase_readings pr ON pr.kb_id = r.kb_id AND pr.reading = r.reading AND pr.phrase = r.phrase
-          WHERE r.kb_id = $1 AND r.status = 'approved' AND r.trigger = 'kind_word' AND r.reading IS NOT NULL
+          WHERE r.kb_id = $1 {scope} AND r.status = 'approved' AND r.trigger = 'kind_word' AND r.reading IS NOT NULL
             AND (pr.entity_id IS NOT NULL OR pr.value IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i JOIN facts t ON t.id = i.fact_id
                              WHERE i.rule_id = r.id AND i.entity_id = e.id AND t.invalidated_at IS NULL)
-          ORDER BY e.id",
+          ORDER BY e.id, r.id {limit}",
         KIND = kind_word_sql("e.specific_type"),
+    )
+}
+
+async fn apply_implied(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    d: Implied,
+    written: &mut Vec<Uuid>,
+    unreadable: &mut UnreadableRows,
+) -> AppResult<u64> {
+    // Rules have no marks (#966): when a moment statement implies a state attribute, the conclusion for an attribute is read as a span named by that date,
+    // and a relation's is not an implied row (0053 revision 2026-10-22, same as materialization)
+    let Some(validity) = span_of(
+        d.kind == "attribute",
+        d.temporal == "state",
+        None,
+        d.valid_from,
+        d.valid_from_precision.as_deref(),
+        d.valid_from_grade.as_deref(),
+        d.valid_to,
+        d.valid_to_precision.as_deref(),
+        d.attested_from,
+    ) else {
+        return Ok(0);
+    };
+    let value;
+    let object = match (d.object_id, &d.object_value) {
+        (Some(o), _) => FactObject::Entity(o),
+        (None, Some(v)) => {
+            let Some(read) = attribute_value(v, d.datatype.as_deref(), d.unit.as_deref()) else {
+                // The source of a category-word rule is an entity, so there is no document to record; a phrase rule records it on the statement that triggered it
+                if let Some(statement) = d.statement {
+                    unreadable.push(tx, statement, d.property, v).await?;
+                }
+                return Ok(0);
+            };
+            value = read;
+            FactObject::Value(&value)
+        }
+        _ => return Ok(0),
+    };
+    // An entity does not imply itself: reading "Virginia" as "United States" is right, while reading "France" as "France"
+    // is a self-loop
+    if matches!(object, FactObject::Entity(o) if o == d.subject_id) {
+        return Ok(0);
+    }
+    let (fact, new) = insert_fact_on(
+        tx,
+        kb_id,
+        d.subject_id,
+        Some(d.property),
+        object,
+        validity,
+        d.confidence,
+    )
+    .await?;
+    written.push(fact);
+    if new {
+        sqlx::query("UPDATE facts SET implied = TRUE WHERE id = $1")
+            .bind(fact)
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(fact)
+    .bind(d.rule)
+    .bind(d.statement)
+    .bind(d.entity)
+    .execute(&mut **tx)
+    .await?;
+    Ok(u64::from(new))
+}
+
+async fn imply_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    written: &mut Vec<Uuid>,
+    unreadable: &mut UnreadableRows,
+) -> AppResult<u64> {
+    sqlx::query(&format!(
+        "DECLARE utopia_by_statement NO SCROLL CURSOR FOR {}",
+        implied_statement_sql("", "")
     ))
     .persistent(false)
     .bind(kb_id)
     .execute(&mut **tx)
     .await?;
-
+    sqlx::query(&format!(
+        "DECLARE utopia_by_entity NO SCROLL CURSOR FOR {}",
+        implied_entity_sql("", "")
+    ))
+    .persistent(false)
+    .bind(kb_id)
+    .execute(&mut **tx)
+    .await?;
     let mut implied = 0u64;
     let mut candidates = CandidateRows::<Implied>::new(vec![
         "FETCH FORWARD 256 FROM utopia_by_statement",
         "FETCH FORWARD 256 FROM utopia_by_entity",
     ]);
     while let Some(d) = candidates.next(tx).await? {
-        // Rules have no marks (#966): when a moment statement implies a state attribute, the conclusion for an attribute is read as a span named by that date,
-        // and a relation's is not an implied row (0053 revision 2026-10-22, same as materialization)
-        let Some(validity) = span_of(
-            d.kind == "attribute",
-            d.temporal == "state",
-            None,
-            d.valid_from,
-            d.valid_from_precision.as_deref(),
-            d.valid_from_grade.as_deref(),
-            d.valid_to,
-            d.valid_to_precision.as_deref(),
-            d.attested_from,
-        ) else {
-            continue;
-        };
-        let value;
-        let object = match (d.object_id, &d.object_value) {
-            (Some(o), _) => FactObject::Entity(o),
-            (None, Some(v)) => {
-                let Some(read) = attribute_value(v, d.datatype.as_deref(), d.unit.as_deref())
-                else {
-                    // The source of a category-word rule is an entity, so there is no document to record; a phrase rule records it on the statement that triggered it
-                    if let Some(statement) = d.statement {
-                        unreadable.push(tx, statement, d.property, v).await?;
-                    }
-                    continue;
-                };
-                value = read;
-                FactObject::Value(&value)
-            }
-            _ => continue,
-        };
-        // An entity does not imply itself: reading "Virginia" as "United States" is right, while reading "France" as "France"
-        // is a self-loop
-        if matches!(object, FactObject::Entity(o) if o == d.subject_id) {
-            continue;
-        }
-        let (fact, new) = insert_fact_on(
-            tx,
-            kb_id,
-            d.subject_id,
-            Some(d.property),
-            object,
-            validity,
-            d.confidence,
-        )
-        .await?;
-        written.push(fact);
-        if new {
-            implied += 1;
-            sqlx::query("UPDATE facts SET implied = TRUE WHERE id = $1")
-                .bind(fact)
-                .execute(&mut **tx)
-                .await?;
-        }
-        sqlx::query(
-            "INSERT INTO implied_fact_sources (fact_id, rule_id, statement_id, entity_id)
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(fact)
-        .bind(d.rule)
-        .bind(d.statement)
-        .bind(d.entity)
-        .execute(&mut **tx)
-        .await?;
+        implied += apply_implied(tx, kb_id, d, written, unreadable).await?;
     }
     sqlx::query("CLOSE utopia_by_statement")
         .execute(&mut **tx)
@@ -1554,6 +1622,17 @@ fn raw_text(raw: &Value) -> String {
 
 /// Stage invalid values a page at a time. The user-facing sample is limited to 200
 /// characters, and the final reduction keeps the earliest statement per document and detail.
+const UNREADABLE_CANDIDATES: &str = "WITH candidates AS (
+                    SELECT fe.document_id, left(rt.key, 120) AS detail, x.statement,
+                           left(se.canonical_name || ' → ' || x.raw, 200) AS example
+                      FROM pg_temp.utopia_unreadable x
+                      JOIN relation_types rt ON rt.id=x.property AND rt.kb_id=$1
+                      JOIN facts s ON s.id=x.statement
+                      JOIN entities se ON se.id=s.subject_id
+                      JOIN LATERAL (SELECT e.document_id FROM fact_evidence e
+                                     WHERE e.fact_id=x.statement AND e.document_id IS NOT NULL
+                                     ORDER BY e.quote_start NULLS LAST LIMIT 1) fe ON true)";
+
 #[derive(Default)]
 struct UnreadableRows {
     staged: bool,
@@ -1607,22 +1686,13 @@ impl UnreadableRows {
         let reason = crate::extraction_drops::reason::ATTR_DATATYPE;
         crate::extraction_drops::replace_reason_tx(tx, kb_id, reason, &[]).await?;
         if self.staged {
-            sqlx::query(
-                "WITH candidates AS (
-                    SELECT fe.document_id, left(rt.key, 120) AS detail, x.statement,
-                           left(se.canonical_name || ' → ' || x.raw, 200) AS example
-                      FROM pg_temp.utopia_unreadable x
-                      JOIN relation_types rt ON rt.id=x.property AND rt.kb_id=$1
-                      JOIN facts s ON s.id=x.statement
-                      JOIN entities se ON se.id=s.subject_id
-                      JOIN LATERAL (SELECT e.document_id FROM fact_evidence e
-                                     WHERE e.fact_id=x.statement AND e.document_id IS NOT NULL
-                                     ORDER BY e.quote_start NULLS LAST LIMIT 1) fe ON true)
+            sqlx::query(&format!(
+                "{UNREADABLE_CANDIDATES}
                  INSERT INTO extraction_drops (kb_id, document_id, reason, detail, example, count)
                  SELECT DISTINCT ON (document_id, detail) $1, document_id, $2, detail, example,
                         count(*) OVER (PARTITION BY document_id, detail)
-                   FROM candidates ORDER BY document_id, detail, statement",
-            )
+                   FROM candidates ORDER BY document_id, detail, statement"
+            ))
             .persistent(false)
             .bind(kb_id)
             .bind(reason)
@@ -1687,14 +1757,37 @@ pub async fn count(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
 /// Normalized wording joins that the planner cannot estimate the row count for, so for each binding it rereads all entities:
 /// in a test, 300k entities read 9 million rows; in production 85–93 seconds. The condition and the result rows are unchanged.
 fn due_sql() -> String {
-    format!(
-        "WITH bound AS MATERIALIZED (
+    due_sql_for(false)
+}
+
+fn due_sql_for(page: bool) -> String {
+    // A worker already has a short, indexed set of source IDs. Look up their signatures
+    // directly instead of materializing every binding (including votes and examples) per page.
+    let norm = kind_word_sql("s.phrase");
+    let (sources, binding) = if page {
+        (
+            format!(
+                "WITH stmts AS MATERIALIZED (
+            SELECT s.*, {norm} AS norm FROM facts s WHERE s.kb_id=$1 AND s.id=ANY($2)
+              AND s.layer='open' AND s.invalidated_at IS NULL)"
+            ),
+            "phrase_bindings b ON b.kb_id=$1 AND b.status='bound' AND b.phrase=s.norm",
+        )
+    } else {
+        (
+            format!(
+                "WITH bound AS MATERIALIZED (
              SELECT b.* FROM phrase_bindings b WHERE b.kb_id = $1 AND b.status = 'bound'),
          stmts AS MATERIALIZED (
-             SELECT s.*, {NORM} AS norm
-               FROM facts s
+             SELECT s.*, {norm} AS norm FROM facts s
               WHERE s.kb_id = $1 AND s.layer = 'open' AND s.invalidated_at IS NULL
-                AND {NORM} IN (SELECT phrase FROM bound))
+                AND {norm} IN (SELECT phrase FROM bound))"
+            ),
+            "bound b ON b.phrase = s.norm",
+        )
+    };
+    format!(
+        "{sources}
          SELECT s.id AS statement, b.relation_type_id AS property, b.direction,
                 s.subject_id, s.object_id, oe.canonical_name AS object_name, s.object_value,
                 s.valid_from, s.valid_from_precision, s.valid_from_grade,
@@ -1702,7 +1795,7 @@ fn due_sql() -> String {
                 s.attested_from, s.confidence, b.marks,
                 rt.temporal, rt.kind, {SHAPE}
            FROM stmts s
-           JOIN bound b ON b.phrase = s.norm
+           JOIN {binding}
            JOIN entities se ON se.id = s.subject_id
       LEFT JOIN entities oe ON oe.id = s.object_id
            JOIN relation_types rt ON rt.id = b.relation_type_id
@@ -1719,7 +1812,6 @@ fn due_sql() -> String {
                              WHERE src.statement_id = s.id AND t.invalidated_at IS NULL
                                AND t.predicate_id = b.relation_type_id)
           ORDER BY s.id",
-        NORM = kind_word_sql("s.phrase"),
         NO_MOOD = no_mood_spoken(),
     )
 }
@@ -1727,12 +1819,17 @@ fn due_sql() -> String {
 /// The statement for step 1: sources that still hold are computed once (a CTE), then the rest are deleted by an anti-join.
 /// When written as a correlated NOT EXISTS, the planner estimated the binding match as one row and rescanned for each source:
 /// on a KB with 690k sources it ran for twelve hours; written this way it takes two minutes. The condition and the deleted rows are unchanged.
+#[cfg(test)]
 fn source_cleanup_sql() -> String {
+    source_cleanup_for("")
+}
+
+fn source_cleanup_for(rows: &str) -> String {
     format!(
         "WITH holding AS MATERIALIZED (
              SELECT src.fact_id, src.statement_id
                FROM typed_fact_sources src
-               JOIN facts t ON t.id = src.fact_id AND t.kb_id = $1 AND t.invalidated_at IS NULL
+               JOIN facts t ON t.id = src.fact_id AND t.kb_id = $1 {rows} AND t.invalidated_at IS NULL
                JOIN facts s ON s.id = src.statement_id AND s.kb_id = $1
                            AND s.invalidated_at IS NULL
                JOIN entities se ON se.id = s.subject_id
@@ -1745,7 +1842,7 @@ fn source_cleanup_sql() -> String {
                 AND {NO_MOOD})
          DELETE FROM typed_fact_sources src
           USING facts t
-          WHERE src.fact_id = t.id AND t.kb_id = $1
+          WHERE src.fact_id = t.id AND t.kb_id = $1 {rows}
             AND NOT EXISTS (SELECT 1 FROM holding h
                              WHERE h.fact_id = src.fact_id
                                AND h.statement_id = src.statement_id)",

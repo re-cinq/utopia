@@ -715,9 +715,8 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
         }
         // Time mentions are parsed per document (0045): queue one after each extraction; re-queuing it means re-parsing
         // Category words bind to classes (first slice of 0044 alignment): a library-level task, queued once per extracted document; re-queued when the ontology changes
-        // The recomputation queued together with a short-phrase signature the person decided, in the same transaction as the decision (0051). Try-lock without waiting: if it cannot get the lock it
-        // parks as `Deferred` and retries in ten seconds, so the pool is not held by a connection queuing for someone else; if it gets it, it is one complete run
-        // recomputes by binding, reading the current binding rather than the payload at decision time
+        // A claimed graph job commits one page, then returns its slot to the queue. Decisions
+        // that arrive after a scan starts have a separate job and read current bindings.
         utopia_store::phrase_bindings::MATERIALIZE_KIND => {
             let kb_id: Uuid = job
                 .payload
@@ -727,44 +726,29 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                 .ok_or_else(|| anyhow::anyhow!("payload is missing kb_id"))?;
             // A copy-only continuation: the copy for the base without a recompute (RC-045)
             if utopia_store::materialize::is_provenance_only(&job.payload) {
-                let copy = utopia_store::materialize::copy_provenance_job(&st.pool, kb_id).await;
+                let first = job
+                    .payload
+                    .get(utopia_store::materialize::PROVENANCE_FIRST_BATCH)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                let copy = if first {
+                    utopia_store::materialize::copy_provenance_first_batch_job(&st.pool, kb_id)
+                        .await
+                } else {
+                    utopia_store::materialize::copy_provenance_job(&st.pool, kb_id).await
+                };
                 return provenance_follow_up(&st.pool, kb_id, copy).await;
             }
-            match utopia_store::materialize::try_materialize(&st.pool, kb_id).await? {
-                Some(typed) => {
-                    if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
-                        let _ = utopia_store::audit::record(
-                            &st.pool,
-                            Some(kb_id),
-                            Uuid::nil(),
-                            "alignment.materialized",
-                            "knowledge_base",
-                            Some(kb_id),
-                            serde_json::json!({
-                                "job_id": job.id,
-                                "added": typed.added,
-                                "merged": typed.merged,
-                                "retired": typed.retired,
-                            }),
-                        )
-                        .await;
-                        st.emit_graph(kb_id);
-                    }
-                    // Only new rows warrant a look from the correction agent; a recompute with no new rows is not queued
-                    if typed.added > 0 {
-                        utopia_store::jobs::enqueue_unless_queued(
-                            &st.pool,
-                            utopia_store::errata::JOB_KIND,
-                            serde_json::json!({ "kb_id": kb_id }),
-                        )
-                        .await?;
-                    }
-                    // The queue card shows status by binding; only once the recompute is done is this decision "landed"
-                    st.emit_review(kb_id);
-                    // The recompute committed and was reported above; what the copy for the rest of the base left decides what follows (RC-019, RC-045)
-                    provenance_follow_up(&st.pool, kb_id, typed.provenance).await
+            use utopia_store::materialize::BatchOutcome;
+            match utopia_store::materialize::try_materialize_batch(&st.pool, kb_id, job.id).await? {
+                BatchOutcome::Done(typed) => report_materialization(st, job, kb_id, typed).await,
+                BatchOutcome::More => {
+                    Err(utopia_store::jobs::MaterializationYield::PageCommitted.into())
                 }
-                None => Err(anyhow::anyhow!("typed projection busy").context(
+                BatchOutcome::Waiting => {
+                    Err(utopia_store::jobs::MaterializationYield::WaitingForRun.into())
+                }
+                BatchOutcome::Busy => Err(anyhow::anyhow!("typed projection is busy").context(
                     utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
                 )),
             }
@@ -996,6 +980,57 @@ fn secret_key_file(data_dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
         path.display()
     );
     Ok(key)
+}
+
+// A crash can replay a completed checkpoint before the queue acknowledges the job. Guard its
+// audit and downstream work with the same claim, and publish them in a single transaction.
+async fn report_materialization(
+    st: &state::AppState,
+    job: &utopia_store::jobs::Job,
+    kb_id: Uuid,
+    typed: utopia_store::materialize::Outcome,
+) -> anyhow::Result<()> {
+    let mut tx = st.pool.begin().await?;
+    let fresh = sqlx::query(
+        "UPDATE jobs SET payload=payload || jsonb_build_object('materialize_reported',true)
+          WHERE id=$1 AND status='running' AND locked_at=$2 AND NOT payload ? 'materialize_reported'",
+    ).bind(job.id).bind(job.locked_at).execute(&mut *tx).await?.rows_affected() == 1;
+    let changed = typed.added > 0 || typed.merged > 0 || typed.retired > 0 || typed.implied > 0;
+    if fresh {
+        if changed {
+            utopia_store::audit::record_on(
+                &mut tx, Some(kb_id), None, "alignment.materialized", "knowledge_base", Some(kb_id),
+                serde_json::json!({ "job_id": job.id, "added": typed.added, "merged": typed.merged, "retired": typed.retired, "implied": typed.implied }),
+            ).await?;
+        }
+        if typed.added > 0 {
+            utopia_store::jobs::enqueue_unless_queued_tx(
+                &mut tx,
+                utopia_store::errata::JOB_KIND,
+                serde_json::json!({ "kb_id": kb_id }),
+            )
+            .await?;
+        }
+        if utopia_store::materialize::continuation_needed(typed.provenance) {
+            utopia_store::jobs::enqueue_unless_queued_tx(
+                &mut tx,
+                utopia_store::phrase_bindings::MATERIALIZE_KIND,
+                serde_json::json!({ "kb_id": kb_id,
+                    utopia_store::materialize::PROVENANCE_ONLY: true,
+                    utopia_store::materialize::PROVENANCE_FIRST_BATCH: true,
+                    "materialization_job_id": job.id,
+                }),
+            )
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    // These are invalidations. Re-emitting them is safe if a worker restarted after commit.
+    if changed {
+        st.emit_graph(kb_id);
+    }
+    st.emit_review(kb_id);
+    Ok(())
 }
 
 /// What a `materialize_typed` job does once the copy for the rest of its base stopped: the

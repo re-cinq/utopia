@@ -904,3 +904,67 @@ async fn a_regular_claim_takes_the_kept_lane_first() -> anyhow::Result<()> {
     assert_eq!(labels, ["time", "model 1", "model 2", "intake 1"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_committed_page_yields_without_spending_an_attempt_or_absorbing_later_decisions(
+) -> anyhow::Result<()> {
+    let Some(pool) = isolated_queue(&[]).await? else {
+        return Ok(());
+    };
+    let kb = uuid::Uuid::now_v7();
+    let kind = crate::phrase_bindings::MATERIALIZE_KIND;
+    let fresh = serde_json::json!({"kb_id":kb});
+    super::enqueue(&pool, kind, fresh.clone()).await?;
+    let job = claim_one(&pool, ClaimFrom::Any, false).await?.unwrap().job;
+    // The store writes this marker in the same transaction as the first checkpoint.
+    sqlx::query("UPDATE jobs SET payload=payload || jsonb_build_object('materialize_continuation',true,'deferred_since',(now()-interval '2 hours')::text), last_error='previous lock wait' WHERE id=$1")
+        .bind(job.id).execute(&pool).await?;
+    let progress = anyhow::Error::from(super::MaterializationYield::PageCommitted);
+    assert_eq!(
+        super::outcome_label(
+            &job,
+            &Err(super::MaterializationYield::PageCommitted.into())
+        ),
+        "continued"
+    );
+    super::mark_failed(&pool, &job, &progress).await?;
+    let parked: (String,i32,bool,bool,bool) = sqlx::query_as("SELECT status,attempts,last_error IS NULL,NOT payload ? 'deferred_since',run_at>now() FROM jobs WHERE id=$1")
+        .bind(job.id).fetch_one(&pool).await?;
+    assert_eq!(parked, ("queued".into(), 0, true, true, true));
+    let fresh_id = super::enqueue_unless_queued(&pool, kind, fresh.clone())
+        .await?
+        .unwrap();
+    assert_ne!(fresh_id, job.id);
+    assert!(super::enqueue_unless_queued(&pool, kind, fresh)
+        .await?
+        .is_none());
+    let next = claim_one(&pool, ClaimFrom::Any, false).await?.unwrap().job;
+    assert_eq!(next.id, fresh_id);
+    sqlx::query("UPDATE jobs SET payload=payload || jsonb_build_object('deferred_since',(now()-interval '2 hours')::text) WHERE id=$1")
+        .bind(next.id).execute(&pool).await?;
+    super::mark_failed(
+        &pool,
+        &next,
+        &super::MaterializationYield::WaitingForRun.into(),
+    )
+    .await?;
+    let waiting: (String, i32, bool) = sqlx::query_as(
+        "SELECT status,attempts,run_at>now()+interval '8 seconds' FROM jobs WHERE id=$1",
+    )
+    .bind(next.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(waiting, ("queued".into(), 0, true));
+    // A replay of this page's write-back cannot requeue an already finished/stale claim.
+    sqlx::query("UPDATE jobs SET status='done' WHERE id=$1")
+        .bind(job.id)
+        .execute(&pool)
+        .await?;
+    super::mark_failed(&pool, &job, &progress).await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id=$1")
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(status, "done");
+    Ok(())
+}

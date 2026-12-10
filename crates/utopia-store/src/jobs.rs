@@ -812,10 +812,46 @@ fn deferred_retry_secs(retry_in: std::time::Duration) -> i64 {
     }
 }
 
-/// Telemetry label: the outcome the worker will write back, one of "ok" | "retry" | "failed".
+/// A graph job can yield without using up an attempt. A later binding decision must remain
+/// queued while an older scan owns the base, even if the older scan takes several hours.
+#[derive(Debug, Clone, Copy)]
+pub enum MaterializationYield {
+    PageCommitted,
+    WaitingForRun,
+}
+
+impl MaterializationYield {
+    fn retry_after_secs(self) -> i32 {
+        match self {
+            Self::PageCommitted => 1,
+            Self::WaitingForRun => 10,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PageCommitted => "continued",
+            Self::WaitingForRun => "retry",
+        }
+    }
+}
+
+impl std::fmt::Display for MaterializationYield {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PageCommitted => "materialization page committed",
+            Self::WaitingForRun => "materialization waits for the base's active run",
+        })
+    }
+}
+
+impl std::error::Error for MaterializationYield {}
+
+/// Telemetry label: the outcome the worker will write back, one of "ok" | "continued" | "retry" | "failed".
 pub fn outcome_label(job: &Job, result: &anyhow::Result<()>) -> &'static str {
     match JobOutcome::of(job, result) {
         JobOutcome::Done => "ok",
+        JobOutcome::YieldMaterialization(reason) => reason.label(),
         JobOutcome::Failed {
             backoff_secs: None,
             deferred_secs: None,
@@ -827,6 +863,7 @@ pub fn outcome_label(job: &Job, result: &anyhow::Result<()>) -> &'static str {
 
 enum JobOutcome {
     Done,
+    YieldMaterialization(MaterializationYield),
     Failed {
         error: String,
         backoff_secs: Option<i64>,
@@ -843,6 +880,11 @@ impl JobOutcome {
     }
 
     fn failed(job: &Job, err: &anyhow::Error) -> Self {
+        if job.kind == crate::phrase_bindings::MATERIALIZE_KIND {
+            if let Some(reason) = err.downcast_ref::<MaterializationYield>() {
+                return Self::YieldMaterialization(*reason);
+            }
+        }
         let terminal = utopia_core::is_terminal(err);
         // Terminal first; result write-back retries use the same classification and the full original error text.
         let deferred_secs = if terminal {
@@ -858,13 +900,27 @@ impl JobOutcome {
     }
 }
 
-/// Some(label) = the result of this write ("ok", "retry", "failed"); None = already finished or the claim went stale, nothing written. Either way, this write-back ends.
+/// Some(label) = the result of this write ("ok", "continued", "retry", "failed"); None = already finished or the claim went stale, nothing written. Either way, this write-back ends.
 async fn persist_outcome(
     pool: &PgPool,
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
 ) -> AppResult<Option<&'static str>> {
+    if let JobOutcome::YieldMaterialization(reason) = outcome {
+        let res = sqlx::query(
+            "UPDATE jobs SET status='queued', attempts=GREATEST(0,attempts-1), last_error=NULL,
+                    payload=payload-'deferred_since', run_at=$3::timestamptz+make_interval(secs => $4::float8), updated_at=now()
+              WHERE id=$1 AND status='running' AND locked_at=$2",
+        )
+        .bind(job.id)
+        .bind(job.locked_at)
+        .bind(completed_at)
+        .bind(f64::from(reason.retry_after_secs()))
+        .execute(pool)
+        .await?;
+        return Ok((res.rows_affected() > 0).then_some(reason.label()));
+    }
     let JobOutcome::Failed {
         error,
         backoff_secs,
@@ -1183,10 +1239,10 @@ async fn pool_hands_out_a_connection(pool: &PgPool, wait: Duration) -> bool {
 /// a connection it holds goes back to the pool and a transaction it has open rolls back. The job is recorded as failed with "job
 /// exceeded its time limit of N s", and the ordinary backoff and attempt budget apply. The limit is only there to free a future that hangs, which would otherwise hold its slot until
 /// the process ends. It is not a speed target: a limit below a job's real run time would stop that job on every attempt, so it would
-/// never finish. Every limit is therefore far above the longest run seen:
+/// never finish. Use the size of one dispatch to choose the limit:
 ///
-/// - 24 h for `materialize_typed`, and for `align_phrases`, which ends with the same full recompute. On the largest base that
-///   recompute currently runs for more than 8 h, most of it in the source cleanup; until that step is faster, nothing shorter is safe.
+/// - 30 minutes per graph page or ontology proposal round. Committed work survives later attempts.
+/// - 24 h for a phrase alignment, which can make many model calls.
 /// - 12 h for the other work over a whole base or source: inference runs, the vector index build, reattest and its compaction,
 ///   cleanup and retention, and a source sync, whose first run reads the whole source.
 /// - 6 h for everything else: model work (an extraction of a large document makes many model calls and waits for model permits)
@@ -1194,7 +1250,8 @@ async fn pool_hands_out_a_connection(pool: &PgPool, wait: Duration) -> bool {
 pub fn time_limit_for(kind: &str) -> Duration {
     const HOUR: u64 = 60 * 60;
     match kind {
-        "materialize_typed" | "align_phrases" => Duration::from_secs(24 * HOUR),
+        "materialize_typed" | "propose_ontology" => Duration::from_secs(30 * 60),
+        "align_phrases" => Duration::from_secs(24 * HOUR),
         "materialize_inferences"
         | "build_vector_index"
         | "reattest_facts"
@@ -1213,8 +1270,9 @@ pub fn time_limit_for(kind: &str) -> Duration {
 /// session advisory lock stays held on the pooled connection (every later run of the base would skip as "already running"), and a
 /// status row set before the work stays `running` or in progress until the next start. So only kinds checked to leave neither behind
 /// are aborted; every other kind, and any kind added later, is left running:
-/// - `materialize_typed`: the recompute is one transaction under a transaction-level try-lock, and the provenance copy commits batch by
-///   batch, which a later run takes up again (RC-019);
+/// - `materialize_typed`: each page commits together with its checkpoint under a transaction-level lock;
+/// - `propose_ontology`: cancelling closes the dedicated lock connection. Proposal writes and their
+///   continuation commit together.
 /// - `materialize_inferences`: a run whose caller is gone writes nothing (RC-041), and what it sets before (`last_inference_at`) is a
 ///   timestamp, not a status;
 /// - `reattest_facts`: one transaction under transaction-level timeline locks, then one atomic enqueue, which a second attempt always
@@ -1224,8 +1282,9 @@ pub fn aborts_at_time_limit(kind: &str) -> bool {
 }
 
 /// The kinds [`aborts_at_time_limit`] aborts.
-const ABORTED_AT_LIMIT: [&str; 3] = [
+const ABORTED_AT_LIMIT: [&str; 4] = [
     "materialize_typed",
+    "propose_ontology",
     "materialize_inferences",
     "reattest_facts",
 ];
@@ -1413,7 +1472,7 @@ pub(crate) async fn reclaim_orphans(pool: &PgPool) -> AppResult<(i64, i64)> {
 /// Before every claim [`may_claim`] checks free connections and memory; while either is short the worker pauses, for the regular slots and the reserved lane alike.
 /// `concurrency` is hot-read every round: changing the concurrency count in system settings takes effect immediately.
 /// Task dispatch logic is injected by the caller as a handler (the store does not depend on upper-layer crates).
-/// `on_outcome` receives the result label each job actually wrote back ("ok", "retry", "failed", as written to the database,
+/// `on_outcome` receives the result label each job actually wrote back ("ok", "continued", "retry", "failed", as written to the database,
 /// a handler panic included) and how long the handler ran; it is not called when the claim went stale or the job had already ended and nothing was written.
 ///
 /// The same as [`run_worker_with`] with [`WorkerOptions::default`].
@@ -1713,7 +1772,11 @@ pub async fn run_worker_with<M, F, Fut, O>(
                         }
                     };
                     let completed_at = Utc::now();
-                    if let Err(e) = &result {
+                    if let Some(e) = result
+                        .as_ref()
+                        .err()
+                        .filter(|e| !e.is::<MaterializationYield>())
+                    {
                         tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "job execution failed");
                     }
                     let outcome = JobOutcome::of(&job, &result);

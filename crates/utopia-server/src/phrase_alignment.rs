@@ -1439,24 +1439,14 @@ async fn align_phrases_locked(
             }
         }
     }
-    // Once the binding is settled, the view follows: signatures' statements that are bound become typed rows, and rows whose binding changed are voided (0067).
-    // Without waiting for the lock: while another run recomputes the base, a `materialize_typed` job is queued to do it after that run (RC-051)
-    match utopia_store::materialize::materialize_or_queue(pool, kb_id).await? {
-        Some(typed) => {
-            tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
-            // The copy for the rest of the base did not finish: a copy-only job runs it again, unless it stopped for a queued recompute, which copies after itself
-            // (RC-019, RC-045)
-            if utopia_store::materialize::continuation_needed(typed.provenance) {
-                utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
-            }
-            if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
-                state.emit_graph(kb_id);
-            }
-        }
-        None => {
-            tracing::info!(%kb_id, "typed projection busy: the recompute is left to a queued materialize_typed job");
-        }
-    }
+    // A worker projects these decisions in committed pages. A fresh request never merges into
+    // a job that has already started scanning and may have passed the rows we just changed.
+    utopia_store::jobs::enqueue_unless_queued(
+        pool,
+        phrase_bindings::MATERIALIZE_KIND,
+        serde_json::json!({ "kb_id": kb_id }),
+    )
+    .await?;
     // The world did not stop while this round ran: new documents bring new signatures, and changed attributes or moved parent edges make the bindings just judged
     // stale; triggers that did not get queued this round also land here. Signatures never tried, and bindings whose fingerprint changed after this round's judgement
     // (edits made mid-request, #795), are queued again (computed from scratch, since new signatures change the prompt).
@@ -1514,6 +1504,40 @@ async fn align_phrases_locked(
         tracing::warn!(%kb_id, failed, unanswered, reask, "phrase alignment asked several rounds without deciding, will ask again after the next document or ontology change");
     }
     Ok(())
+}
+
+// Claim only this fixture's jobs. Other suites may be running workers against the same DB.
+#[cfg(test)]
+async fn run_queued_projection(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
+    for _ in 0..150 {
+        let job: Option<utopia_store::jobs::Job> = sqlx::query_as(
+            "UPDATE jobs SET status='running', locked_at=clock_timestamp(), attempts=attempts+1
+              WHERE id=(SELECT id FROM jobs WHERE kind=$1 AND payload->>'kb_id'=$2
+                         AND status='queued' ORDER BY run_at,id LIMIT 1)
+              RETURNING id,kind,payload,attempts,max_attempts,locked_at",
+        )
+        .bind(phrase_bindings::MATERIALIZE_KIND)
+        .bind(kb_id.to_string())
+        .fetch_optional(&state.pool)
+        .await?;
+        let Some(job) = job else {
+            return Ok(());
+        };
+        match crate::dispatch(state, &job).await {
+            Ok(()) => {
+                sqlx::query("UPDATE jobs SET status='done' WHERE id=$1 AND locked_at=$2")
+                    .bind(job.id)
+                    .bind(job.locked_at)
+                    .execute(&state.pool)
+                    .await?;
+            }
+            Err(err) if err.is::<utopia_store::jobs::MaterializationYield>() => {
+                utopia_store::jobs::mark_failed(&state.pool, &job, &err).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    anyhow::bail!("fixture's graph projection did not finish in 150 pages")
 }
 
 #[cfg(test)]

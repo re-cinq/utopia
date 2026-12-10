@@ -268,7 +268,8 @@ impl Fx {
         .await?)
     }
     async fn run(&self) -> anyhow::Result<()> {
-        align_phrases_reasking(&self.state, self.kb, 0).await
+        align_phrases_reasking(&self.state, self.kb, 0).await?;
+        run_queued_projection(&self.state, self.kb).await
     }
     fn requests(&self) -> Vec<Value> {
         self.model.requests.lock().unwrap().clone()
@@ -1620,4 +1621,39 @@ async fn a_base_with_no_properties_queues_propose_ontology_once_twenty_signature
     .await;
     f.cleanup().await?;
     run
+}
+
+#[tokio::test]
+async fn replaying_graph_completion_reports_once_and_preserves_its_first_copy_batch(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "INSERT INTO jobs(kind,payload,status,locked_at,attempts) VALUES($1,$2,'running',now(),1)
+             RETURNING id,kind,payload,locked_at,attempts,max_attempts",
+        )
+        .bind(phrase_bindings::MATERIALIZE_KIND)
+        .bind(json!({"kb_id":f.kb,"materialize_continuation":true})).fetch_one(&f.pool).await?;
+        let outcome = materialize::Outcome { added: 1, provenance: materialize::ProvenanceCopy::More, ..Default::default() };
+        crate::report_materialization(&f.state,&job,f.kb,outcome).await?;
+        // Both children already ran when the crashed parent replays its durable Done checkpoint.
+        sqlx::query("UPDATE jobs SET status='done' WHERE payload->>'kb_id'=$1 AND id<>$2").bind(f.kb.to_string()).bind(job.id).execute(&f.pool).await?;
+        crate::report_materialization(&f.state,&job,f.kb,outcome).await?;
+        let copies: Vec<(bool,bool,i64)> = sqlx::query_as(
+            "SELECT (payload->>'provenance_only')::bool,(payload->>'provenance_first_batch')::bool,(payload->>'materialization_job_id')::bigint
+               FROM jobs WHERE payload->>'kb_id'=$1 AND kind=$2 AND id<>$3",
+        ).bind(f.kb.to_string()).bind(phrase_bindings::MATERIALIZE_KIND).bind(job.id).fetch_all(&f.pool).await?;
+        assert_eq!(copies,vec![(true,true,job.id)]);
+        let downstream: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE payload->>'kb_id'=$1 AND kind=$2")
+            .bind(f.kb.to_string()).bind(utopia_store::errata::JOB_KIND).fetch_one(&f.pool).await?;
+        assert_eq!(downstream,1);
+        let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE kb_id=$1 AND action='alignment.materialized'")
+            .bind(f.kb).fetch_one(&f.pool).await?;
+        assert_eq!(audit,1);
+        anyhow::Ok(())
+    }.await;
+    f.cleanup().await?;
+    result
 }

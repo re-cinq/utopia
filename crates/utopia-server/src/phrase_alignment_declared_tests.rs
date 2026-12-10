@@ -361,6 +361,7 @@ async fn the_aligner_leaves_a_binding_the_ontology_decided_alone() -> anyhow::Re
     rig.unreachable_model().await?;
     rig.clear_jobs().await?;
     align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+    run_queued_projection(&rig.state, rig.kb).await?;
     let found: Vec<_> = rig
         .bindings()
         .await?
@@ -388,6 +389,7 @@ async fn a_renamed_relation_sends_the_ontology_binding_back_to_the_aligner() -> 
     rig.unreachable_model().await?;
     rig.clear_jobs().await?;
     align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+    run_queued_projection(&rig.state, rig.kb).await?;
     assert_eq!(rig.queued("align_phrases").await?, 1);
     rig.cleanup().await
 }
@@ -449,6 +451,7 @@ async fn an_ontology_binding_is_redecided_once_the_relation_stops_declaring_it(
     rig.unreachable_model().await?;
     rig.clear_jobs().await?;
     align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+    run_queued_projection(&rig.state, rig.kb).await?;
     let found: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT status, decided_by, votes->>'reason' FROM phrase_bindings WHERE kb_id=$1",
     )

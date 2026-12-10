@@ -454,6 +454,18 @@ async fn arrive(
     report: &mut ReconcileReport,
 ) -> AppResult<()> {
     let rows = load_timeline(tx, kb_id, timeline).await?;
+    arrive_from_rows(tx, kb_id, timeline, fact_id, settled, &rows, report).await
+}
+
+async fn arrive_from_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    kb_id: Uuid,
+    timeline: Timeline,
+    fact_id: Uuid,
+    settled: &[Uuid],
+    rows: &[Row],
+    report: &mut ReconcileReport,
+) -> AppResult<()> {
     let Some(new) = rows.iter().find(|r| r.id == fact_id) else {
         return Ok(());
     };
@@ -796,17 +808,45 @@ pub(crate) async fn reconcile_facts(
     for timeline in timelines_of(pool, kb_id, fact_ids, None).await? {
         let mut tx = pool.begin().await?;
         lock_timeline(&mut tx, kb_id, timeline).await?;
-        let rows = load_timeline(&mut tx, kb_id, timeline).await?;
-        let mut arriving: Vec<&Row> = rows.iter().filter(|r| batch.contains(&r.id)).collect();
-        arriving.sort_by_key(|r| (r.key().is_none(), r.key(), r.id));
-        let arriving: Vec<Uuid> = arriving.iter().map(|r| r.id).collect();
-        for (i, id) in arriving.iter().enumerate() {
-            arrive(&mut tx, kb_id, timeline, *id, &arriving[..i], &mut report).await?;
-        }
+        reconcile_arriving(&mut tx, kb_id, timeline, &batch, &mut report).await?;
         tidy(&mut tx, kb_id, timeline, &mut report).await?;
         tx.commit().await?;
     }
     Ok(report)
+}
+
+/// Reconcile a committed materialization page and acknowledge its durable work in the caller's
+/// transaction. Acquire the whole page's timeline locks in the same order used by other writers.
+pub(crate) async fn materialized_arrivals_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    kb_id: Uuid,
+    fact_ids: &[Uuid],
+) -> AppResult<(ReconcileReport, Vec<Timeline>)> {
+    let timelines = timelines_of(&mut **tx, kb_id, fact_ids, None).await?;
+    lock_timelines(tx, kb_id, &timelines).await?;
+    let batch = fact_ids.iter().copied().collect();
+    let mut report = ReconcileReport::default();
+    for &timeline in &timelines {
+        reconcile_arriving(tx, kb_id, timeline, &batch, &mut report).await?;
+    }
+    Ok((report, timelines))
+}
+
+async fn reconcile_arriving(
+    tx: &mut Transaction<'_, Postgres>,
+    kb_id: Uuid,
+    timeline: Timeline,
+    batch: &HashSet<Uuid>,
+    report: &mut ReconcileReport,
+) -> AppResult<()> {
+    let rows = load_timeline(tx, kb_id, timeline).await?;
+    let mut arriving: Vec<&Row> = rows.iter().filter(|r| batch.contains(&r.id)).collect();
+    arriving.sort_by_key(|r| (r.key().is_none(), r.key(), r.id));
+    let arriving: Vec<Uuid> = arriving.iter().map(|r| r.id).collect();
+    for (i, id) in arriving.iter().enumerate() {
+        arrive_from_rows(tx, kb_id, timeline, *id, &arriving[..i], &rows, report).await?;
+    }
+    Ok(())
 }
 
 /// Declaration came late: recompute every timeline on which the existing facts of a predicate sit (#341).
