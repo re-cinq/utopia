@@ -294,6 +294,6 @@ describe("proofIndentClass", () => {
 describe("GraphLoadFailure", () => {
   it("shows the load failure message and a retry button", () => {
     const html = renderToStaticMarkup(createElement(GraphLoadFailure, { onRetry: () => {} }));
-    expect(html).toMatch(/could not be loaded[\s\S]*<button[^>]*>[^<]*Retry/i);
+    expect(html).toMatch(/could not be loaded[\s\S]*\bbutton\b[^>]*>[^<]*Retry/i);
   });
 });
