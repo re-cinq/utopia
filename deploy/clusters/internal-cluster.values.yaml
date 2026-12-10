@@ -49,9 +49,11 @@ resources:
 env:
   UTOPIA_SUPERSEDED_VECTOR_DAYS: "7"
   # The worker holds one pool connection per running task and pauses below 2 free ones; the interactive pool takes a quarter
-  # on top. The default of 32 fits the 24 workers set in Settings; 44 leaves room for 32 workers, with the database at 8 CPU.
-  # Postgres allows 100 connections: 44 + 11 interactive + backups and admin stay well below.
-  UTOPIA_DB_MAX_CONNECTIONS: "44"
+  # on top. The default of 32 fits the 24 workers set in Settings. With 44, a backlog of statement extractions, which hold
+  # their connection longer than document jobs, paused claiming 15 times in the first minutes after re.96 (10 Dec 2026)
+  # while the database used under half of its 8 CPU. Postgres allows 100 connections: 64 + 16 interactive leaves 20 for
+  # backups, monitoring and admin, 3 of them reserved for superusers.
+  UTOPIA_DB_MAX_CONNECTIONS: "64"
   # Metrics go straight into the cluster's Prometheus through its OTLP receiver
   # (re-cinq/infrastructure#79), which takes HTTP and no traces.
   OTEL_EXPORTER_OTLP_ENDPOINT: http://kube-prometheus-stack-prometheus.monitoring:9090/api/v1/otlp
