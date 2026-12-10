@@ -995,12 +995,16 @@ async fn report_materialization(
         "UPDATE jobs SET payload=payload || jsonb_build_object('materialize_reported',true)
           WHERE id=$1 AND status='running' AND locked_at=$2 AND NOT payload ? 'materialize_reported'",
     ).bind(job.id).bind(job.locked_at).execute(&mut *tx).await?.rows_affected() == 1;
-    let changed = typed.added > 0 || typed.merged > 0 || typed.retired > 0 || typed.implied > 0;
+    let changed = typed.added > 0
+        || typed.merged > 0
+        || typed.retired > 0
+        || typed.implied > 0
+        || typed.corrected > 0;
     if fresh {
         if changed {
             utopia_store::audit::record_on(
                 &mut tx, Some(kb_id), None, "alignment.materialized", "knowledge_base", Some(kb_id),
-                serde_json::json!({ "job_id": job.id, "added": typed.added, "merged": typed.merged, "retired": typed.retired, "implied": typed.implied }),
+                serde_json::json!({ "job_id": job.id, "added": typed.added, "merged": typed.merged, "retired": typed.retired, "implied": typed.implied, "corrected": typed.corrected }),
             ).await?;
         }
         if typed.added > 0 {
