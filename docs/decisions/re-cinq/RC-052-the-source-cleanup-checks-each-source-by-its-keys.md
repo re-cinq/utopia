@@ -6,9 +6,10 @@
 
 Step 1 of the typed recompute (`materialize::source_cleanup_sql`) deletes the sources in
 `typed_fact_sources` that no longer hold. It runs inside the recompute's transaction, while the
-base's `typed_materialize` lock is held. Since an earlier rewrite it builds the set of sources that
-still hold once, as a CTE named `holding`, and deletes the rest of the base's sources by an
-anti-join. A correlated `NOT EXISTS` before that took twelve hours on a base with 690k sources.
+base's `typed_materialize` lock is held. Before this decision, after an earlier rewrite, it built
+the set of sources that still hold once, as a CTE named `holding`, and deleted the rest of the
+base's sources by an anti-join. A correlated `NOT EXISTS` before that took twelve hours on a base
+with 690k sources.
 
 On the internal cluster on 2026-12-10, the statement ran for over an hour on a large base. The
 plan, read with `EXPLAIN` and no `ANALYZE`, started `holding` from `phrase_bindings`, estimated at
