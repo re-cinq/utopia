@@ -24,6 +24,11 @@ hostname: utopia.example.com
 # calling Vertex AI without a key; empty elsewhere.
 googleServiceAccount: ""
 
+# How many 10 s health checks a starting pod may fail while its migrations run: 360 is an hour. A migration over a large base can
+# take longer; killed, it rolls back and the next pod starts over.
+startupProbe:
+  failureThreshold: 360
+
 # Single sign-on is the only way in. Password login and open registration stay off.
 # Any OpenID Connect issuer works; for Microsoft Entra see deploy/README.md.
 oidc:

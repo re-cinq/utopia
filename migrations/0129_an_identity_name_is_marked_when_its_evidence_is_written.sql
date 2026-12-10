@@ -51,11 +51,20 @@ CREATE TRIGGER fact_evidence_marks_identity_names
     FOR EACH ROW WHEN (NEW.document_id IS NOT NULL)
     EXECUTE FUNCTION public.mark_identity_name();
 
+-- The backfill starts from the name facts and looks up each one's evidence by its key, stopping at the first piece from an identity
+-- source. Starting from the documents instead reads the evidence of every statement document and looks up each fact it names: on a
+-- base with 487,000 statement documents and 193 million evidence rows that ran for hours and kept Utopia from starting.
 INSERT INTO public.identity_names (fact_id)
-SELECT DISTINCT f.id
-  FROM public.facts f
-  JOIN public.relation_types r ON r.id = f.predicate_id AND r.builtin AND r.key = 'known_as'
-  JOIN public.fact_evidence fe ON fe.fact_id = f.id
-  JOIN public.documents d ON d.id = fe.document_id
-  JOIN public.sources s ON s.id = d.source_id
- WHERE s.kind = 'statements' AND s.config->>'names' = 'identity';
+WITH names AS MATERIALIZED (
+    SELECT f.id
+      FROM public.facts f
+     WHERE f.predicate_id IN (SELECT r.id FROM public.relation_types r WHERE r.builtin AND r.key = 'known_as'))
+SELECT n.id
+  FROM names n
+ CROSS JOIN LATERAL (
+       SELECT 1
+         FROM public.fact_evidence fe
+         JOIN public.documents d ON d.id = fe.document_id
+         JOIN public.sources s ON s.id = d.source_id
+        WHERE fe.fact_id = n.id AND s.kind = 'statements' AND s.config->>'names' = 'identity'
+        LIMIT 1) identity_evidence;
