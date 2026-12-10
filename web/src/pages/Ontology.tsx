@@ -2727,7 +2727,7 @@ function ImportPanel({
         </div>
       )}
 
-      {/* 本体导出：与导入同一份契约的两端。可见性与设置页的整库导出一致 */}
+      {/* Ontology export: the two ends of the same contract as import. Visible to the same people as the whole-base export on the settings page */}
       <div className="mt-4">
         <SettingsCard
           title={S.ontology.exportTitle}

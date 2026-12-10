@@ -36,8 +36,8 @@ pub enum AppError {
 }
 
 impl AppError {
-    /// Postgres 自己取消了这条语句（SQLSTATE 57014）：交互读那个池上设的 `statement_timeout` 到了；
-    /// 或者池子满了，等连接等到了 `acquire_timeout`
+    /// Postgres cancelled the statement itself (SQLSTATE 57014): the `statement_timeout` set on the interactive read pool ran out;
+    /// or the pool was full and waiting for a connection reached `acquire_timeout`
     pub fn is_timeout(&self) -> bool {
         match self {
             AppError::Db(sqlx::Error::Database(e)) => e.code().as_deref() == Some("57014"),

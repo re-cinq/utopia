@@ -1,8 +1,8 @@
-//! #1581：抽取失败、任务还会重试的时候，文档留在 queued，带着这次的错误；最后一次也失败了
-//! 才是 failed。从前处理器一失败就写 failed，任务却照样排回队列，轮询文档或 readiness 的
-//! 客户端看见 failed 也分不出还有没有下一次，readiness 还把它数进失败里。
+//! #1581: when an extraction fails and the job will be retried, the document stays queued with this error; only when the last attempt also fails
+//! is it failed. The handler used to write failed on any failure while the job went back into the queue, so a client polling the document or readiness
+//! could not tell whether another attempt was coming, and readiness counted it among the failures.
 //!
-//! 没有 `UTOPIA_DATABASE_URL` 时跳过而不是失败。自建自拆，绝不碰已有的库。
+//! Skips rather than fails without `UTOPIA_DATABASE_URL`. Builds and tears down its own data, never touches an existing base.
 
 use sqlx::PgPool;
 use utopia_store::jobs;
@@ -20,7 +20,7 @@ async fn a_document_is_failed_only_after_its_last_attempt() -> anyhow::Result<()
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    // 文档停在处理器开跑时写下的 extracting
+    // The document stays at the extracting the handler wrote when it started
     sqlx::query(
         "WITH o AS (INSERT INTO organizations (id, name) VALUES ($1, 'retry-test')),
               w AS (INSERT INTO workspaces (id, org_id, name) VALUES ($2, $1, 'retry-test')),
@@ -43,7 +43,7 @@ async fn a_document_is_failed_only_after_its_last_attempt() -> anyhow::Result<()
     .await?;
 
     let run = async {
-        // 第一次失败还剩两次，第三次失败就没有了
+        // Two attempts are left after the first failure, none after the third
         for (attempt, error, status, processing_failed) in [
             (1, "model endpoint returned 503", "queued", (1, 0)),
             (3, "model endpoint still returns 503", "failed", (0, 1)),

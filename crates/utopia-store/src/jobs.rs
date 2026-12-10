@@ -937,9 +937,9 @@ async fn persist_outcome(
     if res.rows_affected() == 0 {
         return Ok(None);
     }
-    // 抽取失败时文档的状态跟着这里的决定写（#1581）：还会重试就留在 queued、带着这次的错误，
-    // 不再跑了才是 failed。处理器自己写不了——它不知道这是不是最后一次，Terminal 也是
-    // 它返回之后才挂上的。从前它一失败就写 failed，客户端看见 failed 也分不出还有没有下一次
+    // When an extraction fails, the document's status follows the decision made here (#1581): if it will be retried it stays queued with this error,
+    // and only when it will not run again is it failed. The handler cannot write it itself: it does not know whether this is the last attempt, and Terminal is
+    // attached only after it returns. It used to write failed on any failure, and a client seeing failed could not tell whether another attempt was coming
     if EXTRACTION_KINDS.contains(&job.kind.as_str()) {
         if let Some(document_id) = job
             .payload

@@ -92,7 +92,7 @@ impl Fixture {
             .1
     }
 
-    /// 把某人在某库的矩阵角色换成另一档
+    /// Changes a person's matrix role in a base to another tier
     async fn set_role(&self, user: Uuid, kb: Uuid, role: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE kb_members SET role = $1 WHERE kb_id = $2 AND user_id = $3")
             .bind(role)
@@ -304,21 +304,21 @@ async fn an_export_by_token_is_audited_under_its_owner_with_the_token_id() -> an
     result
 }
 
-/// 本体导出：`scope=ontology` 只发本体的类、关系、属性与约束，文档、实体、
-/// 事实一概不进文件；审计行带上 scope；未知范围 422。
+/// Ontology export: `scope=ontology` sends only the ontology's classes, relations, attributes and constraints; no documents, entities
+/// or facts go into the file; the audit row carries the scope; an unknown scope is 422.
 #[tokio::test]
 async fn an_ontology_scope_export_carries_only_vocabulary() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
     let result = async {
-        // 导出门槛按矩阵角色走；admin 在这条门槛的任何版本下都能导，
-        // 测试因此不依赖门槛是 viewer 还是更高的角色
+        // The export gate follows the matrix role; admin can export under any version of this gate,
+        // so the test does not depend on whether the gate is viewer or a higher role
         f.set_role(f.reader, f.kb, "admin").await?;
         let token = f.read_token(f.kb).await;
 
-        // Fixture 里 person / knows 已建；再补一条字面值属性和一句事实，
-        // 本体导出应当带着 property 的 datatype 范围，而不带任何事实
+        // The fixture already has person / knows; add a literal attribute and one fact,
+        // and the ontology export must carry the property's datatype range but no fact
         let (age, fact_of_age) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
             "INSERT INTO relation_types(id,kb_id,key,label,temporal,kind,datatype)
@@ -348,7 +348,7 @@ async fn an_ontology_scope_export_carries_only_vocabulary() -> anyhow::Result<()
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
         let body = String::from_utf8(bytes.to_vec())?;
 
-        // 本体的类与关系要进文件，属性带 datatype 范围（xsd:decimal）
+        // The ontology's classes and relations go into the file, and the attribute has a datatype range (xsd:decimal)
         anyhow::ensure!(body.contains("person"), "class missing: {body}");
         anyhow::ensure!(body.contains("knows"), "relation missing: {body}");
         anyhow::ensure!(body.contains("age"), "attribute missing: {body}");
@@ -356,7 +356,7 @@ async fn an_ontology_scope_export_carries_only_vocabulary() -> anyhow::Result<()
             body.contains("xsd:decimal"),
             "datatype range missing ({body})"
         );
-        // 文档/实体/事实/派生的 IRI 家族一概没有
+        // None of the document/entity/fact/derivation IRI families appear
         anyhow::ensure!(!body.contains(":entity:"), "entity leaked: {body}");
         anyhow::ensure!(!body.contains(":fact:"), "fact leaked: {body}");
         anyhow::ensure!(!body.contains(":document:"), "document leaked: {body}");
@@ -377,7 +377,7 @@ async fn an_ontology_scope_export_carries_only_vocabulary() -> anyhow::Result<()
             "{audited:?}"
         );
 
-        // 未知 scope 要 422（与未知 format 同等）
+        // An unknown scope is 422 (the same as an unknown format)
         let bad = format!("/kbs/{}/export?scope=banana", f.kb);
         let status = f.send(Method::GET, &bad, &token).await?;
         anyhow::ensure!(

@@ -344,11 +344,11 @@ pub async fn drop(pool: &PgPool, target: Target, dims: usize) -> AppResult<()> {
 
 /// `hnsw.iterative_scan` is a parameter that only pgvector 0.8 has. On older versions it is probed once and remembered in-process:
 /// if the probe fails, it is not set — queries are still correct, only small KBs on a shared table may return a few fewer rows,
-/// 那正是 0.8 修的事。
+/// which is exactly what 0.8 fixed.
 ///
-/// 在近邻查询自己的事务上探：另取一个连接的话，池子满时这一下等不到，等不到又被记成
-/// 「没有」。参数是 pgvector 的库加载时才登记的，没碰过向量的会话里读出来是 NULL，
-/// 所以先把一个向量字面量解析一遍
+/// Probed on the nearest-neighbour query's own transaction: on another connection, with the pool full the probe could not get one, and not getting one was remembered as
+/// "not available". The parameter is registered only when pgvector's library loads, and a session that has not touched a vector reads NULL,
+/// so a vector literal is parsed first
 async fn iterative_scan_available(connection: &mut PgConnection) -> AppResult<bool> {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     remembered(&AVAILABLE, async {
@@ -362,7 +362,7 @@ async fn iterative_scan_available(connection: &mut PgConnection) -> AppResult<bo
     .await
 }
 
-/// 记住探到的答案；探的时候出错不记，下次再探
+/// Remembers the answer the probe found; an error while probing is not remembered, and the next query probes again
 async fn remembered(
     answer: &OnceLock<bool>,
     probe: impl std::future::Future<Output = AppResult<bool>>,
