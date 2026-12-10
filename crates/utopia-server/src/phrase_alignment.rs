@@ -293,7 +293,7 @@ pub(crate) async fn bind_declared(
         // Too many statements to bind in one judgment: the ontology does not bind it either. The aligner records it
         // for a person on its next round
         if phrase_bindings::binds_too_many(
-            s,
+            s.count,
             existing.get(&s.key()),
             p.id,
             Direction::Forward.as_str(),
@@ -812,6 +812,88 @@ async fn queue_ontology_agent_if_unbound(pool: &sqlx::PgPool, kb_id: Uuid) -> an
     Ok(())
 }
 
+/// A base's live signatures as the aligner takes them (RC-056).
+struct Judged {
+    /// The signatures the aligner judges: at least one statement has evidence from a document, or from a statements
+    /// source that opted in. `count` and the examples are of those statements
+    sigs: Vec<PhraseSignature>,
+    /// The signatures made only of statements from structured sources: no model is asked about them. `count` is
+    /// every statement under the signature
+    left: Vec<PhraseSignature>,
+    /// For each judged signature, every live statement under it: what a binding of it projects
+    statements: HashMap<SignatureKey, i64>,
+}
+
+async fn judged_signatures(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<Judged> {
+    let mut judged = Judged {
+        sigs: Vec::new(),
+        left: Vec::new(),
+        statements: HashMap::new(),
+    };
+    for j in phrase_bindings::signatures_to_judge(pool, kb_id).await? {
+        let mut sig = j.signature;
+        if sig.count > 0 {
+            judged.statements.insert(sig.key(), j.statements);
+            judged.sigs.push(sig);
+        } else {
+            sig.count = j.statements;
+            judged.left.push(sig);
+        }
+    }
+    Ok(judged)
+}
+
+/// The reason on a binding the ontology made and took back (`votes.reason`).
+pub(crate) const NO_LONGER_DECLARED: &str = "no_longer_declared";
+
+/// A signature the aligner does not judge keeps the binding the ontology gave it only while the relation still
+/// declares it (RC-056). The aligner used to judge such a row again once the relation was renamed or its ends were
+/// narrowed; for statements of structured sources no model is asked, so the ontology takes its own binding back:
+/// `none`, and the recompute retires the typed rows. A later push binds it again if a relation is called this phrase
+/// again (`bind_declared`). Bindings of a person or the aligner on these signatures stay as they are.
+/// Returns how many were taken back
+async fn withdraw_undeclared(
+    pool: &sqlx::PgPool,
+    kb_id: Uuid,
+    left: &[PhraseSignature],
+    existing: &HashMap<SignatureKey, phrase_bindings::Binding>,
+    props: &[RelationTypeView],
+    closure: &Closure,
+) -> anyhow::Result<usize> {
+    let mut withdrawn = 0;
+    for s in left {
+        let Some(b) = existing.get(&s.key()) else {
+            continue;
+        };
+        if b.decided_by != "ontology"
+            || !(b.status == "bound" || b.left_for_size)
+            || settled(b, s, props, closure)
+        {
+            continue;
+        }
+        if phrase_bindings::decide(
+            pool,
+            kb_id,
+            s,
+            Decision {
+                relation_type_id: None,
+                direction: None,
+                status: "none",
+                votes: &serde_json::json!({ "reason": NO_LONGER_DECLARED }),
+                decided_by: "ontology",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await?
+        {
+            withdrawn += 1;
+        }
+    }
+    Ok(withdrawn)
+}
+
 async fn align_phrases_locked(
     state: &AppState,
     kb_id: Uuid,
@@ -827,12 +909,20 @@ async fn align_phrases_locked(
         props.iter().map(|p| (p.key.as_str(), p)).collect();
     let closure = closures(classes.iter().map(|c| (c.id, c.parents.as_slice())));
     let versions = phrase_bindings::property_versions(pool, kb_id).await?;
-    let sigs = phrase_bindings::signatures(pool, kb_id).await?;
+    // Statements whose evidence comes only from structured sources are not judged here (RC-056): they are not counted
+    // into a signature, and a signature made of nothing else is not in `sigs`. The ontology still binds such a
+    // signature when its phrase names a declared relation (`bind_declared`)
+    let Judged {
+        sigs,
+        left,
+        statements,
+    } = judged_signatures(pool, kb_id).await?;
     let existing: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)
         .await?
         .into_iter()
         .map(|b| (b.key(), b))
         .collect();
+    let withdrawn = withdraw_undeclared(pool, kb_id, &left, &existing, &props, &closure).await?;
     // The candidates and fingerprint of each live signature at this moment. Candidates are matched through inheritance; if there are many, they are cut to a short list by relevance; the fingerprint covers all
     // inputs to the judgement (0053), and the short list is included: if the list changes, ask again
     let full = consider(&sigs, &props, &closure, &versions, None);
@@ -866,7 +956,7 @@ async fn align_phrases_locked(
             .then_some((s.key(), b))
         })
         .collect();
-    tracing::info!(%kb_id, signatures = sigs.len(), to_decide = todo.len(), properties = props.len(), "phrase alignment started");
+    tracing::info!(%kb_id, signatures = sigs.len(), to_decide = todo.len(), properties = props.len(), structured_only = left.len(), withdrawn, "phrase alignment started");
 
     // No attribute to bind to: each is "none"; once an attribute appears the fingerprint changes, and they will be handed back
     if props.is_empty() {
@@ -940,6 +1030,7 @@ async fn align_phrases_locked(
             .collect();
         // Borrowed, as the maps above are: every batch reads the standing bindings, and so does the round's end
         let existing = &existing;
+        let statements = &statements;
         let futures: Vec<_> = batches
             .iter()
             .map(|batch| batch.as_slice())
@@ -1236,9 +1327,13 @@ async fn align_phrases_locked(
                 .as_ref()
                 .and_then(|(k, d, _)| by_key.get(k.as_str()).map(|p| (p, *d)));
             if let Some((p, d)) = chosen {
-                if phrase_bindings::binds_too_many(s, existing.get(&s.key()), p.id, d.as_str()) {
+                // A binding projects every statement under the signature, those of structured sources too, so the
+                // limit is on the signature's whole size and not on the statements judged here (RC-056)
+                let binds = statements.get(&s.key()).copied().unwrap_or(s.count);
+                if phrase_bindings::binds_too_many(binds, existing.get(&s.key()), p.id, d.as_str())
+                {
                     record["reason"] = serde_json::json!(phrase_bindings::TOO_MANY_STATEMENTS);
-                    record["statements"] = serde_json::json!(s.count);
+                    record["statements"] = serde_json::json!(binds);
                     if phrase_bindings::decide(
                         pool,
                         kb_id,
@@ -1533,7 +1628,7 @@ async fn align_phrases_locked(
         let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
         let closure = closures(classes.iter().map(|c| (c.id, c.parents.as_slice())));
         let versions = phrase_bindings::property_versions(pool, kb_id).await?;
-        let sigs = phrase_bindings::signatures(pool, kb_id).await?;
+        let sigs = judged_signatures(pool, kb_id).await?.sigs;
         // The short list keeps the one computed at the start: if the vectors have not changed, the list has not; signatures that changed will be asked naturally later
         let now_considered = consider(&sigs, &props, &closure, &versions, Some(&short));
         let now: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)

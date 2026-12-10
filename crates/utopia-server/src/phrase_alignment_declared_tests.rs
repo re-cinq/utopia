@@ -159,6 +159,21 @@ impl Rig {
         Ok(())
     }
 
+    /// The statements source opts in to the aligner (RC-056)
+    async fn opt_in(&self) -> anyhow::Result<()> {
+        utopia_store::sources::update(
+            &self.pool,
+            self.source,
+            None,
+            Some(&json!({ "align_phrases": true })),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn queued(&self, kind: &str) -> anyhow::Result<i64> {
         Ok(sqlx::query_scalar(
             "SELECT count(*) FROM jobs WHERE kind=$1 AND status='queued' AND payload->>'kb_id'=$2",
@@ -373,12 +388,14 @@ async fn the_aligner_leaves_a_binding_the_ontology_decided_alone() -> anyhow::Re
 }
 
 /// A relation was renamed, so rows judged by the ontology are re-judged like the agent's: the signatures are sent to ask the model. An unreachable endpoint -- this round records a failure and queues again;
-/// rows the ontology still recognizes do not reach this step (the previous one)
+/// rows the ontology still recognizes do not reach this step (the previous one). The source has opted in to the aligner:
+/// without that no model is asked about its statements (RC-056, the test after the next)
 #[tokio::test]
 async fn a_renamed_relation_sends_the_ontology_binding_back_to_the_aligner() -> anyhow::Result<()> {
     let Some(rig) = Rig::new().await? else {
         return Ok(());
     };
+    rig.opt_in().await?;
     rig.push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
         .await?;
     sqlx::query("UPDATE relation_types SET key='verified_by', label='verifiedBy' WHERE id=$1")
@@ -430,13 +447,15 @@ async fn a_pushed_phrase_equal_to_a_declared_state_relation_is_left_to_the_align
 }
 
 /// A binding judged by the ontology, when the relation no longer declares it (here the domain was narrowed to another class), is re-judged just like the agent's: this signature
-/// has no candidates left, so the aligner records none without asking the model, and materialization retracts that row. Endpoint unreachable -- if asked, this round records a failure and queues again
+/// has no candidates left, so the aligner records none without asking the model, and materialization retracts that row. Endpoint unreachable -- if asked, this round records a failure and queues again.
+/// The source has opted in to the aligner (RC-056); the next test is the same change without that
 #[tokio::test]
 async fn an_ontology_binding_is_redecided_once_the_relation_stops_declaring_it(
 ) -> anyhow::Result<()> {
     let Some(rig) = Rig::new().await? else {
         return Ok(());
     };
+    rig.opt_in().await?;
     rig.push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
         .await?;
     materialize::materialize(&rig.pool, rig.kb).await?;
@@ -467,6 +486,134 @@ async fn an_ontology_binding_is_redecided_once_the_relation_stops_declaring_it(
     materialize::materialize(&rig.pool, rig.kb).await?;
     assert_eq!(materialize::count(&rig.pool, rig.kb).await?, 0);
     rig.cleanup().await
+}
+
+/// RC-056: the aligner does not judge the statements of a statements source, so nothing would judge an ontology
+/// binding again once the relation stops declaring it (renamed here; narrowed ends are the same case). The ontology
+/// takes its own binding back, without a model, and the recompute retires the typed row. When a relation is called
+/// the phrase again, the next push binds it again.
+#[tokio::test]
+async fn the_ontology_takes_back_a_binding_of_a_structured_source_it_no_longer_declares(
+) -> anyhow::Result<()> {
+    let Some(rig) = Rig::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        rig.push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
+            .await?;
+        materialize::materialize(&rig.pool, rig.kb).await?;
+        assert_eq!(materialize::count(&rig.pool, rig.kb).await?, 1);
+        sqlx::query("UPDATE relation_types SET key='verified_by', label='verifiedBy' WHERE id=$1")
+            .bind(rig.validated_by)
+            .execute(&rig.pool)
+            .await?;
+        rig.unreachable_model().await?;
+        rig.clear_jobs().await?;
+        align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+        let found: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT status, decided_by, votes->>'reason' FROM phrase_bindings WHERE kb_id=$1",
+        )
+        .bind(rig.kb)
+        .fetch_all(&rig.pool)
+        .await?;
+        assert_eq!(
+            found,
+            vec![(
+                "none".to_string(),
+                "ontology".to_string(),
+                Some(NO_LONGER_DECLARED.to_string())
+            )]
+        );
+        // No model was asked: an asked, unreachable model queues the run again
+        assert_eq!(rig.queued("align_phrases").await?, 0);
+        materialize::materialize(&rig.pool, rig.kb).await?;
+        assert_eq!(materialize::count(&rig.pool, rig.kb).await?, 0);
+        // Taken back once: the next run leaves the row as it is
+        let before = rig.bindings().await?[0].decided_at;
+        align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+        assert_eq!(rig.bindings().await?[0].decided_at, before);
+
+        sqlx::query(
+            "UPDATE relation_types SET key='validated_by', label='validatedBy' WHERE id=$1",
+        )
+        .bind(rig.validated_by)
+        .execute(&rig.pool)
+        .await?;
+        rig.push("obs-2", ["S-2", "statement", "validated_by", "T-2", "test"])
+            .await?;
+        let again: Vec<_> = rig
+            .bindings()
+            .await?
+            .into_iter()
+            .map(|b| (b.status, b.decided_by, b.relation_type_id))
+            .collect();
+        assert_eq!(
+            again,
+            vec![(
+                "bound".to_string(),
+                "ontology".to_string(),
+                Some(rig.validated_by)
+            )]
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    rig.cleanup().await?;
+    run
+}
+
+/// RC-056: of what a statements source pushes, the ontology still binds the phrase that names a declared relation,
+/// and the typed row follows. The aligner asks no model about the source's other phrases, and they get no row. Once
+/// the source opts in, they are sent to the model (unreachable here, so the run queues itself again).
+#[tokio::test]
+async fn a_declared_relation_from_a_statements_source_binds_and_its_other_phrases_are_not_judged(
+) -> anyhow::Result<()> {
+    let Some(rig) = Rig::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        rig.push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
+            .await?;
+        rig.push("obs-2", ["S-2", "statement", "line_start", "T-2", "test"])
+            .await?;
+        rig.unreachable_model().await?;
+        rig.clear_jobs().await?;
+        align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+        let found: Vec<_> = rig
+            .bindings()
+            .await?
+            .into_iter()
+            .map(|b| (b.phrase, b.status, b.decided_by))
+            .collect();
+        assert_eq!(
+            found,
+            vec![(
+                "validated_by".to_string(),
+                "bound".to_string(),
+                "ontology".to_string()
+            )]
+        );
+        assert_eq!(rig.queued("align_phrases").await?, 0);
+        materialize::materialize(&rig.pool, rig.kb).await?;
+        assert_eq!(materialize::count(&rig.pool, rig.kb).await?, 1);
+        let open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM facts WHERE kb_id=$1 AND layer='open' AND phrase='line_start'
+                AND invalidated_at IS NULL",
+        )
+        .bind(rig.kb)
+        .fetch_one(&rig.pool)
+        .await?;
+        assert_eq!(open, 1, "the attribute stays an open statement");
+
+        rig.opt_in().await?;
+        rig.clear_jobs().await?;
+        align_phrases_reasking(&rig.state, rig.kb, 0).await?;
+        assert_eq!(rig.queued("align_phrases").await?, 1);
+        anyhow::Ok(())
+    }
+    .await;
+    rig.cleanup().await?;
+    run
 }
 
 /// After a document is pushed, signatures the ontology has judged no longer count as "pending" (#1296): every later push lands on the same few signatures,

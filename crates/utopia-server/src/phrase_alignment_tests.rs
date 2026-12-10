@@ -1696,3 +1696,172 @@ async fn a_signature_too_large_for_the_aligner_is_left_to_a_person_who_may_bind_
     f.cleanup().await?;
     run
 }
+
+impl Fx {
+    /// One piece of evidence for every open statement of the base that has none from this source yet, in a new
+    /// document of a new source of this kind. Returns the source
+    async fn evidence_from(&self, kind: &str) -> anyhow::Result<Uuid> {
+        let (source, document, chunk) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        sqlx::raw_sql(&format!(
+            "INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','{kind}','{kind}');
+             INSERT INTO documents(id,kb_id,filename,sha256,source_id)
+                  VALUES ('{document}','{kb}','{kind}.json','x{document}','{source}');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text)
+                  VALUES ('{chunk}','{kb}','{document}',0,'Acme is based in London');
+             INSERT INTO fact_evidence(fact_id,chunk_id,document_id)
+                  SELECT id,'{chunk}','{document}' FROM facts WHERE kb_id='{kb}' AND layer='open';",
+            kb = self.kb
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(source)
+    }
+}
+
+/// RC-056: a statement whose evidence comes only from a `statements` source is a program's data. The aligner does not
+/// count it into a signature: no model is asked, no row is written, so the review queue does not show it, and the
+/// statement stays an open statement.
+#[tokio::test]
+async fn a_statement_only_a_statements_source_brought_is_not_judged() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        f.evidence_from("statements").await?;
+        f.script(bound());
+        f.run().await?;
+        assert!(f.requests().is_empty(), "the model was asked");
+        assert!(phrase_bindings::bindings(&f.pool, f.kb).await?.is_empty());
+        assert_eq!(f.typed().await?, 0);
+        assert!(!f.requeued().await?);
+        let (waiting, _) = utopia_store::alignment_queue::waiting(&f.pool, f.kb).await?;
+        assert_eq!(waiting, 0, "nothing waits for a person");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-056: a statement a document says too is judged as before, whatever else brought it.
+#[tokio::test]
+async fn a_statement_a_document_also_says_is_judged_as_before() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        f.evidence_from("statements").await?;
+        f.evidence_from("folder").await?;
+        f.script(bound());
+        f.run().await?;
+        assert!(!f.requests().is_empty());
+        let b = f.binding().await?;
+        assert_eq!(
+            (b.status.as_str(), b.decided_by.as_str()),
+            ("bound", "agent")
+        );
+        assert_eq!(b.relation_type_id, Some(f.based_in));
+        assert_eq!(f.typed().await?, 1);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-056: a statements source opts in with `{"align_phrases": true}` in its config, set like its other settings.
+/// From the next run its statements are judged.
+#[tokio::test]
+async fn a_statements_source_that_opted_in_is_judged() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let source = f.evidence_from("statements").await?;
+        f.script(bound());
+        f.run().await?;
+        assert!(f.requests().is_empty());
+
+        let saved = utopia_store::sources::update(
+            &f.pool,
+            source,
+            None,
+            Some(&json!({ "align_phrases": true })),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        assert!(saved.phrases_are_judged());
+        f.run().await?;
+        assert!(!f.requests().is_empty());
+        let b = f.binding().await?;
+        assert_eq!(
+            (b.status.as_str(), b.decided_by.as_str()),
+            ("bound", "agent")
+        );
+        assert_eq!(f.typed().await?, 1);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-056 and RC-054: a binding is by signature, so it projects the statements of structured sources under the
+/// signature too. The limit on one judgment counts them, although the model is shown only the judged ones.
+#[tokio::test]
+async fn the_size_limit_counts_the_statements_the_aligner_does_not_judge() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        // One statement a document says, and a hundred thousand of the same signature a program pushed
+        f.evidence_from("folder").await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
+             SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
+               FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
+                    generate_series(1, $2)",
+        )
+        .bind(f.kb)
+        .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+        .execute(&f.pool)
+        .await?;
+        let source = f.evidence_from("statements").await?;
+        sqlx::query(
+            "DELETE FROM fact_evidence fe USING documents d
+              WHERE d.id = fe.document_id AND d.source_id = $1
+                AND EXISTS (SELECT 1 FROM fact_evidence o WHERE o.fact_id = fe.fact_id
+                                                             AND o.document_id <> fe.document_id)",
+        )
+        .bind(source)
+        .execute(&f.pool)
+        .await?;
+        let judged = phrase_bindings::signatures_to_judge(&f.pool, f.kb).await?;
+        assert_eq!(judged.len(), 1);
+        assert_eq!(judged[0].signature.count, 1);
+        assert_eq!(
+            judged[0].statements,
+            phrase_bindings::BIND_AT_ONCE_LIMIT + 1
+        );
+
+        f.script(bound());
+        f.run().await?;
+        let b = f.binding().await?;
+        assert_eq!(b.status, "undecided");
+        assert!(b.left_for_size);
+        let statements: Option<i64> = sqlx::query_scalar(
+            "SELECT (votes->>'statements')::bigint FROM phrase_bindings WHERE kb_id=$1",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(statements, Some(phrase_bindings::BIND_AT_ONCE_LIMIT + 1));
+        assert_eq!(f.typed().await?, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

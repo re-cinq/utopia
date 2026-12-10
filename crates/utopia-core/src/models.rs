@@ -199,6 +199,17 @@ impl Source {
         self.kind == "statements"
             && self.config.get("names").and_then(serde_json::Value::as_str) == Some("identity")
     }
+
+    /// Whether the phrase aligner judges the statements this source brings (RC-056).
+    ///
+    /// A `statements` source pushes statements a program made, and the aligner leaves them alone unless the
+    /// config says `{"align_phrases": true}`. Every other kind delivers documents, and their statements are judged.
+    /// Anything but the boolean `true` is unset. `phrase_bindings::STRUCTURED_SOURCE_SQL` decides the same thing in
+    /// SQL, so changing one means changing both.
+    pub fn phrases_are_judged(&self) -> bool {
+        self.kind != "statements"
+            || self.config.get("align_phrases") == Some(&serde_json::Value::Bool(true))
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +265,27 @@ mod source_extracts_tests {
         assert!(!of_kind("statements", serde_json::json!({ "names": true })).names_are_identities());
         assert!(
             !of_kind("statements", serde_json::json!({ "names": "prose" })).names_are_identities()
+        );
+    }
+
+    #[test]
+    fn a_statements_source_is_judged_by_the_aligner_only_when_its_config_says_true() {
+        let on = serde_json::json!({ "align_phrases": true });
+        assert!(!of_kind("statements", serde_json::json!({})).phrases_are_judged());
+        assert!(!of_kind("statements", serde_json::Value::Null).phrases_are_judged());
+        assert!(
+            !of_kind("statements", serde_json::json!({ "align_phrases": "true" }))
+                .phrases_are_judged()
+        );
+        assert!(
+            !of_kind("statements", serde_json::json!({ "align_phrases": false }))
+                .phrases_are_judged()
+        );
+        assert!(of_kind("statements", on).phrases_are_judged());
+        // A source that delivers documents is judged whatever its config says
+        assert!(of_kind("api", serde_json::json!({})).phrases_are_judged());
+        assert!(
+            of_kind("folder", serde_json::json!({ "align_phrases": false })).phrases_are_judged()
         );
     }
 }
