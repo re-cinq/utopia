@@ -1714,3 +1714,74 @@ async fn a_signature_too_large_to_bind_at_once_is_left_to_a_person_who_is_told_w
     f.cleanup().await?;
     run
 }
+
+/// A person binds from the stored row, so its count follows the base (RC-052): a signature left undecided while it was
+/// small and grown past the limit since is refused through the stored row too, without another model call.
+#[tokio::test]
+async fn the_stored_count_of_a_signature_near_the_limit_follows_the_base() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        // Two votes that disagree: undecided, with one statement counted
+        f.script(vec![
+            vote(Some("based_in"), Some("forward")),
+            vote(None, None),
+        ]);
+        f.run().await?;
+        assert_eq!(f.binding().await?.status, "undecided");
+        assert_eq!(f.binding().await?.statement_count, 1);
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,object_id,layer,phrase)
+             SELECT gen_random_uuid(), s.kb_id, s.subject_id, s.object_id, 'open', 'based in'
+               FROM (SELECT * FROM facts WHERE kb_id=$1 AND layer='open' LIMIT 1) s,
+                    generate_series(1, $2)",
+        )
+        .bind(f.kb)
+        .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
+        .execute(&f.pool)
+        .await?;
+        let asked = f.requests().len();
+        f.run().await?;
+        assert_eq!(f.requests().len(), asked, "counting asks no model");
+        assert_eq!(
+            f.binding().await?.statement_count,
+            phrase_bindings::BIND_AT_ONCE_LIMIT + 1
+        );
+
+        // What the review route does: the signature as its stored row has it
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM phrase_bindings WHERE kb_id=$1")
+            .bind(f.kb)
+            .fetch_one(&f.pool)
+            .await?;
+        let stored = phrase_bindings::signature_of(&f.pool, f.kb, id)
+            .await?
+            .context("the stored signature")?;
+        let votes = json!({ "person": { "property": "based_in", "direction": "forward" } });
+        let refused = phrase_bindings::decide_with_delivery(
+            &f.pool,
+            f.kb,
+            &stored,
+            Decision {
+                relation_type_id: Some(f.based_in),
+                direction: Some("forward"),
+                status: "bound",
+                votes: &votes,
+                decided_by: "person",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(utopia_core::AppError::Validation(_))),
+            "{refused:?}"
+        );
+        assert_eq!(f.binding().await?.status, "undecided");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

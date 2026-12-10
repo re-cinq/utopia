@@ -204,6 +204,11 @@ pub struct Binding {
     pub marks: Option<String>,
     /// The time the aligner asked about marks; NULL = never asked. Once asked with no value it is not asked again, it waits for a person (0053 revision)
     pub marks_asked_at: Option<DateTime<Utc>>,
+    /// The number of statements under the signature when it was last judged or counted ([`refresh_counts`])
+    pub statement_count: i64,
+    /// The judgment left this signature to a person because it carries too many statements to bind at once
+    /// ([`TOO_MANY_STATEMENTS`])
+    pub left_for_size: bool,
 }
 
 impl Binding {
@@ -234,7 +239,8 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT phrase, subject_type_id, object_type_id, object_is_value,
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
-                marks_asked_at
+                marks_asked_at, statement_count::bigint AS statement_count,
+                COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -300,7 +306,8 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
         "SELECT b.phrase, b.subject_type_id, b.object_type_id, b.object_is_value,
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
-                b.marks, b.marks_asked_at
+                b.marks, b.marks_asked_at, b.statement_count::bigint AS statement_count,
+                COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -340,6 +347,60 @@ pub fn binds_too_many(
                 && b.relation_type_id == Some(relation_type_id)
                 && b.direction.as_deref() == Some(direction)
         })
+}
+
+/// The reason recorded on a judgment that left a signature to a person for its size (`votes.reason`).
+pub const TOO_MANY_STATEMENTS: &str = "too_many_statements";
+
+/// Whether a signature's stored count is worth keeping current: it, or the count just taken, is within reach of
+/// [`BIND_AT_ONCE_LIMIT`]. Small signatures change with every push, and writing each of them every round would be
+/// thousands of rows for nothing.
+pub fn count_matters(stored: i64, current: i64) -> bool {
+    stored != current && stored.max(current) > BIND_AT_ONCE_LIMIT / 2
+}
+
+/// Store the counts just taken on these signatures' judgments. A person binds from the stored row
+/// ([`signature_of`]), so the limit there is only as good as this count: without it a signature judged at ninety
+/// thousand statements and grown to three million would still be bound by one click.
+pub async fn refresh_counts(
+    pool: &PgPool,
+    kb_id: Uuid,
+    sigs: &[&PhraseSignature],
+) -> AppResult<u64> {
+    if sigs.is_empty() {
+        return Ok(0);
+    }
+    let phrases: Vec<String> = sigs.iter().map(|s| normalize(&s.phrase)).collect();
+    let subjects: Vec<Option<Uuid>> = sigs.iter().map(|s| s.subject_type_id).collect();
+    let objects: Vec<Option<Uuid>> = sigs
+        .iter()
+        .map(|s| s.object_type_id.filter(|_| !s.object_is_value))
+        .collect();
+    let values: Vec<bool> = sigs.iter().map(|s| s.object_is_value).collect();
+    let counts: Vec<i32> = sigs
+        .iter()
+        .map(|s| i32::try_from(s.count).unwrap_or(i32::MAX))
+        .collect();
+    Ok(sqlx::query(
+        "UPDATE phrase_bindings b
+            SET statement_count = v.count
+           FROM unnest($2::text[], $3::uuid[], $4::uuid[], $5::boolean[], $6::int[])
+                AS v(phrase, subject_type_id, object_type_id, object_is_value, count)
+          WHERE b.kb_id = $1 AND b.phrase = v.phrase
+            AND b.subject_type_id IS NOT DISTINCT FROM v.subject_type_id
+            AND b.object_type_id IS NOT DISTINCT FROM v.object_type_id
+            AND b.object_is_value = v.object_is_value
+            AND b.statement_count <> v.count",
+    )
+    .bind(kb_id)
+    .bind(&phrases)
+    .bind(&subjects)
+    .bind(&objects)
+    .bind(&values)
+    .bind(&counts)
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 /// What a judgment writes.

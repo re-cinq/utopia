@@ -238,7 +238,7 @@ fn undecided(
             declared(&sig, props, closure).is_some()
                 && !existing
                     .get(key)
-                    .is_some_and(|b| settled(b, &sig, props, closure))
+                    .is_some_and(|b| b.left_for_size || settled(b, &sig, props, closure))
         })
         .collect()
 }
@@ -294,6 +294,25 @@ pub(crate) async fn bind_declared(
             p.id,
             Direction::Forward.as_str(),
         ) {
+            // Written down, so the queue shows it to a person even where no model is configured, and so the next
+            // push sees the row and does not count the base's signatures again to reach the same answer (`undecided`)
+            phrase_bindings::decide(
+                pool,
+                kb_id,
+                s,
+                Decision {
+                    relation_type_id: None,
+                    direction: None,
+                    status: "undecided",
+                    votes: &serde_json::json!({ "reason": phrase_bindings::TOO_MANY_STATEMENTS,
+                                                "statements": s.count, "declared": p.key }),
+                    decided_by: "ontology",
+                    basis: None,
+                    marks: None,
+                    marks_asked: false,
+                },
+            )
+            .await?;
             continue;
         }
         if phrase_bindings::decide(
@@ -810,6 +829,16 @@ async fn align_phrases_locked(
         .into_iter()
         .map(|b| (b.key(), b))
         .collect();
+    // A person binds from the stored row, so the stored count of a signature near the limit follows this round's count
+    let recounted: Vec<&PhraseSignature> = sigs
+        .iter()
+        .filter(|s| {
+            existing
+                .get(&s.key())
+                .is_some_and(|b| phrase_bindings::count_matters(b.statement_count, s.count))
+        })
+        .collect();
+    phrase_bindings::refresh_counts(pool, kb_id, &recounted).await?;
     // The candidates and fingerprint of each live signature at this moment. Candidates are matched through inheritance; if there are many, they are cut to a short list by relevance; the fingerprint covers all
     // inputs to the judgement (0053), and the short list is included: if the list changes, ask again
     let full = consider(&sigs, &props, &closure, &versions, None);
@@ -1214,7 +1243,7 @@ async fn align_phrases_locked(
                 .and_then(|(k, d, _)| by_key.get(k.as_str()).map(|p| (p, *d)));
             if let Some((p, d)) = chosen {
                 if phrase_bindings::binds_too_many(s, existing.get(&s.key()), p.id, d.as_str()) {
-                    record["reason"] = serde_json::json!("too_many_statements");
+                    record["reason"] = serde_json::json!(phrase_bindings::TOO_MANY_STATEMENTS);
                     record["statements"] = serde_json::json!(s.count);
                     if phrase_bindings::decide(
                         pool,

@@ -27,12 +27,19 @@ that is about half an hour of projection. The largest signature bound on that ba
 **The aligner leaves a larger signature to a person.** Two agreeing votes are recorded with the reason
 `too_many_statements` and the statement count, the signature is `undecided`, and its fingerprint is stored, so an
 unchanged base does not ask the model again.
-**A person who binds it is refused with the count and the limit, by every path that writes a binding.**
+**A person who binds it is refused with the count and the limit, by every path that writes a binding.** The review
+page shows the refusal.
 **A signature that already stands bound the same way may be judged again, however far it has grown: that projects nothing
 new.** ([validated by a_signature_too_large_to_bind_at_once_is_left_to_a_person_who_is_told_why](crates/utopia-server/src/phrase_alignment_tests.rs#L1629))
 
-**The ontology does not bind a declared relation over the limit either.** It writes no row, and the aligner records the
-signature for a person on its next round. ([validated by the_ontology_does_not_bind_a_declared_relation_over_the_limit](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L526))
+**The ontology does not bind a declared relation over the limit either. It records the signature as `undecided` with the
+same reason,** so the queue shows it where no model is configured, **and a later push does not judge it again.** Without
+the row every push would count the base's signatures to reach the same answer (RC-011).
+([validated by the_ontology_does_not_bind_a_declared_relation_over_the_limit](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L526))
+
+**The stored count of a signature near the limit follows the base.** A person binds from the stored row, which held the
+count taken at the last judgment. Each alignment round writes the count it just took onto the rows where the stored or
+the new count is above half the limit. ([validated by the_stored_count_of_a_signature_near_the_limit_follows_the_base](crates/utopia-server/src/phrase_alignment_tests.rs#L1721))
 
 ## Consequences
 
@@ -45,3 +52,8 @@ statements that arrived since the last one.
 
 The limit counts one signature. Many signatures bound in one round can still add up to a long recompute: the round of
 9 Dec bound 1,698 signatures with 560,273 statements besides `ranges`.
+
+Not covered: a signature bound to a state relation over the limit whose statements wait for `marks`. Setting `marks`
+releases them all at once, and that path is not limited. A count is one alignment round old at most; a workspace
+without a model runs no round, so its stored counts stay as judged. A signature that shrinks below the limit stays
+with the person.

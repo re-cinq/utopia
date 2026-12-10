@@ -547,9 +547,22 @@ async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyh
         .execute(&rig.pool)
         .await?;
         assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 0);
-        assert!(rig.bindings().await?.is_empty());
+        // Written down for a person, model or no model, and recognizable to the next push
+        let left = rig.bindings().await?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].status, "undecided");
+        assert_eq!(left[0].decided_by, "ontology");
+        assert!(left[0].left_for_size);
+        assert_eq!(left[0].statement_count, phrase_bindings::BIND_AT_ONCE_LIMIT + 1);
+        let before = left[0].decided_at;
+        assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 0);
+        assert_eq!(rig.bindings().await?[0].decided_at, before, "not judged again on every push");
 
-        // At the limit it binds as before
+        // An unjudged signature at the limit binds as before
+        sqlx::query("DELETE FROM phrase_bindings WHERE kb_id=$1")
+            .bind(rig.kb)
+            .execute(&rig.pool)
+            .await?;
         sqlx::query(
             "DELETE FROM facts WHERE id = (SELECT id FROM facts WHERE kb_id=$1 AND layer='open'
                                             AND id NOT IN (SELECT fact_id FROM fact_evidence) LIMIT 1)",

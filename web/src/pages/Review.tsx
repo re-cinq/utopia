@@ -1544,6 +1544,8 @@ export function Review() {
     // 202// 202: the judgment was accepted; the typed graph is recomputed in the background. When done, the `review` / `graph` events refresh
     // the queue and graph; here we only tell the person 'saved', without making up a number
     onSuccess: () => toast.success(S.review.alignmentAccepted),
+    // A binding can be refused, for one when the signature carries too many statements to bind at once: say why
+    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
     onSettled: invalidate,
   });
   const alignmentRuleAction = useMutation({
