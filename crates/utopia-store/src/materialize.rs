@@ -360,7 +360,13 @@ pub(crate) async fn copy_rest(
 /// the pod rolled back whole, so no recompute of that base finished. A run that reaches this number commits what it
 /// wrote and queues the next run in the same transaction. Nothing else is needed to resume: a statement that has its
 /// typed row is no longer due.
-pub const WRITTEN_PER_RUN: u64 = 100_000;
+///
+/// The run's transaction also holds row locks on the facts it touched until it commits, and other jobs wait for them.
+/// Under load the internal cluster's largest base wrote about 15 rows a second, so 100,000 rows were a transaction of
+/// nearly two hours, and on 10 Dec 2026 statement extractions waiting for its locks took all 44 pool connections and
+/// stopped the worker. 10,000 rows are about ten minutes there. Each run reads the due statements again first, which
+/// costs minutes on such a base, so the limit is not set lower.
+pub const WRITTEN_PER_RUN: u64 = 10_000;
 
 /// Which part of a recompute a run does (RC-054).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
