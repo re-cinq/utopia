@@ -133,7 +133,8 @@ async fn a_read_token_of_a_base_viewer_reads_extractions_and_exports_with_its_id
         .fetch_one(&f.pool)
         .await?;
         anyhow::ensure!(
-            actor == Some(f.viewer) && detail == json!({ "format": "ttl", "token_id": token_id }),
+            actor == Some(f.viewer)
+                && detail == json!({ "format": "ttl", "scope": "all", "token_id": token_id }),
             "{actor:?} {detail}"
         );
         anyhow::Ok(())
