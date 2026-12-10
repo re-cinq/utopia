@@ -80,7 +80,7 @@ Membership is the marker. `attested_by` is left alone.
 **Proposal: a set accepts a predicate only when it is a relation declared `eternal` and no `phrase_bindings` row with status `bound` points at it.**
 
 - `eternal` and undated means no timeline engine ever rewrites the row, which removes the recompute and the date-rewrite cases.
-- No bound phrase means no statement of the base can be projected into the same relation, so edges and statements never share a fact. Lore's `covers`, `defines`, `references`, `contains`, `validated_by`, `violated_by` and `implemented_by` are all declared `eternal` (ontology `utopia:temporal "eternal"`), but their phrases are bound today. A relation therefore moves over in this order: the caller stops pushing the relation in statement items and tombstones them; the source is swept and the recompute settles, retiring the typed rows; a person unbinds the phrase; then the first edge write.
+- No bound phrase means no statement of the base can be projected into the same relation, so edges and statements never share a fact. Lore's `covers`, `defines`, `references`, `contains`, `validated_by`, `violated_by` and `implemented_by` are all declared `eternal` (ontology `utopia:temporal "eternal"`), but their phrases are bound today by the ontology import (RC-054). A relation therefore moves over in this order: the caller stops pushing the relation in statement items and tombstones them; the source is swept and the recompute settles, retiring the typed rows; a person unbinds the phrase; then the first edge write.
 - Alternative considered: accept any `eternal` relation and rely on "never adopt" (step 3) alone. Simpler switch-over, but a relation then has two kinds of rows for one triple while both writers are live, and readers would see both. Rejected for that.
 
 ### Point for agreement 2: the node level (to decide together)
@@ -95,7 +95,7 @@ Lore's runner measures coverage per test file: every test of a file is given the
 
 `callers` reads `references` between definitions, and the code part of context assembly reads `graphContext` (derived spec documents); neither reads coverage. So the node level of coverage does not touch them. It would if `references` moved to files too: then `callers` loses its definitions, and that is the real cost of B as a rule for every relation.
 
-**Recommendation (not decided):** B for coverage now, set key `test:<test file>><covered file>`; definitions stay the nodes of `references` and `defines` until `callers` can map lines to definitions itself; C when a runner reports per-test coverage. The numbers for re-cinq/lore-security are on the PR.
+**Recommendation (not decided):** B for coverage now, set key `test:<test file>><covered file>`; definitions stay the nodes of `references` and `defines` until `callers` can map lines to definitions itself; C when a runner reports per-test coverage. Numbers for re-cinq/lore-security (local full run: 2,146 test files, 18,116 tests, 2,438 covered files): per (test file, covered file) A gives p50 11, p99 191, max 873 edges, but 68 of 116,138 sets pass 256 KiB on long test names; B gives p50 3, p99 26, max 59 member rows, 494,181 in all; C gives p99 403, max 6,876, 43 sets over 2,000. Today's item route carries 4.8 million range values.
 
 ## Consequences
 
