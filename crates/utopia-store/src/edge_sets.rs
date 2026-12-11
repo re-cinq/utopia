@@ -267,7 +267,7 @@ async fn classes_of_kinds(
 /// new one. Answers the map and how many were created.
 ///
 /// One query finds the names the base holds (the same match `create_entity` repeats under its lock: exact
-/// `canonical_name`, the class, not merged, not a described thing). Each missing name goes through the
+/// `canonical_name` or a live `known_as` name fact, which a merge leaves on the survivor, the class, not merged, not a described thing). Each missing name goes through the
 /// existing creation path, one short transaction each, outside the transaction that replaces the set.
 async fn resolve_names(
     pool: &PgPool,
@@ -281,14 +281,27 @@ async fn resolve_names(
         .into_iter()
         .collect();
     let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
-        "SELECT DISTINCT ON (e.type_id, e.canonical_name) e.type_id, e.canonical_name, e.id
-           FROM entities e
-          WHERE e.kb_id = $1 AND lower(e.canonical_name) = ANY($2)
-            AND e.merged_into IS NULL AND e.description IS NULL AND e.type_id IS NOT NULL
-          ORDER BY e.type_id, e.canonical_name, e.id",
+        "SELECT DISTINCT ON (type_id, name) type_id, name, id FROM (
+             SELECT e.type_id, e.canonical_name AS name, e.id, 0 AS by_alias
+               FROM entities e
+              WHERE e.kb_id = $1 AND lower(e.canonical_name) = ANY($2)
+                AND e.merged_into IS NULL AND e.description IS NULL AND e.type_id IS NOT NULL
+             UNION ALL
+             SELECT e.type_id, v.name, e.id, 1
+               FROM (SELECT nf.subject_id, nf.predicate_id, nf.object_value->>'value' AS name FROM facts nf
+                      WHERE nf.kb_id = $1 AND nf.invalidated_at IS NULL
+                        AND lower(nf.object_value->>'value') = ANY($2)
+                     OFFSET 0) v
+               JOIN relation_types nr ON nr.id = v.predicate_id
+               JOIN entities e ON e.id = v.subject_id
+              WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $3
+                AND e.merged_into IS NULL AND e.description IS NULL AND e.type_id IS NOT NULL
+           ) holders
+          ORDER BY type_id, name, by_alias, id",
     )
     .bind(kb_id)
     .bind(&lowered)
+    .bind(crate::names::KNOWN_AS)
     .fetch_all(pool)
     .await?;
     let mut held: HashMap<(Uuid, String), Uuid> = rows

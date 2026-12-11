@@ -815,6 +815,47 @@ async fn a_merge_of_two_subjects_keeps_both_sets_edges_to_the_same_object() -> a
 }
 
 #[tokio::test]
+async fn a_name_merged_into_another_entity_resolves_to_the_survivor_on_the_next_push(
+) -> anyhow::Result<()> {
+    in_base(|base| async move {
+        let from_x = covers("o/r:x.ts", "o/r:z.ts", None);
+        let from_y = covers("o/r:y.ts", "o/r:z.ts", None);
+        base.write("a", "r1", &[from_x]).await?;
+        base.write("b", "r1", std::slice::from_ref(&from_y)).await?;
+        let entity = |name: &'static str| {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = $2",
+            )
+            .bind(base.kb)
+            .bind(name)
+            .fetch_one(&base.pool)
+        };
+        let (x, y) = (entity("o/r:x.ts").await?, entity("o/r:y.ts").await?);
+        utopia_store::resolution::merge_entities(&base.pool, base.kb, y, x, None, "test").await?;
+
+        base.write("b", "r2", &[from_y]).await?;
+
+        let live_named_y = base
+            .count(
+                "SELECT count(*) FROM entities
+                  WHERE kb_id = $1 AND merged_into IS NULL AND lower(canonical_name) = 'o/r:y.ts'",
+            )
+            .await?;
+        let page =
+            edge_sets::read_by_name(&base.pool, base.kb, base.source.id, "o/r:z.ts", None, 1000)
+                .await?;
+        let subject_of_b = page
+            .edges
+            .iter()
+            .find(|edge| edge.set == "b")
+            .map(|edge| edge.subject.id);
+        assert_eq!((live_named_y, subject_of_b), (0, Some(x)));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn undoing_a_merge_gives_each_set_its_own_edge_back() -> anyhow::Result<()> {
     in_base(|base| async move {
         let mut from_x = covers("o/r:x.ts", "o/r:z.ts", Some([3, 4]));
