@@ -1111,10 +1111,29 @@ async fn a_retrieval_error_judges_only_words_without_a_decision() -> anyhow::Res
             "the decided word keeps its decision and fingerprint"
         );
         anyhow::ensure!(by_word["firm"].status == "bound", "the new word gets a class despite the failed search");
-        let jobs = align_types_jobs(&f).await?;
-        anyhow::ensure!(jobs.is_empty(), "the base is not queued again, got {jobs:?}");
+        // Not queued again at once; one retry round later, for the decided word that was left out
+        let queued: Vec<(Value, bool)> = sqlx::query_as(
+            "SELECT payload, run_at > now() + interval '5 minutes' FROM jobs
+              WHERE kind='align_types' AND payload->>'kb_id'=$1 AND status='queued'",
+        )
+        .bind(f.kb.to_string())
+        .fetch_all(&f.pool)
+        .await?;
+        anyhow::ensure!(
+            queued.len() == 1
+                && queued[0].0.get("search_retry") == Some(&json!(true))
+                && queued[0].1,
+            "only one later retry is queued, got {queued:?}"
+        );
         f.run().await?;
         anyhow::ensure!(f.requests().len() == 2, "while the search keeps failing nothing more is asked");
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind='align_types' AND payload->>'kb_id'=$1 AND status='queued'",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        anyhow::ensure!(queued == 1, "a failing retry does not pile up rounds, got {queued}");
         anyhow::Ok(())
     }
     .await;

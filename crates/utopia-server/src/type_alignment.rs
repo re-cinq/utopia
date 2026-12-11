@@ -35,6 +35,8 @@ const BATCH: usize = 20;
 const CANDIDATES: i64 = 10;
 /// With no embedding model, the whole table is given when there are no more classes than this.
 const WHOLE_LIST_LIMIT: usize = 60;
+/// After a round whose class search failed, the decided words it left out are checked again this much later (RC-057).
+const SEARCH_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// One vote: which key this category word picked (None = no class matches).
 type Vote = Option<String>;
@@ -59,6 +61,13 @@ async fn candidates_for(
     sigs: &[&KindWordSignature],
     classes: &[EntityType],
 ) -> anyhow::Result<Candidates> {
+    // No class at all: nothing to search for. The caller records every word as "none" without the model, and that must not depend on the embedding endpoint
+    if classes.is_empty() {
+        return Ok(Candidates {
+            ids: vec![Vec::new(); sigs.len()],
+            retrieval_failed: false,
+        });
+    }
     let queries: Vec<String> = sigs
         .iter()
         .map(|s| format!("{}: {}", s.kind_word, s.examples.join(", ")))
@@ -238,9 +247,26 @@ async fn align_types_locked(
             }
         })
         .collect();
+    // The decided words left out still have to be checked once the search works: this round may be the only one an ontology edit queued. A later round is
+    // queued after a pause, deduplicated, and while the search keeps failing each such round only fails the search again, without asking the model about them
+    let kept = if retrieval_failed {
+        sigs.len() - todo.len()
+    } else {
+        0
+    };
     if retrieval_failed {
-        let kept = sigs.len() - todo.len();
         tracing::warn!(%kb_id, judged = todo.len(), kept, "category word alignment: candidate search failed, only words without a decision are judged this round");
+    }
+    // Its own payload: a plain `{kb_id}` job queued by a document must still run at once, and is not to be folded into this delayed one. Deduplicated
+    // against queued ones only, so a retry round that finds the search still failing queues the next
+    if kept > 0 {
+        utopia_store::jobs::enqueue_unless_queued_after(
+            pool,
+            "align_types",
+            serde_json::json!({ "kb_id": kb_id, "search_retry": true }),
+            SEARCH_RETRY,
+        )
+        .await?;
     }
     let attempted: HashSet<String> = todo.iter().map(|s| s.kind_word.clone()).collect();
     // Written in this round, or already decided by a person and not overwritten by the agent. Asked but not concluded does not count; see the wrap-up

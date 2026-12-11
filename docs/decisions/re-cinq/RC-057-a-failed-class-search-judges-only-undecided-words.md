@@ -38,6 +38,15 @@ the fallback candidates would find them all expired and queue the base again at 
 differs and only that word is judged again. This needs no new state: the stored fingerprint already says which
 candidates a decision saw.
 
+**The decided words left out are checked again ten minutes later.** Such a round may be the only one an ontology edit
+queued, so it queues one later round (`{"kb_id", "search_retry": true}`), deduplicated against queued rounds. A retry
+that finds the search still failing asks the model nothing about decided words and queues the next one, so the retries
+cost one failed search every ten minutes and end with the outage. A plain round queued by a document keeps running at
+once. ([validated by a_retrieval_error_judges_only_words_without_a_decision](crates/utopia-server/src/type_alignment_tests.rs#L1080))
+
+**A base without classes does not search.** Every word is recorded as "none" without the model, as before, whether or
+not the embedding endpoint answers.
+
 **The failure stays visible.** The round logs that the search failed and how many words it judged and kept.
 
 New words still get a class while the search is down, as #894 requires.
@@ -45,8 +54,8 @@ New words still get a class while the search is down, as #894 requires.
 
 ## Consequences
 
-- A class changed while the search is down is not seen by decided words until a round with a working search runs.
-  Every new document and every ontology edit queues such a round, so the delay ends with the outage.
+- A class changed while the search is down is not seen by decided words until a round with a working search runs: at
+  the latest the retry ten minutes after the search works again.
 - A round still holds the base's lock for as long as it has words to judge. A base whose classes really change, or a
   first alignment of a large base, can still run for hours. Ending a round after a bounded number of words and queueing
   its continuation, as RC-054 does for recomputes, is a separate change.
