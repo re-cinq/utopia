@@ -1,9 +1,9 @@
-//! 0070 decision 4: every materialize run fills in the source statements' evidence and role words on live typed rows, not only when a row is created or merged.
+//! 0070 decision 4: every materialization fills the evidence and role words of the source statements onto live typed rows, not only when a row is built or merged.
 //!
 //! A bound statement says `lines: 40-52` and is materialized into a typed row; the source re-pushes the same external_id,
 //! the old chunk is superseded and the new one says `lines: 58-70`; after materializing again, the typed row reads only 58-70.
 //!
-//! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
+//! Skips rather than fails without `UTOPIA_DATABASE_URL`. Builds and tears down its own data, never touches an existing base.
 
 use sqlx::PgPool;
 use utopia_store::materialize::materialize;
@@ -99,7 +99,7 @@ async fn a_re_push_that_moves_lines_moves_the_typed_rows_lines_too() -> anyhow::
         .execute(&pool)
         .await?;
 
-        // One chunk of one document: the statement says lines on this chunk
+        // A chunk of a document: the statement says lines on this chunk
         let doc = Uuid::now_v7();
         sqlx::query("INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'ci.json', 'ci')")
             .bind(doc)
@@ -206,7 +206,7 @@ async fn a_re_push_that_moves_lines_moves_the_typed_rows_lines_too() -> anyhow::
             )
         );
 
-        // Re-push again: the new chunk is superseded and a third one carries a mood, so the source no longer counts and the typed row retires on the next run
+        // Re-push again: the new chunk is superseded, the third carries mood; the source no longer counts, and the typed row retires next round
         let mood_chunk = Uuid::now_v7();
         sqlx::query("UPDATE chunks SET superseded_at = now() WHERE id = $1")
             .bind(new_chunk)

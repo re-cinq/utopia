@@ -488,9 +488,10 @@ async fn neighbours_are_refused_to_a_reader_without_access() -> anyhow::Result<(
     result
 }
 
-/// The read queries through the interactive pool: with every interactive connection held it answers 500
+/// The read queries through the interactive pool: with every interactive connection held it answers 504 `timed_out`
 #[tokio::test]
-async fn neighbours_answer_500_when_every_interactive_connection_is_held() -> anyhow::Result<()> {
+async fn neighbours_answer_504_timed_out_when_every_interactive_connection_is_held(
+) -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
@@ -503,7 +504,7 @@ async fn neighbours_answer_500_when_every_interactive_connection_is_held() -> an
         let (status, answer) = f.ask(f.kb, &f.session, body).await?;
         drop(held);
         anyhow::ensure!(
-            status == StatusCode::INTERNAL_SERVER_ERROR,
+            status == StatusCode::GATEWAY_TIMEOUT && answer["code"] == "timed_out",
             "{status}: {answer}"
         );
         anyhow::Ok(())

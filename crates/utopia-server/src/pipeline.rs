@@ -225,13 +225,14 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     let search = state.search.clone();
     let kb = doc.kb_id.to_string();
     let did = document_id.to_string();
-    tokio::task::spawn_blocking(move || search.reindex_document(&kb, &did, &chunk_pairs)).await??;
+    tokio::task::spawn_blocking(move || search.reindex_document_owned(&kb, &did, chunk_pairs))
+        .await??;
 
     // 4. Embedding (done only when the workspace has an embedding model configured; with none it is still ready, and BM25 search is available)
     // A statements single chunk keeps the full JSON contract, which may exceed the embedding model's input limit;
     // deterministic extraction should not be blocked by that (#1375)
     if !pushed_statements {
-        if let Some((settings, client)) = embedder(state, doc.kb_id, settings.as_ref()) {
+        if let Some((settings, client)) = embedder(settings.as_ref()) {
             if !documents::set_status_if_current(&state.pool, input, "embedding").await? {
                 return Ok(());
             }
@@ -295,7 +296,7 @@ pub async fn memory_ingest(
     // Embed one sentence at a time: a sentence that cannot be embedded is left without a vector and everything else proceeds. The log is a document that keeps growing;
     // previously all chunks lacking vectors were embedded together and one error failed the whole task, so a sentence that could not be embedded blocked every
     // new memory from then on: the index was not rebuilt, extraction not queued, and `remember` still answered "recorded" (#1187)
-    if let Some((settings, client)) = embedder(state, doc.kb_id, settings.as_ref()) {
+    if let Some((settings, client)) = embedder(settings.as_ref()) {
         embed_each(state, settings, &client, document_id).await?;
     }
 
@@ -307,7 +308,7 @@ pub async fn memory_ingest(
     let search = state.search.clone();
     let kb = doc.kb_id.to_string();
     let did = document_id.to_string();
-    tokio::task::spawn_blocking(move || search.reindex_document(&kb, &did, &pairs)).await??;
+    tokio::task::spawn_blocking(move || search.reindex_document_owned(&kb, &did, pairs)).await??;
 
     if settings.as_ref().is_some_and(|s| s.chat_ready()) {
         utopia_store::documents::set_graph_status(&state.pool, document_id, "queued").await?;
@@ -318,7 +319,6 @@ pub async fn memory_ingest(
                 "proposed_by": proposer.user_id,
                 "proposed_token": proposer.token_id,
             }),
-            3,
         )
         .await?;
     }
@@ -361,13 +361,9 @@ async fn embed_each(
 }
 
 /// A client exists only when the workspace has an embedding model configured; settings and the client are handed out together, since the gate permit must be taken from the settings.
-fn embedder<'a>(
-    state: &AppState,
-    kb_id: Uuid,
-    settings: Option<&'a LlmSettings>,
-) -> Option<(&'a LlmSettings, LlmClient)> {
+fn embedder(settings: Option<&LlmSettings>) -> Option<(&LlmSettings, LlmClient)> {
     let s = settings?;
-    llm_util::embed_client(s).map(|client| (s, state.observed(client, kb_id)))
+    llm_util::embed_client(s).map(|c| (s, c))
 }
 
 /// Embed all of this document's chunks that still lack a vector; returns how many were embedded. Shared by document ingestion and memory ingestion:

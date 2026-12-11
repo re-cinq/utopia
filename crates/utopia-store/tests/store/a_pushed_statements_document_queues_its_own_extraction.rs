@@ -130,7 +130,7 @@ async fn enqueueing_a_statements_document_queues_extract_statements() -> anyhow:
     let pool = PgPool::connect(&url).await?;
     let seeded = seed(&pool, Some("statements"), 1).await?;
 
-    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0]), 3).await?;
+    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0])).await?;
     let rows = queued(&pool, &seeded).await?;
 
     tidy(&pool, &seeded).await?;
@@ -146,7 +146,7 @@ async fn enqueueing_an_api_document_queues_extract_document() -> anyhow::Result<
     let pool = PgPool::connect(&url).await?;
     let seeded = seed(&pool, Some("api"), 1).await?;
 
-    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0]), 3).await?;
+    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0])).await?;
     let rows = queued(&pool, &seeded).await?;
 
     tidy(&pool, &seeded).await?;
@@ -162,7 +162,7 @@ async fn enqueueing_a_document_with_no_source_queues_extract_document() -> anyho
     let pool = PgPool::connect(&url).await?;
     let seeded = seed(&pool, None, 1).await?;
 
-    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0]), 3).await?;
+    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0])).await?;
     let rows = queued(&pool, &seeded).await?;
 
     tidy(&pool, &seeded).await?;
@@ -180,30 +180,12 @@ async fn enqueueing_a_statements_document_twice_leaves_one_extract_statements() 
     let seeded = seed(&pool, Some("statements"), 1).await?;
     let payload = document_payload(seeded.documents[0]);
 
-    jobs::enqueue_extraction(&pool, payload.clone(), 3).await?;
-    jobs::enqueue_extraction(&pool, payload, 3).await?;
+    jobs::enqueue_extraction(&pool, payload.clone()).await?;
+    jobs::enqueue_extraction(&pool, payload).await?;
     let rows = queued(&pool, &seeded).await?;
 
     tidy(&pool, &seeded).await?;
     assert_eq!(rows, expected("extract_statements", &seeded));
-    Ok(())
-}
-
-#[tokio::test]
-async fn enqueueing_a_statements_document_with_an_old_extract_document_queued_adds_nothing(
-) -> anyhow::Result<()> {
-    let Some(url) = utopia_store::test_db::url() else {
-        return Ok(());
-    };
-    let pool = PgPool::connect(&url).await?;
-    let seeded = seed(&pool, Some("statements"), 1).await?;
-    queue_legacy(&pool, "extract_document", seeded.documents[0]).await?;
-
-    jobs::enqueue_extraction(&pool, document_payload(seeded.documents[0]), 3).await?;
-    let rows = queued(&pool, &seeded).await?;
-
-    tidy(&pool, &seeded).await?;
-    assert_eq!(rows, expected("extract_document", &seeded));
     Ok(())
 }
 

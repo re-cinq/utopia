@@ -58,6 +58,8 @@ pub struct AppConfig {
     pub default_embed_base_url: Option<String>,
     pub default_embed_model: Option<String>,
     pub default_embed_dim: Option<i32>,
+    /// Whether the model defaults are locked for every workspace. `UTOPIA_LOCK_MODEL_DEFAULTS`
+    pub lock_model_defaults: bool,
 }
 
 impl Default for AppConfig {
@@ -82,6 +84,7 @@ impl Default for AppConfig {
             default_embed_base_url: None,
             default_embed_model: None,
             default_embed_dim: None,
+            lock_model_defaults: false,
         }
     }
 }
@@ -129,6 +132,7 @@ impl AppConfig {
             embed_base_url: self.default_embed_base_url.clone(),
             embed_model: self.default_embed_model.clone(),
             embed_dim: self.default_embed_dim,
+            locked: self.lock_model_defaults,
         }
     }
 
@@ -271,6 +275,44 @@ mod tests {
                     ),
                     embed_model: Some("google/gemini-embedding-001".to_string()),
                     embed_dim: Some(3072),
+                    locked: false,
+                }
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn lock_model_defaults_true_locks_the_gemini_model_defaults() {
+        Jail::expect_with(|jail| {
+            jail.set_env("UTOPIA_DATABASE_URL", "postgres://u:p@db:5432/utopia");
+            jail.set_env(
+                "UTOPIA_DEFAULT_CHAT_BASE_URL",
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+            );
+            jail.set_env("UTOPIA_DEFAULT_CHAT_MODEL", "google/gemini-3-flash-preview");
+            jail.set_env(
+                "UTOPIA_DEFAULT_EMBED_BASE_URL",
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global",
+            );
+            jail.set_env("UTOPIA_DEFAULT_EMBED_MODEL", "google/gemini-embedding-001");
+            jail.set_env("UTOPIA_DEFAULT_EMBED_DIM", "3072");
+            jail.set_env("UTOPIA_LOCK_MODEL_DEFAULTS", "true");
+            assert_eq!(
+                AppConfig::load().unwrap().model_defaults(),
+                ModelDefaults {
+                    chat_base_url: Some(
+                        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+                            .to_string()
+                    ),
+                    chat_model: Some("google/gemini-3-flash-preview".to_string()),
+                    embed_base_url: Some(
+                        "https://aiplatform.googleapis.com/v1/projects/p/locations/global"
+                            .to_string()
+                    ),
+                    embed_model: Some("google/gemini-embedding-001".to_string()),
+                    embed_dim: Some(3072),
+                    locked: true,
                 }
             );
             Ok(())

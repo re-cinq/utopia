@@ -58,6 +58,9 @@ fn settings_view(own: Option<&LlmSettings>, defaults: &ModelDefaults) -> serde_j
         default_fields.insert("embed_model".into(), json!(defaults.embed_model));
         default_fields.insert("embed_dim".into(), json!(defaults.embed_dim));
     }
+    if defaults.locks_chat() || defaults.locks_embeddings() {
+        default_fields.insert("locked".into(), json!(true));
+    }
     if !default_fields.is_empty() {
         view["defaults"] = default_fields.into();
     }
@@ -78,6 +81,58 @@ pub struct PutSettingsReq {
     pub embed_dim: Option<i32>,
 }
 
+fn nonempty(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn refuse_naming(
+    locked: bool,
+    fields: [&Option<String>; 3],
+    message: &str,
+) -> utopia_core::AppResult<()> {
+    if locked && fields.into_iter().any(|field| nonempty(field).is_some()) {
+        return Err(utopia_core::AppError::CodedForbidden {
+            code: "model_settings_locked",
+            message: message.into(),
+        });
+    }
+    Ok(())
+}
+
+/// The request `put` stores under the deployment's lock: a locked group the request names is refused, and a locked group keeps what the workspace's row holds.
+fn under_lock(
+    mut req: PutSettingsReq,
+    defaults: &ModelDefaults,
+    own: Option<&LlmSettings>,
+) -> utopia_core::AppResult<PutSettingsReq> {
+    refuse_naming(
+        defaults.locks_chat(),
+        [&req.chat_base_url, &req.chat_model, &req.chat_api_key],
+        "the chat model is set by the deployment",
+    )?;
+    refuse_naming(
+        defaults.locks_embeddings(),
+        [&req.embed_base_url, &req.embed_model, &req.embed_api_key],
+        "the embedding model is set by the deployment",
+    )?;
+    if defaults.locks_chat() {
+        req.chat_base_url = own.and_then(|row| row.chat_base_url.clone());
+        req.chat_model = own.and_then(|row| row.chat_model.clone());
+        req.chat_api_key = None;
+    }
+    if defaults.locks_embeddings() {
+        req.embed_base_url = own.and_then(|row| row.embed_base_url.clone());
+        req.embed_model = own.and_then(|row| row.embed_model.clone());
+        req.embed_dim = own.and_then(|row| row.embed_dim);
+        req.embed_api_key = None;
+    }
+    Ok(req)
+}
+
 pub async fn put(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -85,12 +140,13 @@ pub async fn put(
     Json(req): Json<PutSettingsReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::workspaces::require_role(&state.pool, user.id, workspace_id, Role::Admin).await?;
-    let nonempty = |v: &Option<String>| -> Option<String> {
-        v.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
+    let defaults = utopia_store::settings::model_defaults();
+    let own = if defaults.locks_chat() || defaults.locks_embeddings() {
+        utopia_store::settings::own(&state.pool, workspace_id).await?
+    } else {
+        None
     };
+    let req = under_lock(req, defaults, own.as_ref())?;
     utopia_store::settings::upsert(
         &state.pool,
         workspace_id,
@@ -621,6 +677,7 @@ mod settings_view_tests {
             embed_base_url: Some(embed_base_url.into()),
             embed_model: Some("google/gemini-embedding-001".into()),
             embed_dim: Some(3072),
+            locked: false,
         };
 
         assert_eq!(
@@ -631,6 +688,33 @@ mod settings_view_tests {
                 "embed_base_url": embed_base_url,
                 "embed_model": "google/gemini-embedding-001",
                 "embed_dim": 3072,
+            } })
+        );
+    }
+
+    #[test]
+    fn a_workspace_with_no_settings_is_shown_the_locked_default_gemini_models() {
+        let chat_base_url =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi";
+        let embed_base_url = "https://aiplatform.googleapis.com/v1/projects/p/locations/global";
+        let defaults = ModelDefaults {
+            chat_base_url: Some(chat_base_url.into()),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: Some(embed_base_url.into()),
+            embed_model: Some("google/gemini-embedding-001".into()),
+            embed_dim: Some(3072),
+            locked: true,
+        };
+
+        assert_eq!(
+            super::settings_view(None, &defaults),
+            json!({ "defaults": {
+                "chat_base_url": chat_base_url,
+                "chat_model": "google/gemini-3-flash-preview",
+                "embed_base_url": embed_base_url,
+                "embed_model": "google/gemini-embedding-001",
+                "embed_dim": 3072,
+                "locked": true,
             } })
         );
     }
@@ -648,6 +732,7 @@ mod settings_view_tests {
             ),
             embed_model: None,
             embed_dim: Some(3072),
+            locked: false,
         };
         let own = LlmSettings {
             workspace_id: Uuid::new_v4(),
@@ -695,5 +780,123 @@ mod settings_view_tests {
                 },
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod under_lock_tests {
+    use super::{under_lock, PutSettingsReq};
+    use chrono::Utc;
+    use utopia_core::models::{LlmSettings, ModelDefaults};
+    use utopia_core::AppError;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_request_naming_deepseek_flash_is_refused_under_locked_gemini_defaults() {
+        let defaults = ModelDefaults {
+            chat_base_url: Some(
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+                    .into(),
+            ),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: Some(
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global".into(),
+            ),
+            embed_model: Some("google/gemini-embedding-001".into()),
+            embed_dim: Some(3072),
+            locked: true,
+        };
+        let req = PutSettingsReq {
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: None,
+            chat_model: Some("deepseek-flash".into()),
+            chat_reasoning_effort: None,
+            embed_base_url: None,
+            embed_api_key: None,
+            embed_model: None,
+            embed_dim: None,
+        };
+
+        assert!(matches!(
+            under_lock(req, &defaults, None),
+            Err(AppError::CodedForbidden {
+                code: "model_settings_locked",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn saving_bge_m3_under_a_locked_chat_default_keeps_the_rows_own_deepseek_flash() {
+        let defaults = ModelDefaults {
+            chat_base_url: Some(
+                "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+                    .into(),
+            ),
+            chat_model: Some("google/gemini-3-flash-preview".into()),
+            embed_base_url: None,
+            embed_model: None,
+            embed_dim: None,
+            locked: true,
+        };
+        let own = LlmSettings {
+            workspace_id: Uuid::new_v4(),
+            chat_base_url: Some("https://api.deepseek.com/v1".into()),
+            chat_api_key: Some("sk-own".into()),
+            chat_model: Some("deepseek-flash".into()),
+            embed_base_url: None,
+            embed_api_key: None,
+            embed_model: None,
+            embed_dim: None,
+            updated_at: Utc::now(),
+            ocr_base_url: None,
+            ocr_api_key: None,
+            ocr_backend: None,
+            ocr_provider: "mineru".into(),
+            ocr_model: None,
+            transcribe_base_url: None,
+            transcribe_api_key: None,
+            transcribe_model: None,
+            chat_reasoning_effort: None,
+        };
+        let req = PutSettingsReq {
+            chat_base_url: Some("".into()),
+            chat_api_key: None,
+            chat_model: Some("".into()),
+            chat_reasoning_effort: None,
+            embed_base_url: Some("http://localhost:11434/v1".into()),
+            embed_api_key: Some("sk-embed".into()),
+            embed_model: Some("bge-m3".into()),
+            embed_dim: Some(1024),
+        };
+
+        let stored = under_lock(req, &defaults, Some(&own)).map(|req| {
+            (
+                req.chat_base_url,
+                req.chat_model,
+                req.chat_api_key,
+                req.embed_base_url,
+                req.embed_model,
+                req.embed_api_key,
+                req.embed_dim,
+            )
+        });
+
+        assert!(matches!(
+            stored,
+            Ok((
+                Some(ref chat_base_url),
+                Some(ref chat_model),
+                None,
+                Some(ref embed_base_url),
+                Some(ref embed_model),
+                Some(ref embed_api_key),
+                Some(1024),
+            )) if chat_base_url == "https://api.deepseek.com/v1"
+                && chat_model == "deepseek-flash"
+                && embed_base_url == "http://localhost:11434/v1"
+                && embed_model == "bge-m3"
+                && embed_api_key == "sk-embed"
+        ));
     }
 }

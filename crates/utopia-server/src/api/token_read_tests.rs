@@ -17,6 +17,8 @@ struct Fixture {
     other_kb: Uuid,
     reader: Uuid,
     person: Uuid,
+    /// The person→peer relation (kind = relation)
+    knows: Uuid,
     entity: Uuid,
     fact: Uuid,
     doc: Uuid,
@@ -74,6 +76,7 @@ impl Fixture {
             other_kb,
             reader,
             person,
+            knows,
             entity,
             fact,
             doc,
@@ -89,9 +92,26 @@ impl Fixture {
             .1
     }
 
-    fn read_paths(&self) -> [(Method, String); 11] {
-        let (kb, person, entity, fact, doc) =
-            (self.kb, self.person, self.entity, self.fact, self.doc);
+    /// Changes a person's matrix role in a base to another tier
+    async fn set_role(&self, user: Uuid, kb: Uuid, role: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE kb_members SET role = $1 WHERE kb_id = $2 AND user_id = $3")
+            .bind(role)
+            .bind(kb)
+            .bind(user)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    fn read_paths(&self) -> [(Method, String); 13] {
+        let (kb, person, knows, entity, fact, doc) = (
+            self.kb,
+            self.person,
+            self.knows,
+            self.entity,
+            self.fact,
+            self.doc,
+        );
         [
             (Method::GET, format!("/kbs/{kb}/entities?q=Zhang")),
             (Method::GET, format!("/kbs/{kb}/entities/{entity}")),
@@ -106,6 +126,14 @@ impl Fixture {
             (
                 Method::GET,
                 format!("/kbs/{kb}/ontology/entity-types/{person}/entities"),
+            ),
+            (
+                Method::GET,
+                format!("/kbs/{kb}/ontology/entity-types/{person}/evidence"),
+            ),
+            (
+                Method::GET,
+                format!("/kbs/{kb}/ontology/relation-types/{knows}/facts"),
             ),
             (Method::GET, format!("/documents/{doc}/extractions")),
             (Method::GET, format!("/kbs/{kb}/export?format=turtle")),
@@ -149,6 +177,54 @@ impl Fixture {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         Ok(json!({ "status": status, "body": body }))
+    }
+
+    /// GETs a read path and returns the JSON (for content assertions; `send` only looks at the status code)
+    async fn get_json(&self, path: &str, token: &str) -> anyhow::Result<serde_json::Value> {
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let response = self.app.clone().oneshot(request).await?;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        Ok(json!({ "status": status, "body": body }))
+    }
+
+    /// Gives the fixture's knows fact a current chunk, a document version and an evidence quote.
+    /// The chunk has doc_version=1 and the version table also records 1, so the evidence is not stale.
+    async fn seed_evidence(&self) -> anyhow::Result<()> {
+        let chunk = Uuid::now_v7();
+        let version = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text,doc_version)
+             VALUES($1,$2,$3,0,'Zhang San knows Li Si.',1)",
+        )
+        .bind(chunk)
+        .bind(self.kb)
+        .bind(self.doc)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO document_versions(id,document_id,version,sha256)
+             VALUES($1,$2,1,'x')",
+        )
+        .bind(version)
+        .bind(self.doc)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO fact_evidence(fact_id,chunk_id,quote,document_id,doc_version,proposed_predicate)
+             VALUES($1,$2,'Zhang San knows Li Si.',$3,1,'knows')",
+        )
+        .bind(self.fact)
+        .bind(chunk)
+        .bind(self.doc)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn cleanup(self) -> anyhow::Result<()> {
@@ -218,9 +294,96 @@ async fn an_export_by_token_is_audited_under_its_owner_with_the_token_id() -> an
         .await?;
         let expected = (
             Some(f.reader),
-            json!({ "format": "ttl", "token_id": token_id }),
+            json!({ "format": "ttl", "scope": "all", "token_id": token_id }),
         );
         anyhow::ensure!(audited == expected, "{audited:?}");
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// Ontology export: `scope=ontology` sends only the ontology's classes, relations, attributes and constraints; no documents, entities
+/// or facts go into the file; the audit row carries the scope; an unknown scope is 422.
+#[tokio::test]
+async fn an_ontology_scope_export_carries_only_vocabulary() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        // The export gate follows the matrix role; admin can export under any version of this gate,
+        // so the test does not depend on whether the gate is viewer or a higher role
+        f.set_role(f.reader, f.kb, "admin").await?;
+        let token = f.read_token(f.kb).await;
+
+        // The fixture already has person / knows; add a literal attribute and one fact,
+        // and the ontology export must carry the property's datatype range but no fact
+        let (age, fact_of_age) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO relation_types(id,kb_id,key,label,temporal,kind,datatype)
+             VALUES($1,$2,'age','age','state','attribute','number')",
+        )
+        .bind(age)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,recorded_at,confidence)
+             VALUES($1,$2,$3,$4,'{\"value\": 42}'::jsonb,'2026-01-01',0.9)",
+        )
+        .bind(fact_of_age)
+        .bind(f.kb)
+        .bind(f.entity)
+        .bind(age)
+        .execute(&f.pool)
+        .await?;
+
+        let path = format!("/kbs/{}/export?format=turtle&scope=ontology", f.kb);
+        let request = Request::get(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let response = f.app.clone().oneshot(request).await?;
+        anyhow::ensure!(response.status() == StatusCode::OK, "{}", response.status());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body = String::from_utf8(bytes.to_vec())?;
+
+        // The ontology's classes and relations go into the file, and the attribute has a datatype range (xsd:decimal)
+        anyhow::ensure!(body.contains("person"), "class missing: {body}");
+        anyhow::ensure!(body.contains("knows"), "relation missing: {body}");
+        anyhow::ensure!(body.contains("age"), "attribute missing: {body}");
+        anyhow::ensure!(
+            body.contains("xsd:decimal"),
+            "datatype range missing ({body})"
+        );
+        // None of the document/entity/fact/derivation IRI families appear
+        anyhow::ensure!(!body.contains(":entity:"), "entity leaked: {body}");
+        anyhow::ensure!(!body.contains(":fact:"), "fact leaked: {body}");
+        anyhow::ensure!(!body.contains(":document:"), "document leaked: {body}");
+        anyhow::ensure!(!body.contains(":derived:"), "derived leaked: {body}");
+
+        let audited: (Option<Uuid>, serde_json::Value) = sqlx::query_as(
+            "SELECT actor_id, detail FROM audit_events WHERE kb_id = $1 AND action = 'kb.exported'",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        let token_id = utopia_store::tokens::authenticate(&f.pool, &token)
+            .await?
+            .token_id
+            .to_string();
+        anyhow::ensure!(
+            audited.1["scope"] == json!("ontology") && audited.1["token_id"] == json!(token_id),
+            "{audited:?}"
+        );
+
+        // An unknown scope is 422 (the same as an unknown format)
+        let bad = format!("/kbs/{}/export?scope=banana", f.kb);
+        let status = f.send(Method::GET, &bad, &token).await?;
+        anyhow::ensure!(
+            status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {status}"
+        );
         Ok(())
     }
     .await;
@@ -446,6 +609,114 @@ async fn an_exact_name_search_by_a_read_token_returns_only_that_entity() -> anyh
             "with exact only Zhang San is found: {}",
             answers[1]
         );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// Instance provenance endpoint: a page of instances, each with its first few facts, each fact with its first live evidence.
+/// The evidence must be readable (quote, source document, version verdict), not an id without content.
+#[tokio::test]
+async fn the_entity_type_evidence_endpoint_returns_instances_with_facts_and_evidence(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        f.seed_evidence().await?;
+        let token = f.read_token(f.kb).await;
+        let path = format!("/kbs/{}/ontology/entity-types/{}/evidence", f.kb, f.person);
+        let out = f.get_json(&path, &token).await?;
+        anyhow::ensure!(out["status"] == 200, "{out:?}");
+        // Both people (Zhang San, Li Si) are person
+        anyhow::ensure!(out["body"]["total"] == 2, "{out:?}");
+        let entities = out["body"]["entities"].as_array().unwrap();
+        let zhang = entities
+            .iter()
+            .find(|e| e["name"] == "Zhang San")
+            .expect("Zhang San among the instances");
+        anyhow::ensure!(zhang["fact_count"] == 1, "{zhang:?}");
+        let facts = zhang["facts"].as_array().unwrap();
+        anyhow::ensure!(facts.len() == 1, "{facts:?}");
+        let fact = &facts[0];
+        anyhow::ensure!(fact["direction"] == "out", "{fact:?}");
+        anyhow::ensure!(fact["predicate_key"] == "knows", "{fact:?}");
+        anyhow::ensure!(fact["other_name"] == "Li Si", "{fact:?}");
+        anyhow::ensure!(
+            fact["evidence"]["quote"] == "Zhang San knows Li Si.",
+            "{fact:?}"
+        );
+        anyhow::ensure!(fact["evidence"]["filename"] == "spec.md", "{fact:?}");
+        anyhow::ensure!(fact["evidence"]["stale"] == false, "{fact:?}");
+        // The other end (Li Si as object) also reads the same fact, in the opposite direction
+        let lisi = entities
+            .iter()
+            .find(|e| e["name"] == "Li Si")
+            .expect("Li Si among the instances");
+        anyhow::ensure!(
+            lisi["facts"][0]["direction"] == "in" && lisi["facts"][0]["id"] == fact["id"],
+            "{lisi:?}"
+        );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// Relation facts endpoint: facts with this relation as predicate, subject name + other end/value, with evidence;
+/// an attribute (literal object) goes the same way, and evidence is null when there is none.
+#[tokio::test]
+async fn the_relation_facts_endpoint_lists_its_facts_with_evidence() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        f.seed_evidence().await?;
+        let token = f.read_token(f.kb).await;
+        let path = format!("/kbs/{}/ontology/relation-types/{}/facts", f.kb, f.knows);
+        let out = f.get_json(&path, &token).await?;
+        anyhow::ensure!(out["status"] == 200, "{out:?}");
+        anyhow::ensure!(out["body"]["total"] == 1, "{out:?}");
+        let facts = out["body"]["facts"].as_array().unwrap();
+        anyhow::ensure!(facts[0]["subject_name"] == "Zhang San", "{facts:?}");
+        anyhow::ensure!(facts[0]["other_name"] == "Li Si", "{facts:?}");
+        anyhow::ensure!(facts[0]["predicate_key"] == "knows", "{facts:?}");
+        anyhow::ensure!(
+            facts[0]["evidence"]["quote"] == "Zhang San knows Li Si.",
+            "{facts:?}"
+        );
+
+        // Attribute: the object is a literal; with no evidence row, evidence is null
+        let attr = Uuid::now_v7();
+        let afact = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO relation_types(id,kb_id,key,label,temporal,kind)
+             VALUES($1,$2,'depth','depth','state','attribute')",
+        )
+        .bind(attr)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,recorded_at,confidence)
+             VALUES($1,$2,$3,$4,jsonb_build_object('value','3200','unit','m'),now(),0.9)",
+        )
+        .bind(afact)
+        .bind(f.kb)
+        .bind(f.entity)
+        .bind(attr)
+        .execute(&f.pool)
+        .await?;
+        let path = format!("/kbs/{}/ontology/relation-types/{}/facts", f.kb, attr);
+        let out = f.get_json(&path, &token).await?;
+        anyhow::ensure!(out["status"] == 200 && out["body"]["total"] == 1, "{out:?}");
+        let facts = out["body"]["facts"].as_array().unwrap();
+        anyhow::ensure!(facts[0]["subject_name"] == "Zhang San", "{facts:?}");
+        anyhow::ensure!(facts[0]["object_value"]["value"] == "3200", "{facts:?}");
+        anyhow::ensure!(facts[0]["evidence"].is_null(), "{facts:?}");
         Ok(())
     }
     .await;

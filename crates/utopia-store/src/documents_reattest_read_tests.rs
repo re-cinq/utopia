@@ -84,6 +84,13 @@ async fn a_recompute_reads_each_evidence_row_once_and_none_of_a_following_row() 
         sqlx::query("SET LOCAL enable_mergejoin = off")
             .execute(&mut *tx)
             .await?;
+        // With statistics that call `documents` small, the planner loops over the documents and reads the evidence of the fact again
+        // for each one: three documents read its three rows three times, and the count rose to 12 or 18. Another test analyzes the
+        // shared tables (RC-056), so this plan became the usual one. On a real base `documents` is not the small side. With nested
+        // loops off the join is a hash join either way round, and each evidence row is read once
+        sqlx::query("SET LOCAL enable_nestloop = off")
+            .execute(&mut *tx)
+            .await?;
         let before = evidence_read(&mut tx).await?;
         reattest_tx(&mut tx, kb, &[statement, following, own]).await?;
         let read = evidence_read(&mut tx).await? - before;

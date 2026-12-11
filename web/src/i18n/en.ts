@@ -1451,6 +1451,7 @@ export const en = {
     saving: "Saving…",
     saved: "Saved",
     usingDeploymentDefault: "Using the deployment default:",
+    setByDeployment: "Set by the deployment:",
     savedRefreshFailed: "Saved, but the latest settings could not be loaded.",
     reloadSettings: "Reload settings",
     test: "Test connection",
@@ -1793,6 +1794,10 @@ export const en = {
     importShort: "Import",
     importTitle: "Import an ontology",
     importHint: "Import an OWL or RDFS file (.owl, .rdf, .ttl). Classes and properties are matched by IRI, so importing a newer version of the same vocabulary updates what is already here.",
+    exportTitle: "Export the ontology",
+    exportHint:
+      "Export classes, relations, attributes, hierarchy and constraints in a standard format (Turtle). The file carries the ontology model only — no documents or facts — and re-imports without conflicts.",
+    exportAction: "Export ontology",
     importPick: "Choose file",
     importChange: "Choose another",
     importReading: "Reading…",
@@ -2028,6 +2033,9 @@ export const en = {
     schemaNoRelationships:
       "This class takes part in no relationships. Its inheritance is shown under Definition.",
     schemaNoInstances: "No instances yet.",
+    schemaNoFacts: "No facts recorded.",
+    // Instance provenance (expanding an instance row): facts and evidence expand inline; the jump to the graph sits in the badge at the row's end
+    schemaInstanceMore: "Open in graph",
     schemaConnectHint: "Connect using an existing relationship",
     schemaConnectPlaceholder: "Search relationships…",
     schemaConnectAs: "As",

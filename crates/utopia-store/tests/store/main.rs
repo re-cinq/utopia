@@ -22,7 +22,7 @@
 //!   the corrected and duplicate rows are found across the whole DB, and it can change rows that another test is materialising or rewriting.
 //! - `a_row_a_rule_implied_follows_its_statements`: runs migration 0101 verbatim; likewise does not filter by kb —
 //!   it recomputes the witnesses of typed rows across the whole DB by source, and can change rows that another test is materialising.
-//! - `a_document_waits_for_one_extraction`: runs migration 9011 verbatim; it deletes the duplicate extractions queued across the whole DB,
+//! - `a_statements_document_waits_for_one_queued_extraction`: runs migration 9027 verbatim; it deletes the duplicate statements extractions queued across the whole DB,
 //!   without filtering by kb, and would delete extractions another test has queued.
 //! - `pushed_statements_move_to_their_own_queue`: runs migration 9018's data statement verbatim; it moves queued extractions across the whole DB, without filtering by kb, and would move ones another test has queued.
 //! - `a_due_base_is_queued_once`: `queue_due_inferences` scans every KB that is due across the whole DB. KBs created since 0050 have inference switched on
@@ -35,11 +35,19 @@
 //! - `an_inference_run_leaves_the_runtime_free`: its runs take the process's one inference permit (RC-041), which a run of any other
 //!   test here would hold, so a run it starts could wait instead of being the one it measures or drops.
 //! - `a_worker_pauses_claiming_while_memory_is_short`, `an_idle_worker_claims_one_job_while_memory_is_short`, `the_reserved_lane_pauses_while_memory_is_short`: as above, with the headroom gate's memory reader driven by the test.
+//! - `a_document_waits_for_one_queued_extraction`: runs migration 0128 verbatim; it deletes the duplicate extractions queued across the whole DB,
+//!   without filtering by kb, and would delete extractions another test has queued; it also has to drop the unique index it built before duplicates can be queued.
+//! - `the_worker_reports_the_outcome_it_persists`: likewise starts a real `run_worker`, and likewise claims any queued job in the DB, erroring on
+//!   ones that are not its own; the panic and the expired deferral window share one test so they do not race for jobs.
+//! - `a_paused_worker_claims_when_the_pool_has_a_connection`, `a_probe_does_not_claim_while_memory_is_short`, `a_job_past_its_time_limit_fails_and_frees_its_slot`, `a_job_that_holds_a_lock_runs_past_its_time_limit`: as above, with the pool's counters, the probe's wait or the time limit injected by the test.
+//! - `a_vector_search_probes_on_its_own_connection`: whether pgvector can scan iteratively is remembered once per process;
+//!   the test has to see what the first probe looks like, and in one process with other tests it may already be remembered.
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.
 mod a_batch_decides_like_a_person;
 mod a_batch_gathers_its_neighbours_in_order;
 mod a_bound_statement_becomes_a_typed_fact;
+mod a_busy_recompute_is_left_to_a_queued_job;
 mod a_chunk_says_where_its_words_came_from;
 mod a_clash_needs_both_at_once;
 mod a_contradiction_points_upstream;
@@ -60,6 +68,7 @@ mod a_derivation_follows_the_second_clock;
 mod a_described_thing_is_an_entity_without_a_name;
 mod a_dirty_ledger_stops_the_migration;
 mod a_disambiguator_follows_the_ontology;
+mod a_document_is_failed_only_after_its_last_attempt;
 mod a_document_opening_is_its_first_live_chunk;
 mod a_fact_awaits_a_nod;
 mod a_fact_says_where_its_dates_came_from;

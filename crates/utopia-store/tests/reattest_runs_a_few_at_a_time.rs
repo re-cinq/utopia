@@ -16,7 +16,11 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
     };
     // the limit decided in RC-040
     assert_eq!(jobs::REATTEST_AT_ONCE, 4);
-    let pool = sqlx::PgPool::connect(&url).await?;
+    // A pool with room for sixteen regular slots, the no-chat lane and the connections kept free: the worker clamps its slots to the pool (RC-051)
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(24)
+        .connect(&url)
+        .await?;
     let mark = uuid::Uuid::now_v7().to_string();
     let queue = |kind: &'static str, count: i32, years: i32| {
         sqlx::query(
@@ -66,6 +70,7 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let result = async {
         let first = take(&mut claimed).await;

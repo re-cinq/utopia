@@ -3,7 +3,8 @@
 use super::{
     continuation_needed, copy_provenance, copy_provenance_between, copy_provenance_job,
     copy_provenance_within, copy_rest, copy_step, enqueue_provenance_copy, is_provenance_only,
-    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, CopyRun, ProvenanceCopy,
+    job_follow_up, materialize, try_materialize, CopyEnd, CopyFollowUp, CopyRun, JobRun,
+    ProvenanceCopy,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -11,17 +12,18 @@ use uuid::Uuid;
 /// A base with a bound phrase, one document with three chunks (only the first carries evidence),
 /// and one open statement "<person> is based in Port Ellen" per person, materialized: every
 /// statement has a typed row that holds its evidence, and the base has had its full walk.
-struct Base {
-    org: Uuid,
-    ws: Uuid,
-    kb: Uuid,
-    doc: Uuid,
-    chunks: [Uuid; 3],
+#[derive(Clone)]
+pub(super) struct Base {
+    pub(super) org: Uuid,
+    pub(super) ws: Uuid,
+    pub(super) kb: Uuid,
+    pub(super) doc: Uuid,
+    pub(super) chunks: [Uuid; 3],
     /// (statement, its typed row), in the order of the persons
-    pairs: Vec<(Uuid, Uuid)>,
+    pub(super) pairs: Vec<(Uuid, Uuid)>,
 }
 
-async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base> {
+pub(super) async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base> {
     let [org, ws, kb, person, town, based_in, binding, doc, port] =
         std::array::from_fn(|_| Uuid::now_v7());
     let chunks: [Uuid; 3] = std::array::from_fn(|_| Uuid::now_v7());
@@ -78,7 +80,7 @@ async fn seed(pool: &PgPool, name: &str, persons: usize) -> anyhow::Result<Base>
     })
 }
 
-async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
+pub(super) async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
     sqlx::raw_sql(&format!(
         "DELETE FROM jobs WHERE payload->>'kb_id' = '{kb}';
          DELETE FROM knowledge_bases WHERE id = '{kb}';
@@ -94,7 +96,7 @@ async fn drop_base(pool: &PgPool, base: &Base) -> anyhow::Result<()> {
 }
 
 /// The chunks a fact's evidence rows point at, sorted.
-async fn evidence_chunks(pool: &PgPool, fact: Uuid) -> anyhow::Result<Vec<Uuid>> {
+pub(super) async fn evidence_chunks(pool: &PgPool, fact: Uuid) -> anyhow::Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT chunk_id FROM fact_evidence WHERE fact_id = $1 ORDER BY chunk_id",
     )
@@ -108,7 +110,7 @@ fn sorted(mut v: Vec<Uuid>) -> Vec<Uuid> {
     v
 }
 
-async fn add_evidence<'e, E: sqlx::PgExecutor<'e>>(
+pub(super) async fn add_evidence<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     base: &Base,
     statement: Uuid,
@@ -211,7 +213,7 @@ async fn an_untouched_typed_row_is_not_read_by_the_copy() -> anyhow::Result<()> 
             .execute(&mut *tx)
             .await?;
         let before = facts_read(&mut tx).await?;
-        let copied = copy_step(&mut tx, base.kb, 2_000, || async { Ok(()) }).await?;
+        let copied = copy_step(&mut tx, base.kb, 2_000, &mut 0, || async { Ok(()) }).await?;
         let read = facts_read(&mut tx).await? - before;
         tx.commit().await?;
 
@@ -258,7 +260,7 @@ async fn a_mark_written_while_a_batch_runs_is_not_lost() -> anyhow::Result<()> {
             .execute(&mut *tx)
             .await?;
         // A's transaction commits after the batch copied and before it deletes its marks
-        let copied = copy_step(&mut tx, base.kb, 2_000, || async move {
+        let copied = copy_step(&mut tx, base.kb, 2_000, &mut 0, || async move {
             late.commit().await?;
             Ok(())
         })
@@ -635,7 +637,7 @@ async fn a_copy_for_a_deleted_base_writes_no_walk() -> anyhow::Result<()> {
 /// Adds a typed row (for a new place) that follows `says` by a link only, in one transaction: a
 /// `typed_fact_sources` link, or with `implied` an `implied_fact_sources` link through a rule. No
 /// evidence or role word is added anywhere, so only the link can mark the statement.
-async fn link_a_new_row(
+pub(super) async fn link_a_new_row(
     pool: &PgPool,
     base: &Base,
     says: Uuid,
@@ -808,7 +810,7 @@ async fn a_batch_takes_the_oldest_marks_whose_rows_fit() -> anyhow::Result<()> {
         let mut seen = Vec::new();
         loop {
             let mut tx = pool.begin().await?;
-            let step = copy_step(&mut tx, base.kb, 3, || async { Ok(()) }).await?;
+            let step = copy_step(&mut tx, base.kb, 3, &mut 0, || async { Ok(()) }).await?;
             tx.commit().await?;
             if step.is_none() {
                 break;
@@ -1085,14 +1087,25 @@ async fn a_walk_cut_off_by_a_restart_goes_on_after_walked_to() -> anyhow::Result
 }
 
 /// A job's follow-up for each way its copy ends: out of time queues a copy-only continuation, a
-/// stop for a queued recompute and a finished copy end the job, a busy base parks it for ten
-/// seconds, a failed batch fails it for a retry.
+/// stop for a queued recompute and a finished copy end the job, a failed batch fails it for a
+/// retry. A busy base ends a job whose recompute committed with a copy-only continuation, and
+/// parks a copy-only job for ten seconds.
 #[test]
 fn each_way_a_jobs_copy_ends_has_its_follow_up() {
     use ProvenanceCopy::*;
     let ten = std::time::Duration::from_secs(10);
     assert_eq!(
-        [Done, Yielded, More, Busy, Failed].map(job_follow_up),
+        [Done, Yielded, More, Busy, Failed].map(|copy| job_follow_up(copy, JobRun::Recompute)),
+        [
+            CopyFollowUp::End,
+            CopyFollowUp::End,
+            CopyFollowUp::QueueContinuation,
+            CopyFollowUp::QueueContinuation,
+            CopyFollowUp::Retry,
+        ]
+    );
+    assert_eq!(
+        [Done, Yielded, More, Busy, Failed].map(|copy| job_follow_up(copy, JobRun::CopyOnly)),
         [
             CopyFollowUp::End,
             CopyFollowUp::End,
@@ -1262,7 +1275,10 @@ async fn the_copy_after_a_recompute_reports_more_when_no_recompute_is_queued() -
         assert_eq!(holding_c1(&pool, &base).await?, 1, "one batch, more left");
 
         // What the job does with it: queue the copy-only continuation
-        assert_eq!(job_follow_up(copy), CopyFollowUp::QueueContinuation);
+        assert_eq!(
+            job_follow_up(copy, JobRun::Recompute),
+            CopyFollowUp::QueueContinuation
+        );
         enqueue_provenance_copy(&pool, base.kb).await?;
         let queued: Vec<serde_json::Value> = sqlx::query_scalar(
             "SELECT payload FROM jobs WHERE kind = 'materialize_typed' AND status = 'queued'

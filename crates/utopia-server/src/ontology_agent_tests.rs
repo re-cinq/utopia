@@ -16,6 +16,7 @@ struct Model {
     replies: Arc<Mutex<Vec<Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     embeds: Arc<AtomicUsize>,
+    reply_gate: Arc<tokio::sync::Semaphore>,
 }
 /// The embedding endpoint only counts calls: adoption should not call it in the request
 async fn embed(State(m): State<Model>) -> Json<Value> {
@@ -24,6 +25,7 @@ async fn embed(State(m): State<Model>) -> Json<Value> {
 }
 async fn reply(State(m): State<Model>, Json(body): Json<Value>) -> impl IntoResponse {
     m.requests.lock().unwrap().push(body);
+    let _permit = m.reply_gate.acquire().await.unwrap();
     let text = {
         let mut replies = m.replies.lock().unwrap();
         if replies.is_empty() {
@@ -100,6 +102,7 @@ impl Fx {
             replies: Arc::new(Mutex::new(replies)),
             requests: Arc::new(Mutex::new(Vec::new())),
             embeds: Arc::new(AtomicUsize::new(0)),
+            reply_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
@@ -184,6 +187,27 @@ impl Fx {
             },
         )
         .await?)
+    }
+
+    async fn seed_review_words(&self, words: i32) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO entities(id,kb_id,canonical_name,specific_type)
+                 SELECT gen_random_uuid(), $1, 'entity' || n, 'word' || lpad(n::text,2,'0')
+                   FROM generate_series(1,$2) n",
+        )
+        .bind(self.kb)
+        .bind(words)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO type_bindings(id,kb_id,kind_word,status,decided_by)
+                 SELECT gen_random_uuid(), kb_id, specific_type, 'none', 'agent'
+                   FROM entities WHERE kb_id=$1 AND specific_type IS NOT NULL",
+        )
+        .bind(self.kb)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn requests(&self) -> usize {
@@ -316,6 +340,143 @@ fn user_text(request: &Value) -> String {
         .filter_map(|m| m["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A word-only backlog takes at most ten calls per job. The continuation starts
+/// from the committed reviews and keeps evidence for a new class across rounds.
+#[tokio::test]
+async fn ontology_word_backlog_continues_in_bounded_rounds() -> anyhow::Result<()> {
+    let calls = 10;
+    let mut replies = vec![json!({ "p": [], "existing": [] }); calls + 1];
+    let new_class = json!({
+        "p": [{"kind":"class", "key":"new_class", "label":"New class", "definition":"new class",
+               "parents":[], "s":[], "k":[0], "q":[0]}],
+        "existing":[]
+    });
+    replies[0] = new_class.clone();
+    replies[calls] = new_class;
+    replies[calls]["p"][0]["definition"] = json!("later definition");
+    replies[calls]["p"][0]["parents"] = json!(["place"]);
+    let Some(f) = Fx::new(replies).await? else {
+        return Ok(());
+    };
+    f.seed_question().await?;
+    f.seed_review_words(61).await?;
+    propose_with(&f.state, f.kb, true).await?;
+    assert_eq!(f.requests().await, calls);
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 60);
+    let next: Value = sqlx::query_scalar(
+        "DELETE FROM jobs WHERE kind='propose_ontology' AND payload->>'kb_id'=$1 RETURNING payload",
+    )
+    .bind(f.kb.to_string())
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(next, json!({"kb_id":f.kb,"glossary":"full"}));
+    propose_with(&f.state, f.kb, true).await?;
+    assert_eq!(f.requests().await, calls + 1);
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 61);
+    let proposal =
+        utopia_store::ontology::open_proposal(&f.pool, f.kb, "entity_types", "new_class")
+            .await?
+            .expect("new class spanning both rounds");
+    assert_eq!(
+        proposal.signatures["kind_words"],
+        json!(["word01", "word61"])
+    );
+    assert!(f.queued().await?.is_empty());
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_failed_ontology_round_uses_the_job_retry_budget() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!("invalid response"); 10]).await? else {
+        return Ok(());
+    };
+    f.seed_question().await?;
+    f.seed_review_words(61).await?;
+    assert!(propose(&f.state, f.kb).await.is_err());
+    assert_eq!(f.requests().await, 10);
+    assert!(f.queued().await?.is_empty());
+    assert!(agent_reviews::list(&f.pool, f.kb).await?.is_empty());
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_partial_final_round_notifies_before_retrying_its_failed_batch() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![
+        json!({"p":[], "existing":[{"key":"place","k":[0]}]}),
+        json!("invalid response"),
+        json!({"p":[],"existing":[]}),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    f.seed_question().await?;
+    f.seed_review_words(7).await?;
+    let mut events = f.state.events.subscribe();
+    assert!(propose(&f.state, f.kb).await.is_err());
+    let event = events.try_recv()?;
+    assert_eq!(
+        (event.kb_id, event.kind),
+        (Some(f.kb), "ontology_proposals")
+    );
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 6);
+    propose(&f.state, f.kb).await?;
+    assert_eq!(agent_reviews::list(&f.pool, f.kb).await?.len(), 7);
+    assert_eq!(f.requests().await, 3);
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn cancelling_an_ontology_round_returns_its_lock() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({"p":[],"existing":[]})]).await? else {
+        return Ok(());
+    };
+    f.decide_none().await?;
+    f.seed_question().await?;
+    // Hold a separate connection so the proof cannot re-enter its own advisory lock.
+    let mut observer = f.pool.begin().await?;
+    let hold = f.model.reply_gate.acquire().await?;
+    let kb = f.kb;
+    let state = f.state.clone();
+    let task = tokio::spawn(async move { propose(&state, kb).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.requests().await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    sqlx::query("SET LOCAL lock_timeout='3s'")
+        .execute(&mut *observer)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('propose_ontology'), hashtext($1))")
+        .bind(kb.to_string())
+        .execute(&mut *observer)
+        .await?;
+    observer.rollback().await?;
+    drop(hold);
+    f.cleanup().await
+}
+
+#[tokio::test]
+async fn a_claimed_ontology_continuation_defers_while_the_previous_round_unlocks(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![]).await? else {
+        return Ok(());
+    };
+    let mut guard = f.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('propose_ontology'), hashtext($1))")
+        .bind(f.kb.to_string())
+        .execute(&mut *guard)
+        .await?;
+    let error = propose(&f.state, f.kb).await.unwrap_err();
+    assert!(utopia_core::error::is_deferred(&error).is_some());
+    guard.rollback().await?;
+    assert_eq!(f.requests().await, 0);
+    f.cleanup().await
 }
 
 #[tokio::test]
@@ -1340,4 +1501,30 @@ async fn adoption_skips_negative_examples_without_vetoing_creation_or_reuse() ->
         }
     }
     Ok(())
+}
+
+/// A shape alignment judged "none" or "undecided" goes to the agent; one the ontology took back because the relation no
+/// longer declares it is "none" too, but is of a structured source's statements and stays out (RC-056).
+#[test]
+fn a_binding_the_ontology_took_back_is_not_put_to_the_agent() {
+    let binding = |status: &str, withdrawn: bool| phrase_bindings::Binding {
+        phrase: "line_end".into(),
+        subject_type_id: None,
+        object_type_id: None,
+        object_is_value: true,
+        relation_type_id: None,
+        direction: None,
+        status: status.into(),
+        decided_at: chrono::Utc::now(),
+        decided_by: if withdrawn { "ontology" } else { "agent" }.into(),
+        basis: None,
+        marks: None,
+        marks_asked_at: None,
+        left_for_size: false,
+        withdrawn,
+    };
+    assert!(shape_is_proposable(&binding("none", false)));
+    assert!(shape_is_proposable(&binding("undecided", false)));
+    assert!(!shape_is_proposable(&binding("bound", false)));
+    assert!(!shape_is_proposable(&binding("none", true)));
 }

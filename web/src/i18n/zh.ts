@@ -1289,6 +1289,7 @@ export const zh: Strings = {
     saving: "保存中…",
     saved: "已保存",
     usingDeploymentDefault: "正在使用部署默认模型：",
+    setByDeployment: "由部署统一设定：",
     savedRefreshFailed: "已保存，但未能加载最新设置。",
     reloadSettings: "重新加载设置",
     test: "测试连接",
@@ -1594,6 +1595,10 @@ export const zh: Strings = {
     importShort: "导入",
     importTitle: "导入本体",
     importHint: "导入 OWL 或 RDFS 文件（.owl、.rdf、.ttl）。类与属性按 IRI 匹配，导入同一份词汇表的新版本会更新已有的，不会再进一份。",
+    exportTitle: "导出本体",
+    exportHint:
+      "把类、关系、属性、层级与约束按标准格式导出（Turtle）。导出只含本体模型，不含文档与事实；重新导入不会产生冲突。",
+    exportAction: "导出本体",
     importPick: "选择文件",
     importChange: "换一个",
     importReading: "读取中…",
@@ -1767,6 +1772,9 @@ export const zh: Strings = {
     schemaIncoming: "指向这个类",
     schemaNoRelationships: "这个类没有参与任何关系。继承信息显示在“定义”中。",
     schemaNoInstances: "还没有实例。",
+    schemaNoFacts: "没有记录事实。",
+    // 实例溯源（实例行展开）：事实与证据行内展开；跳图谱的动作收进行尾角标
+    schemaInstanceMore: "去图谱页看",
     schemaConnectHint: "用一个已有的关系连接",
     schemaConnectPlaceholder: "搜索关系…",
     schemaConnectAs: "作为",

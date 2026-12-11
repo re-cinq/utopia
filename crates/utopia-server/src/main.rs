@@ -159,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
             &base_names,
             chrono::Utc::now,
         );
+        let model_calls = telemetry::ModelCallMetrics::new(&telemetry.meter());
+        utopia_llm::set_call_hook(move |call| telemetry::record_model_call(&model_calls, call));
         let queue_pool = pool.clone();
         let base_names = base_names.clone();
         tokio::spawn(async move {
@@ -233,28 +235,15 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let interactive_pool_size =
-        utopia_store::db::interactive_pool_size(pool.options().get_max_connections());
     let interactive_pool = utopia_store::db::connect_interactive(
         &cfg.database_url,
-        interactive_pool_size,
+        utopia_store::db::interactive_pool_size(pool.options().get_max_connections()),
         INTERACTIVE_STATEMENT_TIMEOUT,
     )
     .await
     .map_err(explain_db_error)?;
-    tracing::info!(
-        max_connections = interactive_pool_size,
-        "interactive database connection pool established"
-    );
-
-    let mut state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
+    let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
         .with_interactive_pool(interactive_pool);
-    state.model_calls = telemetry
-        .as_ref()
-        .map(|telemetry| telemetry::ModelCallMetrics::new(&telemetry.meter(), base_names.clone()));
-    state.jobs = telemetry
-        .as_ref()
-        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter(), base_names.clone()));
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
@@ -273,14 +262,22 @@ async fn main() -> anyhow::Result<()> {
 
     // Task dispatch: new task kinds are registered here
     let worker_state = state.clone();
-    tokio::spawn(utopia_store::jobs::run_worker(
+    // What the claim loop sees, exported with the pool's counts (RC-051)
+    let worker_gauges = utopia_store::jobs::WorkerGauges::default();
+    if let Some(telemetry) = &telemetry {
+        telemetry::observe_worker(&telemetry.meter(), &pool, &worker_gauges);
+    }
+    let outcome_state = state.clone();
+    let job_metrics = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
+    tokio::spawn(utopia_store::jobs::run_worker_with(
         pool,
         state.worker_concurrency.clone(),
         memory_use::read,
         move |job| {
             let st = worker_state.clone();
             async move {
-                let started = std::time::Instant::now();
                 // When a task fails, check whether the model endpoint is unreachable: that is a system-level failure,
                 // yet it would only stay in jobs.last_error, which no screen shows
                 //
@@ -292,29 +289,40 @@ async fn main() -> anyhow::Result<()> {
                         true => e.context(utopia_core::Terminal),
                         false => e,
                     });
-                let duration = started.elapsed();
                 if let Err(e) = &result {
                     alerting::observe_job_failure(&st, &job, e).await;
                 }
-                if let Some(metrics) = &st.jobs {
-                    let kb = utopia_store::jobs::base_of(&st.pool, &job)
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(error = %e, "job metrics: base lookup failed");
-                            None
-                        });
-                    telemetry::record_job_outcome(
-                        metrics,
-                        &telemetry::JobOutcome {
-                            kind: &job.kind,
-                            kb,
-                            outcome: utopia_store::jobs::outcome_label(&job, &result),
-                            duration,
-                        },
-                    );
-                }
                 result
             }
+        },
+        move |job, outcome, duration| {
+            if let Some(metrics) = &job_metrics {
+                telemetry::record_job_outcome(
+                    metrics,
+                    &telemetry::JobOutcome {
+                        kind: &job.kind,
+                        outcome,
+                        duration,
+                    },
+                );
+            }
+            // When an extraction fails, the document status is written together with the job outcome (queued will retry, failed will not, #1581);
+            // the page is told only after it is written, so a page rereading sees this outcome
+            if utopia_store::jobs::EXTRACTION_KINDS.contains(&job.kind.as_str()) && outcome != "ok"
+            {
+                if let Ok(id) = payload_document_id(&job.payload) {
+                    let st = outcome_state.clone();
+                    tokio::spawn(async move {
+                        if let Ok(doc) = utopia_store::documents::get(&st.pool, id).await {
+                            st.emit_document(doc.kb_id, id);
+                        }
+                    });
+                }
+            }
+        },
+        utopia_store::jobs::WorkerOptions {
+            gauges: worker_gauges,
+            ..Default::default()
         },
     ));
 
@@ -685,6 +693,11 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
         // Ontology vector index: **built in the background, not blocking requests**.
         // A first embedding of an ontology with 965 classes takes 2600 rows, six to eight minutes; if placed
         // in an interactive request, the first person to use retrieval after the import would wait
+        // The marks the aligner reads on a base with a structured source (RC-056): one bounded walk over documents, which queues its own continuation
+        utopia_store::judged_statements::MARK_KIND => {
+            utopia_store::judged_statements::run_job(&st.pool, &job.payload).await?;
+            Ok(())
+        }
         "embed_ontology" => {
             let kb_id: Uuid = job
                 .payload
@@ -745,9 +758,21 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             // A copy-only continuation: the copy for the base without a recompute (RC-045)
             if utopia_store::materialize::is_provenance_only(&job.payload) {
                 let copy = utopia_store::materialize::copy_provenance_job(&st.pool, kb_id).await;
-                return provenance_follow_up(&st.pool, kb_id, copy).await;
+                return utopia_store::materialize::follow_up_job(
+                    &st.pool,
+                    kb_id,
+                    copy,
+                    utopia_store::materialize::JobRun::CopyOnly,
+                )
+                .await;
             }
-            match utopia_store::materialize::try_materialize(&st.pool, kb_id).await? {
+            // The run after one that stopped at its limit takes the statements it left, without the cleanup (RC-054)
+            let recompute = if utopia_store::materialize::is_rest_only(&job.payload) {
+                utopia_store::materialize::try_materialize_rest(&st.pool, kb_id).await?
+            } else {
+                utopia_store::materialize::try_materialize(&st.pool, kb_id).await?
+            };
+            match recompute {
                 Some(typed) => {
                     if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
                         let _ = utopia_store::audit::record(
@@ -779,11 +804,15 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
                     // The queue card shows status by binding; only once the recompute is done is this decision "landed"
                     st.emit_review(kb_id);
                     // The recompute committed and was reported above; what the copy for the rest of the base left decides what follows (RC-019, RC-045)
-                    provenance_follow_up(&st.pool, kb_id, typed.provenance).await
+                    utopia_store::materialize::follow_up_job(
+                        &st.pool,
+                        kb_id,
+                        typed.provenance,
+                        utopia_store::materialize::JobRun::Recompute,
+                    )
+                    .await
                 }
-                None => Err(anyhow::anyhow!("typed projection busy").context(
-                    utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
-                )),
+                None => Err(utopia_store::materialize::busy_error()),
             }
         }
         // The readings the approved entailment rule needs (0044 decision 3, fifth slice): ask the model, fill the cache, queue materialisation
@@ -1013,26 +1042,4 @@ fn secret_key_file(data_dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
         path.display()
     );
     Ok(key)
-}
-
-/// What a `materialize_typed` job does once the copy for the rest of its base stopped: the
-/// decision is [`utopia_store::materialize::job_follow_up`] (RC-019, RC-045).
-async fn provenance_follow_up(
-    pool: &sqlx::PgPool,
-    kb_id: Uuid,
-    copy: utopia_store::materialize::ProvenanceCopy,
-) -> anyhow::Result<()> {
-    use utopia_store::materialize::CopyFollowUp;
-    match utopia_store::materialize::job_follow_up(copy) {
-        CopyFollowUp::End => Ok(()),
-        CopyFollowUp::QueueContinuation => {
-            utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
-            Ok(())
-        }
-        CopyFollowUp::Defer(retry_in) => Err(anyhow::anyhow!("provenance copy waits for the base")
-            .context(utopia_core::Deferred::new(retry_in))),
-        CopyFollowUp::Retry => {
-            anyhow::bail!("provenance copy failed after the recompute committed")
-        }
-    }
 }

@@ -393,6 +393,19 @@ pub async fn update(
     if !previous.names_are_identities() && source.names_are_identities() {
         crate::name_vectors::drop_for_source(&mut tx, id).await?;
     }
+    if previous.names_are_identities() && !source.names_are_identities() {
+        crate::name_vectors::clear_for_source(&mut tx, id).await?;
+    }
+    // The aligner's switch changed (RC-056): the marks of this source's statements follow in a job queued with the change
+    if previous.phrases_are_judged() != source.phrases_are_judged() {
+        crate::judged_statements::switch_changed(
+            &mut tx,
+            source.kb_id,
+            id,
+            source.phrases_are_judged(),
+        )
+        .await?;
+    }
     tx.commit().await?;
     opened(source)
 }
@@ -422,14 +435,21 @@ pub async fn patch_config(
 }
 
 /// Deletes a source; its documents are kept (source_id set to NULL, falling back to the Uploads group).
+/// The statements of a structured source's documents are judged from then on; their marks follow in a job queued with
+/// the deletion (RC-056).
 pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    let res = sqlx::query("DELETE FROM sources WHERE id = $1")
+    let mut tx = pool.begin().await?;
+    let deleted: Option<Source> = sqlx::query_as("DELETE FROM sources WHERE id = $1 RETURNING *")
         .bind(id)
-        .execute(pool)
+        .fetch_optional(&mut *tx)
         .await?;
-    if res.rows_affected() == 0 {
+    let Some(source) = deleted else {
         return Err(AppError::NotFound);
+    };
+    if !source.phrases_are_judged() {
+        crate::judged_statements::structured_source_deleted(&mut tx, source.kb_id, id).await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

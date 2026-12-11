@@ -42,8 +42,10 @@ const GLOSSARY_NEAREST_ANYWAY: usize = 5;
 pub(crate) const SIGNATURES_PER_CALL: usize = 12;
 /// Each batch carries at most this many category words
 pub(crate) const KIND_WORDS_PER_CALL: usize = 6;
-/// Ask at most this many shapes per round, most statements first; the rest wait for the next round. Even clicking once in the UI spends only this much
+/// Ask at most this many shapes per job, most statements first. A committed continuation handles the rest.
 pub(crate) const SIGNATURES_PER_ROUND: usize = 120;
+const CALLS_PER_ROUND: usize = SIGNATURES_PER_ROUND.div_ceil(SIGNATURES_PER_CALL);
+const WORDS_PER_ROUND: usize = CALLS_PER_ROUND * KIND_WORDS_PER_CALL;
 /// The agent is brought in only if at least this many shapes went unbound when alignment wrapped up (fewer than this and a person handles them on the review page)
 pub(crate) const TRIGGER_UNBOUND: usize = 20;
 
@@ -57,6 +59,13 @@ fn shape_of(sig: &PhraseSignature) -> Value {
         // Proposals show the first example; keep its identity from the same read.
         "example_statement_ids": sig.example_statement_ids.first().into_iter().collect::<Vec<_>>(),
     })
+}
+
+/// Whether an unbound shape is put to the agent: alignment judged it "none" or "undecided", and it is not a binding the
+/// ontology took back because the relation stopped declaring it. That one is of statements from structured sources, which
+/// no model is asked about (RC-056).
+fn shape_is_proposable(b: &phrase_bindings::Binding) -> bool {
+    matches!(b.status.as_str(), "none" | "undecided") && !b.withdrawn
 }
 
 /// Job entry point: only one run per KB at a time (same as both alignment kinds; running in parallel would hit the endpoint with 502s)
@@ -79,9 +88,11 @@ pub async fn propose_with(
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose ontology"))?;
     // Proposing an ontology is a judgment call: think at the endpoint's default strength
     let client = llm_util::chat_client(&settings)
-        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose ontology"))?;
     let mut guard = pool.acquire().await?;
+    // A cancelled task must not return a session that still owns this lock to the pool.
+    // Close the dedicated connection even if cancellation lands during acquisition.
+    guard.close_on_drop();
     let locked: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_lock(hashtext('propose_ontology'), hashtext($1))",
     )
@@ -89,14 +100,14 @@ pub async fn propose_with(
     .fetch_one(&mut *guard)
     .await?;
     if !locked {
-        tracing::info!(%kb_id, "ontology agent already has a run in progress, skipping this one");
-        return Ok(());
+        return Err(
+            anyhow::anyhow!("ontology agent already has a run in progress").context(
+                utopia_core::Deferred::new(std::time::Duration::from_secs(10)),
+            ),
+        );
     }
     let result = propose_locked(state, &kb, &settings, &client, full_glossary).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('propose_ontology'), hashtext($1))")
-        .bind(kb_id.to_string())
-        .execute(&mut *guard)
-        .await;
+    guard.close().await?;
     result
 }
 
@@ -209,21 +220,18 @@ async fn propose_locked(
         }
     }
 
-    // Shapes that did not bind: those alignment judged "none" or "undecided". Those not yet judged wait for alignment and are not guessed at here
+    // Shapes that did not bind: those alignment judged "none" or "undecided". Those not yet judged wait for alignment and are not guessed at here.
+    // A binding the ontology took back because the relation stopped declaring it is "none" too, but it is of a structured source's statements,
+    // which no model is asked about (RC-056): it is not proposed here either
     let sigs = phrase_bindings::signatures(pool, kb_id).await?;
     let bindings: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)
         .await?
         .into_iter()
         .map(|b| (b.key(), b))
         .collect();
-    let mut open: Vec<&PhraseSignature> = sigs
-        .iter()
-        .filter(|s| {
-            matches!(
-                bindings.get(&s.key()).map(|b| b.status.as_str()),
-                Some("none" | "undecided")
-            )
-        })
+    let mut open: Vec<PhraseSignature> = sigs
+        .into_iter()
+        .filter(|s| bindings.get(&s.key()).is_some_and(shape_is_proposable))
         .filter(|s| {
             let key = shape_key(&shape_of(s));
             !proposed_shapes.contains(&key)
@@ -233,7 +241,16 @@ async fn propose_locked(
         })
         .collect();
     open.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.phrase.cmp(&b.phrase)));
+    let more_shapes = open.len() > SIGNATURES_PER_ROUND;
     open.truncate(SIGNATURES_PER_ROUND);
+    open.shrink_to_fit();
+    let seen_shapes: HashMap<_, _> = open
+        .iter()
+        .filter_map(|s| bindings.get(&s.key()).map(|b| (s.key(), b.decided_at)))
+        .collect();
+    drop(bindings);
+    drop(proposed_shapes);
+    drop(declined_shapes);
 
     // Unclassified category words likewise
     let words = type_bindings::signatures(pool, kb_id).await?;
@@ -242,8 +259,8 @@ async fn propose_locked(
         .into_iter()
         .map(|b| (b.kind_word.clone(), b))
         .collect();
-    let mut open_words: Vec<&KindWordSignature> = words
-        .iter()
+    let mut open_words: Vec<KindWordSignature> = words
+        .into_iter()
         .filter(|w| {
             matches!(
                 word_bindings.get(&w.kind_word).map(|b| b.status.as_str()),
@@ -262,6 +279,20 @@ async fn propose_locked(
             .cmp(&a.count)
             .then_with(|| a.kind_word.cmp(&b.kind_word))
     });
+    let more = more_shapes || open_words.len() > WORDS_PER_ROUND;
+    open_words.truncate(WORDS_PER_ROUND);
+    open_words.shrink_to_fit();
+    let seen_words: HashMap<_, _> = open_words
+        .iter()
+        .filter_map(|w| {
+            word_bindings
+                .get(&w.kind_word)
+                .map(|b| (w.kind_word.as_str(), b.decided_at))
+        })
+        .collect();
+    drop(word_bindings);
+    drop(proposed_words);
+    drop(declined_words);
     let calls = open
         .len()
         .div_ceil(SIGNATURES_PER_CALL)
@@ -270,7 +301,6 @@ async fn propose_locked(
         tracing::info!(%kb_id, "ontology agent: no new shapes to review");
         return Ok(());
     }
-    open_words.truncate(calls * KIND_WORDS_PER_CALL);
 
     // A KB with no questions at all (decision 1): have the agent raise questions first; the answer counts once a person accepts them; this round still proposes by phrase as before
     if competency_questions::list(pool, kb_id).await?.is_empty() {
@@ -412,8 +442,8 @@ async fn propose_locked(
     tracing::info!(%kb_id, shapes = open.len(), kind_words = open_words.len(), questions = questions.len(), calls, "本体代理开始");
     // Reused proposals record the moment the agent's read decision was made. A person's decision at adoption time is not that moment: it was made after the agent read it,
     // and reuse does not overwrite it. Do not compare against the proposal row's stored time: that comes after all the model calls, and moves again when the next round merges into the same row
-    let seen_shape = |s: &PhraseSignature| bindings.get(&s.key()).map(|b| b.decided_at);
-    let seen_word = |w: &KindWordSignature| word_bindings.get(&w.kind_word).map(|b| b.decided_at);
+    let seen_shape = |s: &PhraseSignature| seen_shapes.get(&s.key()).copied();
+    let seen_word = |w: &KindWordSignature| seen_words.get(w.kind_word.as_str()).copied();
 
     let mut merged: HashMap<String, Merged> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -589,7 +619,7 @@ async fn propose_locked(
                 .unwrap_or(("declined", None));
             reviews.push(Review {
                 kind: "phrase".into(),
-                shape: shape_of(open[si.id as usize]),
+                shape: shape_of(&open[si.id as usize]),
                 outcome: outcome.into(),
                 target,
                 basis: if outcome == "declined" {
@@ -730,18 +760,34 @@ async fn propose_locked(
             }
         }
     }
-    for it in items.iter_mut().filter(|it| it.section == "map_to") {
+    for it in &mut items {
         if let Some(prev) =
-            utopia_store::ontology::open_proposal(pool, kb_id, "map_to", &it.key).await?
+            utopia_store::ontology::open_proposal(pool, kb_id, &it.section, &it.key).await?
         {
-            merge_map_to(it, &prev);
+            if prev.proposed_by == "agent" {
+                merge_previous_proposal(it, &prev);
+            }
         }
     }
-    utopia_store::ontology::save_agent_proposals(pool, kb_id, &items).await?;
-    agent_reviews::record(pool, kb_id, &reviews).await?;
-    tracing::info!(%kb_id, proposals = items.len(), failed, malformed, skipped_existing, calls, glossary = if full_glossary { "full" } else { "trimmed" }, "本体代理结束");
+    let mut tx = pool.begin().await?;
+    utopia_store::ontology::save_agent_proposals_tx(&mut tx, kb_id, &items).await?;
+    agent_reviews::record_tx(&mut tx, kb_id, &reviews).await?;
+    if more && !reviews.is_empty() {
+        let mut payload = json!({ "kb_id": kb_id });
+        if full_glossary {
+            payload["glossary"] = json!("full");
+        }
+        utopia_store::jobs::enqueue_unless_queued_tx(&mut tx, "propose_ontology", payload).await?;
+    }
+    tx.commit().await?;
     if !items.is_empty() {
-        state.emit_pending(kb_id);
+        state.emit_ontology_proposals(kb_id);
+    }
+    tracing::info!(%kb_id, proposals = items.len(), failed, malformed, skipped_existing, calls, glossary = if full_glossary { "full" } else { "trimmed" }, "本体代理结束");
+    // A round with no progress and a partial final round use the normal retry budget.
+    // Successful reviews committed above won't be offered on the retry.
+    if failed > 0 && (!more || reviews.is_empty()) {
+        anyhow::bail!("{failed} of {calls} ontology proposal batches failed");
     }
     Ok(())
 }
@@ -819,8 +865,8 @@ fn push_word(entry: &mut Merged, w: &KindWordSignature, seen: Option<DateTime<Ut
     }
 }
 
-/// Merges the map_to row left open by the previous round into this round's: shapes, phrases, category words and examples are unioned, earlier ones first
-fn merge_map_to(
+/// Keep evidence from earlier slices when another slice proposes the same open element.
+fn merge_previous_proposal(
     it: &mut utopia_store::ontology::AgentProposal,
     prev: &utopia_store::ontology::StoredProposal,
 ) {
@@ -870,6 +916,16 @@ fn merge_map_to(
     let mut words_seen = seen_of(&prev.signatures);
     for (w, at) in seen_of(&it.signatures) {
         words_seen.entry(w).or_insert(at);
+    }
+    for id in &prev.serves {
+        if !it.serves.contains(id) {
+            it.serves.push(*id);
+        }
+    }
+    // A key proposed twice within one round keeps its first definition. Splitting
+    // a large round must keep that definition and its type constraints as well.
+    if it.section != "map_to" {
+        it.payload = prev.payload.clone();
     }
     it.payload["forms"] = json!(forms);
     it.payload["kind_words"] = json!(words);
@@ -1480,7 +1536,6 @@ pub async fn propose_questions(state: &AppState, kb_id: Uuid) -> anyhow::Result<
         .await?
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose questions"))?;
     let client = llm_util::chat_client(&settings)
-        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot propose questions"))?;
     propose_questions_with(state, kb_id, &settings, &client).await
 }

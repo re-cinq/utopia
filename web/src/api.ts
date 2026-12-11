@@ -343,6 +343,7 @@ export interface LlmSettingsView {
     embed_base_url?: string;
     embed_model?: string;
     embed_dim?: number;
+    locked?: boolean;
   };
 }
 
@@ -1273,6 +1274,30 @@ export interface OntologyRegressionCase {
   actual_property_label: string | null;
   actual_property_key: string | null;
   created_by_label: string | null;
+}
+
+/** Instance provenance on the ontology page: a few facts of one instance (compact rows). Evidence is inlined per row, see [`Evidence`] */
+export interface InstanceFact {
+  id: string;
+  /** Name of the subject instance. Filled only by the relation/attribute panel; in the class panel the subject is the instance on the page, so it is null */
+  subject_name?: string | null;
+  /** out = the instance is the subject; in = it is the object */
+  direction: "out" | "in";
+  predicate_key: string | null;
+  predicate_label: string | null;
+  /** The entity at the other end; null for an attribute fact without one */
+  other_id: string | null;
+  other_name: string | null;
+  other_type: string | null;
+  /** Literal object (attribute fact): {"value":…} or {"summary":…} */
+  object_value: Record<string, unknown> | null;
+  /** The interval as read (0022): "holds now" is judged by it */
+  holds_from: string | null;
+  holds_to: string | null;
+  confidence: number;
+  evidence_count: number;
+  /** Correction row: the interval was closed by engine reconciliation or a human ruling, not from the extracted source text */
+  corrected: boolean;
 }
 
 export interface Evidence {
@@ -2369,6 +2394,29 @@ export const api = {
       total: number;
     }>(
       `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/entities?page=${page}&per=${per}`,
+    ),
+  /** Instance list + first few facts per instance + the first live evidence of each fact (instance provenance on the ontology page).
+   *  One request brings back a page, so expanding any row needs no further fetches */
+  typeEntityEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
+    request<{
+      entities: {
+        id: string;
+        name: string;
+        fact_count: number;
+        facts: (InstanceFact & { evidence: Evidence | null })[];
+      }[];
+      total: number;
+    }>(
+      `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/evidence?page=${page}&per=${per}`,
+    ),
+  /** The instance page of one relation + the first live evidence of each fact (instance provenance in the relation/attribute panel).
+   *  Attributes and relations share the table: a relation returns subject→object pairs, an attribute subject→value */
+  relationFactsEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
+    request<{
+      facts: (InstanceFact & { evidence: Evidence | null })[];
+      total: number;
+    }>(
+      `/api/v1/kbs/${kbId}/ontology/relation-types/${typeId}/facts?page=${page}&per=${per}`,
     ),
   createRelationType: (kbId: string, body: Record<string, unknown>) =>
     request<{ id: string }>(`/api/v1/kbs/${kbId}/ontology/relation-types`, {

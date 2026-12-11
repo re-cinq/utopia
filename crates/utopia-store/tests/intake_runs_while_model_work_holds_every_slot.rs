@@ -38,6 +38,7 @@ async fn intake_runs_while_model_work_holds_every_slot() -> anyhow::Result<()> {
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let queue = |kind: &'static str| {
         // Put a hundred years in the past, ahead of everything else in the database at the same priority

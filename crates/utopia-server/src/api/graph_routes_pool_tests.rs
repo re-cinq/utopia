@@ -9,7 +9,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 #[tokio::test]
-async fn entity_search_answers_500_when_every_interactive_connection_is_held() -> anyhow::Result<()>
+async fn entity_search_answers_504_when_every_interactive_connection_is_held() -> anyhow::Result<()>
 {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
@@ -65,6 +65,6 @@ async fn entity_search_answers_500_when_every_interactive_connection_is_held() -
         .bind(org)
         .execute(&pool)
         .await?;
-    assert_eq!(result?, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(result?, StatusCode::GATEWAY_TIMEOUT);
     Ok(())
 }

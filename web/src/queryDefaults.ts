@@ -34,6 +34,7 @@ export const STREAM_KEYS = [
   "pending",
   "sources",
   "mappings",
+  "storedProposals",
   "ontologyRegressions",
 ] as const;
 /** Key heads that stay unchanged within one session; a change of person is handled by clearing the cache */

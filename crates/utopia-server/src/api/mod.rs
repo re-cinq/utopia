@@ -346,6 +346,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             get(ontology_routes::list_entity_instances),
         )
         .route(
+            "/kbs/{id}/ontology/entity-types/{type_id}/evidence",
+            get(ontology_routes::list_entity_instances_evidence),
+        )
+        .route(
             "/kbs/{id}/ontology/relation-types",
             post(ontology_routes::create_relation_type),
         )
@@ -353,6 +357,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/kbs/{id}/ontology/relation-types/{type_id}",
             patch(ontology_routes::update_relation_type)
                 .delete(ontology_routes::delete_relation_type),
+        )
+        .route(
+            "/kbs/{id}/ontology/relation-types/{type_id}/facts",
+            get(ontology_routes::list_relation_facts_evidence),
         )
         // Declarations arrived late (#341): which side of whom has more than two open values; after declaring, reconcile the books
         .route(
@@ -716,3 +724,6 @@ mod search_routes_tests;
 
 #[cfg(test)]
 mod rule_expression_tests;
+
+#[cfg(test)]
+mod read_timeout_tests;

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use utopia_core::models::{
     ChunkFactView, EntityFact, EntityHistoryEvent, EntityNeighbour, EntityType, EvidenceView,
-    FactDirection, FactQualifier, FactReviewItem, GraphChange, GraphEdge, GraphNode, RelationType,
-    StatementQualifier,
+    FactDirection, FactQualifier, FactReviewItem, GraphChange, GraphEdge, GraphNode, InstanceFact,
+    RelationType, StatementQualifier,
 };
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
@@ -1814,7 +1814,9 @@ pub async fn search_entities(
         visible = visible(6),
         matches = search_matches_sql(exact, replay, 5),
     );
+    // A substring search does not reuse a prepared statement: a generic plan ignores the pattern, and a fragment of one or two characters would walk the whole trigram index
     let mut nodes_query = sqlx::query_as::<_, GraphNode>(&sql)
+        .persistent(exact)
         .bind(kb_id)
         .bind(&pattern)
         .bind(limit)
@@ -1826,6 +1828,7 @@ pub async fn search_entities(
     let nodes: Vec<GraphNode> = nodes_query.fetch_all(pool).await?;
     let count_sql = search_count_sql(exact, replay);
     let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql)
+        .persistent(exact)
         .bind(kb_id)
         .bind(&pattern)
         .bind(&folded_name);
@@ -2108,6 +2111,125 @@ pub async fn entity_neighbours(
         .bind(predicate)
         .fetch_all(pool)
         .await?)
+}
+
+/// Instance provenance in the ontology editor: the first `limit` facts of each instance on a page of instances (compact rows).
+///
+/// The same rules as [`entity_detail`] for the entity panel: name facts are not listed (`not_a_name`),
+/// open statements show the wording of the source (`fact_surface_predicate`), intervals are read on the world axis.
+/// A page of 12 instances × 3 each = 36 rows, brought out by one query;
+/// evidence is not here: the caller takes each fact_id to [`first_live_evidence`] in bulk.
+pub async fn instance_facts(
+    pool: &PgPool,
+    kb_id: Uuid,
+    entity_ids: &[Uuid],
+    limit: i64,
+) -> AppResult<Vec<InstanceFact>> {
+    if entity_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<InstanceFact> = sqlx::query_as(&format!(
+        "SELECT e.id AS entity_id, f.id,
+                CASE WHEN f.subject_id = e.id THEN 'out' ELSE 'in' END AS direction,
+                COALESCE(r.key, fact_surface_predicate(f.id)) AS predicate_key,
+                COALESCE(r.label, fact_surface_predicate(f.id)) AS predicate_label,
+                o.id AS other_id, o.canonical_name AS other_name, ot.label AS other_type,
+                f.object_value, {holds_from} AS holds_from, {holds_to} AS holds_to,
+                f.confidence,
+                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
+                (f.supersedes IS NOT NULL) AS corrected
+           FROM entities e
+           JOIN LATERAL (
+                SELECT f.id, f.subject_id, f.object_id, f.object_value, f.predicate_id,
+                       f.confidence, f.supersedes, f.valid_from, f.valid_to, f.attested_from,
+                       f.attested_to, f.valid_from_precision, f.valid_to_precision
+                  FROM facts f
+                 WHERE f.kb_id = e.kb_id
+                   AND (f.subject_id = e.id OR f.object_id = e.id)
+                   AND {held}
+                   AND {hold}
+                   AND NOT {represented}
+                   AND {not_name}
+                 ORDER BY f.valid_from NULLS LAST, f.recorded_at, f.id
+                 LIMIT {limit}
+                ) f ON true
+           LEFT JOIN relation_types r ON r.id = f.predicate_id
+           LEFT JOIN entities o
+             ON o.id = CASE WHEN f.subject_id = e.id THEN f.object_id ELSE f.subject_id END
+           LEFT JOIN entity_types ot ON ot.id = o.type_id
+          WHERE e.id = ANY($1) AND e.kb_id = $2 AND e.merged_into IS NULL
+          ORDER BY lower(e.canonical_name), e.id, f.id",
+        held = crate::record_axis::facts_held_at("f", None),
+        hold = crate::world_axis::facts_hold_at("f", 3),
+        represented = represented_by_typed("f"),
+        not_name = crate::names::not_a_name("f"),
+        holds_from = crate::world_axis::facts_holds_from("f"),
+        holds_to = crate::world_axis::facts_holds_to("f"),
+        limit = limit,
+    ))
+    .bind(entity_ids)
+    .bind(kb_id)
+    .bind(Option::<chrono::DateTime<chrono::Utc>>::None)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// The instances of one relation: a page of facts with it as predicate (instance provenance in the ontology editor's relation panel).
+///
+/// Relations (object is an entity) and attributes (object is a literal) share the table and both are served: the former as subject→object pairs,
+/// the latter as subject→value. The same rules as [`instance_facts`] (live assertions, world-axis intervals,
+/// excluding open statements already represented by a typed row and name facts), plus a `layer` check:
+/// open statements (the predicate is the document's own words) count only as "open predicate" relations; typed facts (the predicate is an ontology relation)
+/// really hang under the ontology relation.
+pub async fn facts_by_predicate(
+    pool: &PgPool,
+    kb_id: Uuid,
+    relation_id: Uuid,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<InstanceFact>, i64)> {
+    let rows: Vec<InstanceFact> = sqlx::query_as(&format!(
+        "SELECT s.id AS entity_id, s.canonical_name AS subject_name, f.id, 'out' AS direction,
+                r.key AS predicate_key, r.label AS predicate_label,
+                o.id AS other_id, o.canonical_name AS other_name, ot.label AS other_type,
+                f.object_value, {holds_from} AS holds_from, {holds_to} AS holds_to,
+                f.confidence,
+                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
+                (f.supersedes IS NOT NULL) AS corrected
+           FROM facts f
+           JOIN relation_types r ON r.id = $2
+           JOIN entities s ON s.id = f.subject_id
+           LEFT JOIN entities o ON o.id = f.object_id
+           LEFT JOIN entity_types ot ON ot.id = o.type_id
+          WHERE f.kb_id = $1 AND f.predicate_id = $2
+            AND {held}
+            AND {hold}
+            AND {not_name}
+          ORDER BY f.valid_from NULLS LAST, f.recorded_at, f.id
+          LIMIT $4 OFFSET $5",
+        held = crate::record_axis::facts_held_at("f", None),
+        hold = crate::world_axis::facts_hold_at("f", 3),
+        not_name = crate::names::not_a_name("f"),
+        holds_from = crate::world_axis::facts_holds_from("f"),
+        holds_to = crate::world_axis::facts_holds_to("f"),
+    ))
+    .bind(kb_id)
+    .bind(relation_id)
+    .bind(Option::<chrono::DateTime<chrono::Utc>>::None)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let (total,): (i64,) = sqlx::query_as(&format!(
+        "SELECT count(*) FROM facts f WHERE f.kb_id = $1 AND f.predicate_id = $2 AND {held}",
+        held = crate::record_axis::facts_held_at("f", None),
+    ))
+    .bind(kb_id)
+    .bind(relation_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, total))
 }
 
 /// Manually corrects an entity's type or name. Returns (snapshot before the change, state after) — the caller records the audit ledger from this.
@@ -2472,6 +2594,80 @@ pub async fn first_live_evidence(
                     filename: r.filename,
                 },
                 r.quote,
+            )
+        })
+        .collect())
+}
+
+/// The first live evidence of each of a batch of facts, in the full [`EvidenceView`] shape (for instance provenance in the ontology editor).
+///
+/// Matches the projection of the single-fact [`fact_evidence`] (quote, chunk, document, version, stale, origin),
+/// but takes only the first per fact: a page of the instance list has dozens of rows, and a few cards per expanded row are enough to read;
+/// the full replay is the single-fact path's job. Facts without live evidence are not in the result: the same rule as
+/// [`first_live_evidence`] for chat citations, and the UI shows "no evidence" for the missing facts.
+pub async fn evidence_for_facts(
+    pool: &PgPool,
+    kb_id: Uuid,
+    fact_ids: &[Uuid],
+) -> AppResult<Vec<(Uuid, EvidenceView)>> {
+    if fact_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        fact_id: Uuid,
+        proposed_predicate: Option<String>,
+        quote: Option<String>,
+        chunk_id: Uuid,
+        document_id: Uuid,
+        filename: String,
+        seq: i32,
+        doc_version: i32,
+        stale: bool,
+        document_deleted: bool,
+        origin: String,
+        origin_model: Option<String>,
+        anchor: Option<serde_json::Value>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT DISTINCT ON (fe.fact_id) fe.fact_id, fe.proposed_predicate,
+                NULLIF(btrim(fe.quote), '') AS quote, fe.chunk_id, c.document_id, d.filename,
+                c.seq, c.doc_version,
+                c.doc_version < COALESCE(
+                    (SELECT MAX(version) FROM document_versions dv
+                     WHERE dv.document_id = c.document_id), 1) AS stale,
+                d.deleted_at IS NOT NULL AS document_deleted,
+                c.origin, c.origin_model, c.anchor
+           FROM fact_evidence fe
+           JOIN chunks c ON c.id = fe.chunk_id
+           JOIN documents d ON d.id = c.document_id
+          WHERE fe.fact_id = ANY($1) AND d.kb_id = $2
+            AND c.superseded_at IS NULL AND d.deleted_at IS NULL
+          ORDER BY fe.fact_id, COALESCE(d.doc_time, d.created_at), d.id, c.seq, c.id",
+    )
+    .bind(fact_ids)
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.fact_id,
+                EvidenceView {
+                    proposed_predicate: r.proposed_predicate,
+                    quote: r.quote,
+                    chunk_id: r.chunk_id,
+                    document_id: r.document_id,
+                    filename: r.filename,
+                    seq: r.seq,
+                    doc_version: r.doc_version,
+                    stale: r.stale,
+                    document_deleted: r.document_deleted,
+                    origin: r.origin,
+                    origin_model: r.origin_model,
+                    anchor: r.anchor,
+                },
             )
         })
         .collect())

@@ -221,6 +221,10 @@ fn settled(
         || (b.decided_by == "ontology"
             && b.relation_type_id.is_some()
             && declared(sig, props, closure).map(|p| p.id) == b.relation_type_id)
+        // Left to a person by the ontology for its size (RC-054): while the relation is still declared, the aligner
+        // does not judge it either. A vote of "none" would take it out of the queue, and the next push would count
+        // the base again to put it back
+        || (b.decided_by == "ontology" && b.left_for_size && declared(sig, props, closure).is_some())
 }
 
 /// Among these signatures, those the ontology can judge (`declared`), and that no one has judged yet nor judged against the relation currently declared (`settled`).
@@ -286,6 +290,35 @@ pub(crate) async fn bind_declared(
         let Some(p) = declared(s, &props, &closure) else {
             continue;
         };
+        // Too many statements to bind in one judgment: the ontology does not bind it either. The aligner records it
+        // for a person on its next round
+        if phrase_bindings::binds_too_many(
+            s.count,
+            existing.get(&s.key()),
+            p.id,
+            Direction::Forward.as_str(),
+        ) {
+            // Written down, so the queue shows it to a person even where no model is configured, and so the next
+            // push finds it settled and does not count the base's signatures again to reach the same answer
+            phrase_bindings::decide(
+                pool,
+                kb_id,
+                s,
+                Decision {
+                    relation_type_id: None,
+                    direction: None,
+                    status: "undecided",
+                    votes: &serde_json::json!({ "reason": phrase_bindings::TOO_MANY_STATEMENTS,
+                                                "statements": s.count, "declared": p.key }),
+                    decided_by: "ontology",
+                    basis: None,
+                    marks: None,
+                    marks_asked: false,
+                },
+            )
+            .await?;
+            continue;
+        }
         if phrase_bindings::decide(
             pool,
             kb_id,
@@ -472,7 +505,7 @@ async fn shortlist(
 ) -> anyhow::Result<Shortlist> {
     let mut out = Shortlist::new();
     let (Some(client), Some(model)) = (
-        llm_util::embed_client(settings).map(|client| state.observed(client, kb_id)),
+        llm_util::embed_client(settings),
         settings.embed_model.as_deref(),
     ) else {
         return Ok(out);
@@ -614,8 +647,7 @@ async fn shortlist_kind_words(
     words: &[&utopia_store::type_bindings::KindWordSignature],
 ) -> anyhow::Result<HashMap<String, Vec<Uuid>>> {
     let mut out = HashMap::new();
-    let Some(client) = llm_util::embed_client(settings).map(|client| state.observed(client, kb_id))
-    else {
+    let Some(client) = llm_util::embed_client(settings) else {
         return Ok(out);
     };
     // Not one attribute has a vector: embedding would return nothing either (same reason as `shortlist`)
@@ -707,7 +739,6 @@ pub async fn align_phrases_reasking(
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot align phrases"))?;
     // Alignment is a judgement call: let the model think at the endpoint's default strength, not the minimal the workspace sets for extraction
     let client = llm_util::chat_client(&settings)
-        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot align phrases"))?;
     // Category-word alignment is still queued or running: the classes at both ends are not settled yet, so the fingerprints of the signatures judged now will change at once; judging now would be re-judging.
     // Wait for it to finish and come back: at most one queued, queued half a minute later. Phrase alignment queued from other entry points (the ontology page, the review page, after each document
@@ -720,6 +751,10 @@ pub async fn align_phrases_reasking(
         Some("类别词对齐")
     } else if utopia_store::jobs::pending_for_kb(pool, "embed_ontology", kb_id).await? {
         Some("本体向量补齐")
+    } else if utopia_store::judged_statements::aligner_waits(pool, kb_id).await? {
+        // A base with a structured source reads its signatures against the marks of the statements it judges (RC-056). They
+        // are not complete yet: the base's first walk, or the walk after a source's switch changed, is queued or running
+        Some("the marks of the statements the aligner judges are")
     } else {
         None
     };
@@ -781,6 +816,106 @@ async fn queue_ontology_agent_if_unbound(pool: &sqlx::PgPool, kb_id: Uuid) -> an
     Ok(())
 }
 
+/// A base's live signatures as the aligner takes them (RC-056).
+struct Judged {
+    /// The signatures the aligner judges: at least one statement has evidence from a document, or from a statements
+    /// source that opted in. `count` and the examples are of those statements
+    sigs: Vec<PhraseSignature>,
+    /// The signatures made only of statements from structured sources: no model is asked about them. `count` is
+    /// every statement under the signature
+    left: Vec<PhraseSignature>,
+    /// For each judged signature, every live statement under it: what a binding of it projects
+    statements: HashMap<SignatureKey, i64>,
+}
+
+/// The signature as the aligner writes it, and as a person sees it in the review queue (`statement_count`): `count`
+/// is every statement a binding of it projects, those of structured sources too (RC-054, RC-056). The model is shown
+/// the judged statements; that count stays on the signature it is asked about.
+fn as_written(s: &PhraseSignature, statements: &HashMap<SignatureKey, i64>) -> PhraseSignature {
+    PhraseSignature {
+        count: statements.get(&s.key()).copied().unwrap_or(s.count),
+        ..s.clone()
+    }
+}
+
+async fn judged_signatures(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<Judged> {
+    let mut judged = Judged {
+        sigs: Vec::new(),
+        left: Vec::new(),
+        statements: HashMap::new(),
+    };
+    for j in phrase_bindings::signatures_to_judge(pool, kb_id).await? {
+        let mut sig = j.signature;
+        if sig.count > 0 {
+            judged.statements.insert(sig.key(), j.statements);
+            judged.sigs.push(sig);
+        } else {
+            sig.count = j.statements;
+            judged.left.push(sig);
+        }
+    }
+    Ok(judged)
+}
+
+pub(crate) use phrase_bindings::NO_LONGER_DECLARED;
+
+/// Whether the ontology takes back its binding of a signature the aligner does not judge ([`withdraw_undeclared`]).
+fn to_withdraw(
+    b: &phrase_bindings::Binding,
+    s: &PhraseSignature,
+    props: &[RelationTypeView],
+    closure: &Closure,
+) -> bool {
+    b.decided_by == "ontology"
+        && (b.status == "bound" || b.left_for_size)
+        && !settled(b, s, props, closure)
+}
+
+/// A signature the aligner does not judge keeps the binding the ontology gave it only while the relation still
+/// declares it (RC-056). The aligner used to judge such a row again once the relation was renamed or its ends were
+/// narrowed; for statements of structured sources no model is asked, so the ontology takes its own binding back:
+/// `none`, and the recompute retires the typed rows. A later push binds it again if a relation is called this phrase
+/// again (`bind_declared`). Bindings of a person or the aligner on these signatures stay as they are.
+/// Returns how many were taken back
+async fn withdraw_undeclared(
+    pool: &sqlx::PgPool,
+    kb_id: Uuid,
+    left: &[PhraseSignature],
+    existing: &HashMap<SignatureKey, phrase_bindings::Binding>,
+    props: &[RelationTypeView],
+    closure: &Closure,
+) -> anyhow::Result<usize> {
+    let mut withdrawn = 0;
+    for s in left {
+        let Some(b) = existing.get(&s.key()) else {
+            continue;
+        };
+        if !to_withdraw(b, s, props, closure) {
+            continue;
+        }
+        if phrase_bindings::decide(
+            pool,
+            kb_id,
+            s,
+            Decision {
+                relation_type_id: None,
+                direction: None,
+                status: "none",
+                votes: &serde_json::json!({ "reason": NO_LONGER_DECLARED }),
+                decided_by: "ontology",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await?
+        {
+            withdrawn += 1;
+        }
+    }
+    Ok(withdrawn)
+}
+
 async fn align_phrases_locked(
     state: &AppState,
     kb_id: Uuid,
@@ -796,12 +931,20 @@ async fn align_phrases_locked(
         props.iter().map(|p| (p.key.as_str(), p)).collect();
     let closure = closures(classes.iter().map(|c| (c.id, c.parents.as_slice())));
     let versions = phrase_bindings::property_versions(pool, kb_id).await?;
-    let sigs = phrase_bindings::signatures(pool, kb_id).await?;
+    // Statements whose evidence comes only from structured sources are not judged here (RC-056): they are not counted
+    // into a signature, and a signature made of nothing else is not in `sigs`. The ontology still binds such a
+    // signature when its phrase names a declared relation (`bind_declared`)
+    let Judged {
+        sigs,
+        left,
+        statements,
+    } = judged_signatures(pool, kb_id).await?;
     let existing: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)
         .await?
         .into_iter()
         .map(|b| (b.key(), b))
         .collect();
+    let withdrawn = withdraw_undeclared(pool, kb_id, &left, &existing, &props, &closure).await?;
     // The candidates and fingerprint of each live signature at this moment. Candidates are matched through inheritance; if there are many, they are cut to a short list by relevance; the fingerprint covers all
     // inputs to the judgement (0053), and the short list is included: if the list changes, ask again
     let full = consider(&sigs, &props, &closure, &versions, None);
@@ -835,11 +978,12 @@ async fn align_phrases_locked(
             .then_some((s.key(), b))
         })
         .collect();
-    tracing::info!(%kb_id, signatures = sigs.len(), to_decide = todo.len(), properties = props.len(), "phrase alignment started");
+    tracing::info!(%kb_id, signatures = sigs.len(), to_decide = todo.len(), properties = props.len(), structured_only = left.len(), withdrawn, "phrase alignment started");
 
     // No attribute to bind to: each is "none"; once an attribute appears the fingerprint changes, and they will be handed back
     if props.is_empty() {
         for s in &todo {
+            let s = &as_written(s, &statements);
             phrase_bindings::decide(
                 pool,
                 kb_id,
@@ -907,6 +1051,9 @@ async fn align_phrases_locked(
             .into_iter()
             .map(|group| group.into_iter().map(|i| todo[i]).collect())
             .collect();
+        // Borrowed, as the maps above are: every batch reads the standing bindings, and so does the round's end
+        let existing = &existing;
+        let statements = &statements;
         let futures: Vec<_> = batches
             .iter()
             .map(|batch| batch.as_slice())
@@ -1057,6 +1204,8 @@ async fn align_phrases_locked(
         }
         for (i, s) in batch.iter().enumerate() {
             let basis = considered[&s.key()].1.as_str();
+            // From here on the signature is written, not asked about
+            let s = &as_written(s, statements);
             if let Some(asked) = marks_only.get(&s.key()) {
                 // Re-ask marks (0053 revision 2026-09-27): both votes name this binding's attribute and direction and give the same
                 // value, which is written down; any other answer (no attribute picked, a different one picked, nothing said, or said differently) leaves the binding as it is.
@@ -1196,10 +1345,43 @@ async fn align_phrases_locked(
                 (Some((_, _, ma)), Some((_, _, mb))) if state && ma == mb => *ma,
                 _ => None,
             };
-            match a
+            // Two votes that agree bind, unless the signature carries more statements than one judgment may bind at
+            // once (`phrase_bindings::BIND_AT_ONCE_LIMIT`): then both votes are kept and it goes to the queue for a person,
+            // as a disagreement does. The fingerprint is stored, so it is not asked again every round
+            let chosen = a
                 .as_ref()
-                .and_then(|(k, d, _)| by_key.get(k.as_str()).map(|p| (p, *d)))
-            {
+                .and_then(|(k, d, _)| by_key.get(k.as_str()).map(|p| (p, *d)));
+            if let Some((p, d)) = chosen {
+                // A binding projects every statement under the signature, those of structured sources too, so the
+                // limit is on the signature's whole size and not on the statements judged here (RC-056)
+                let binds = s.count;
+                if phrase_bindings::binds_too_many(binds, existing.get(&s.key()), p.id, d.as_str())
+                {
+                    record["reason"] = serde_json::json!(phrase_bindings::TOO_MANY_STATEMENTS);
+                    record["statements"] = serde_json::json!(binds);
+                    if phrase_bindings::decide(
+                        pool,
+                        kb_id,
+                        s,
+                        Decision {
+                            relation_type_id: None,
+                            direction: None,
+                            status: "undecided",
+                            votes: &record,
+                            decided_by: "agent",
+                            basis: Some(basis),
+                            marks: None,
+                            marks_asked: false,
+                        },
+                    )
+                    .await?
+                    {
+                        undecided += 1;
+                    }
+                    continue;
+                }
+            }
+            match chosen {
                 Some((p, d)) => {
                     if phrase_bindings::decide(
                         pool,
@@ -1287,6 +1469,7 @@ async fn align_phrases_locked(
             .map(|b| (b.key(), b))
             .collect();
         for s in repair {
+            let s = &as_written(s, &statements);
             let Some(b) = now.get(&s.key()) else {
                 continue;
             };
@@ -1441,16 +1624,23 @@ async fn align_phrases_locked(
             }
         }
     }
-    // Once the binding is settled, the view follows: signatures' statements that are bound become typed rows, and rows whose binding changed are voided (0067)
-    let typed = utopia_store::materialize::materialize(pool, kb_id).await?;
-    tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
-    // The copy for the rest of the base did not finish: a copy-only job runs it again, unless it stopped for a queued recompute, which copies after itself
-    // (RC-019, RC-045)
-    if utopia_store::materialize::continuation_needed(typed.provenance) {
-        utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
-    }
-    if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
-        state.emit_graph(kb_id);
+    // Once the binding is settled, the view follows: signatures' statements that are bound become typed rows, and rows whose binding changed are voided (0067).
+    // Without waiting for the lock: while another run recomputes the base, a `materialize_typed` job is queued to do it after that run (RC-051)
+    match utopia_store::materialize::materialize_or_queue(pool, kb_id).await? {
+        Some(typed) => {
+            tracing::info!(%kb_id, added = typed.added, merged = typed.merged, retired = typed.retired, "typed facts computed per binding");
+            // The copy for the rest of the base did not finish: a copy-only job runs it again, unless it stopped for a queued recompute, which copies after itself
+            // (RC-019, RC-045)
+            if utopia_store::materialize::continuation_needed(typed.provenance) {
+                utopia_store::materialize::enqueue_provenance_copy(pool, kb_id).await?;
+            }
+            if typed.added > 0 || typed.merged > 0 || typed.retired > 0 {
+                state.emit_graph(kb_id);
+            }
+        }
+        None => {
+            tracing::info!(%kb_id, "typed projection busy: the recompute is left to a queued materialize_typed job");
+        }
     }
     // The world did not stop while this round ran: new documents bring new signatures, and changed attributes or moved parent edges make the bindings just judged
     // stale; triggers that did not get queued this round also land here. Signatures never tried, and bindings whose fingerprint changed after this round's judgement
@@ -1464,7 +1654,7 @@ async fn align_phrases_locked(
         let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
         let closure = closures(classes.iter().map(|c| (c.id, c.parents.as_slice())));
         let versions = phrase_bindings::property_versions(pool, kb_id).await?;
-        let sigs = phrase_bindings::signatures(pool, kb_id).await?;
+        let Judged { sigs, left, .. } = judged_signatures(pool, kb_id).await?;
         // The short list keeps the one computed at the start: if the vectors have not changed, the list has not; signatures that changed will be asked naturally later
         let now_considered = consider(&sigs, &props, &closure, &versions, Some(&short));
         let now: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)
@@ -1472,12 +1662,17 @@ async fn align_phrases_locked(
             .into_iter()
             .map(|b| (b.key(), b))
             .collect();
+        // A relation renamed or narrowed after this round took the ontology's bindings back leaves one to take back
+        // (RC-056): the next round does it
         sigs.iter().any(|s| match now.get(&s.key()) {
             None => !attempted.contains(&s.key()),
             Some(b) => {
                 !settled(b, s, &props, &closure)
                     && b.basis.as_deref() != Some(now_considered[&s.key()].1.as_str())
             }
+        }) || left.iter().any(|s| {
+            now.get(&s.key())
+                .is_some_and(|b| to_withdraw(b, s, &props, &closure))
         })
     };
     // Those this round did not finish (call failed, reply unreadable, the model skipped some) queue themselves again, at most MAX_REASK times,

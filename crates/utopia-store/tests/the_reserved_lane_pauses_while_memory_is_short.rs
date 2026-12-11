@@ -50,6 +50,7 @@ async fn the_reserved_lane_pauses_while_memory_is_short() -> anyhow::Result<()> 
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let queue = |kind: &'static str| {
         sqlx::query_scalar::<_, i64>(

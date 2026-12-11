@@ -29,7 +29,7 @@ What the detail means by those words is kept:
 
 **It takes the reader rule of the detail (`require_reader_kb`): a viewer's session or a personal access token that reaches the base; a token for another base gets 404.** ([validated by neighbours_are_refused_to_a_reader_without_access](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L459))
 
-**The batch is read on the interactive pool.** ([validated by neighbours_answer_500_when_every_interactive_connection_is_held](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L493)) It is one statement for all asked ids, so a batch costs one round trip and one plan.
+**The batch is read on the interactive pool.** ([validated by neighbours_answer_504_timed_out_when_every_interactive_connection_is_held](crates/utopia-server/src/api/graph_routes_neighbours_tests.rs#L493)) It is one statement for all asked ids, so a batch costs one round trip and one plan.
 
 **It finds the facts through an index on the asked side (`facts (kb_id, subject_id)` for `out`, `facts (kb_id, object_id)` for `in`; both exist since 0003 for live rows and since 0094 for all rows), reads no fact of another entity, and makes no pass over all facts, all typed rows or the evidence.** ([validated by neighbours_read_only_the_facts_of_the_asked_entities_and_no_evidence](crates/utopia-store/src/graph_neighbours_plan_tests.rs#L21))
 

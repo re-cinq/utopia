@@ -1049,6 +1049,98 @@ async fn a_retrieval_error_falls_back_to_the_whole_class_list() -> anyhow::Resul
     run
 }
 
+/// Points the fixture's workspace at an embedding model, so retrieval runs and hits the broken embedding endpoint.
+async fn break_retrieval(f: &Fx) -> anyhow::Result<()> {
+    let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM knowledge_bases WHERE id=$1")
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+    let chat = utopia_store::settings::get(&f.pool, ws)
+        .await?
+        .and_then(|s| s.chat_base_url)
+        .expect("fixture endpoint");
+    utopia_store::settings::upsert(
+        &f.pool,
+        ws,
+        Some(&chat),
+        None,
+        Some("scripted"),
+        Some(&chat),
+        None,
+        Some("scripted-embedding"),
+        Some(4),
+    )
+    .await?;
+    Ok(())
+}
+
+/// RC-057: a failed candidate search judges only the words that have no decision. A decided word keeps its decision and its fingerprint, and the
+/// round does not queue the whole base again. On 2026-12-11 one failed search re-judged all 8,800 words of a base, and the next normal round would have done it again
+#[tokio::test]
+async fn a_retrieval_error_judges_only_words_without_a_decision() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![vote(Some("organization")), vote(Some("organization"))]).await?
+    else {
+        return Ok(());
+    };
+    let run = async {
+        f.seed_bound().await?;
+        sqlx::query("UPDATE type_bindings SET basis='from-retrieval' WHERE kb_id=$1")
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        sqlx::query("INSERT INTO entities(id,kb_id,canonical_name,specific_type) VALUES($1,$2,'Globex','firm')")
+            .bind(Uuid::now_v7())
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        break_retrieval(&f).await?;
+        f.run().await?;
+        let asked = f.requests();
+        anyhow::ensure!(asked.len() == 2, "one word, two votes; got {} requests", asked.len());
+        let prompt = asked[0].to_string();
+        anyhow::ensure!(prompt.contains("firm"), "the new word is asked");
+        anyhow::ensure!(!prompt.contains("company"), "the decided word is not asked");
+        let by_word: HashMap<String, Binding> = type_bindings::bindings(&f.pool, f.kb)
+            .await?
+            .into_iter()
+            .map(|b| (b.kind_word.clone(), b))
+            .collect();
+        let kept = &by_word["company"];
+        anyhow::ensure!(
+            kept.basis.as_deref() == Some("from-retrieval") && kept.type_id == Some(f.class),
+            "the decided word keeps its decision and fingerprint"
+        );
+        anyhow::ensure!(by_word["firm"].status == "bound", "the new word gets a class despite the failed search");
+        // Not queued again at once; one retry round later, for the decided word that was left out
+        let queued: Vec<(Value, bool)> = sqlx::query_as(
+            "SELECT payload, run_at > now() + interval '5 minutes' FROM jobs
+              WHERE kind='align_types' AND payload->>'kb_id'=$1 AND status='queued'",
+        )
+        .bind(f.kb.to_string())
+        .fetch_all(&f.pool)
+        .await?;
+        anyhow::ensure!(
+            queued.len() == 1
+                && queued[0].0.get("search_retry") == Some(&json!(true))
+                && queued[0].1,
+            "only one later retry is queued, got {queued:?}"
+        );
+        f.run().await?;
+        anyhow::ensure!(f.requests().len() == 2, "while the search keeps failing nothing more is asked");
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind='align_types' AND payload->>'kb_id'=$1 AND status='queued'",
+        )
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        anyhow::ensure!(queued == 1, "a failing retry does not pile up rounds, got {queued}");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
 /// Balance exhausted (#1360): the first overdue 429 fails the whole round with its types, instead of queuing a new batch to be "left for next time"
 #[tokio::test]
 async fn an_empty_balance_fails_the_run_instead_of_queueing_another() -> anyhow::Result<()> {
