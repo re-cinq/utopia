@@ -24,22 +24,31 @@ Measured on the internal cluster on 2026-12-11 (re.101), base re-cinq/lore-secur
 
 ## Decision
 
-**The copy drops the `NOT EXISTS` and skips what a typed row already holds through `ON CONFLICT DO NOTHING` alone.**
-The primary keys are exactly the columns the check compared: `fact_evidence (fact_id, chunk_id)` and
-`statement_qualifiers (fact_id, role, chunk_id)`. The insert checks each candidate against the primary key, one key at
-a time, whatever the planner estimates, so the copy reads the rows it would copy and never the rows a typed row
-already holds.
+**The copy checks what a typed row already holds by that row's whole primary key, one lookup per candidate.** The check
+drops the bound `h.fact_id = ANY($1)` and ends in `OFFSET 0`:
+
+```sql
+WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
+                   WHERE h.fact_id = src.fact_id AND h.chunk_id = e.chunk_id OFFSET 0)
+```
+
+and the same for role words over `(fact_id, role, chunk_id)`. `OFFSET 0` keeps the `NOT EXISTS` a subplan that
+PostgreSQL neither turns into an anti join nor into a hashed scan, so the check is one key lookup per candidate
+whatever the planner estimates. The copy reads the rows it would copy and never the rows a typed row already holds.
+
+The check stays ahead of `ON CONFLICT DO NOTHING` and is not replaced by it. It reads in the statement's snapshot. A
+key check at the insert reads the latest committed state: a row that a concurrent purge has just deleted together with
+its chunk would count as missing, and the insert would then fail on the chunk's foreign key and roll the batch back.
 
 Nothing else changes: the same rows are copied, `rows_affected` counts the same inserted rows, and the statement
 triggers on `fact_evidence` and `statement_qualifiers` see the same new rows in their transition tables.
 
 ## Consequences
 
-- A copy's reads no longer grow with the evidence a typed row has gathered. A batch reads its typed rows, their sources
-  and their sources' evidence and role words.
-- Every candidate, including the ones a row already holds, now goes through the row triggers that keep a row inside
-  its base (`fact_evidence_same_kb`, `statement_qualifiers_same_kb`, a few key lookups each) before the key check. A
-  candidate is one evidence row or role word of a source, so this is a few thousand lookups per batch.
+- A copy's reads no longer grow with the evidence a typed row has gathered. A batch reads its typed rows, their sources,
+  their sources' evidence and role words, and one key per candidate.
+- Read-only on the cluster with the same batch, including the row with 356,581 evidence rows: 0.9 s for the evidence
+  and 0.2 s for the role words.
 - The test `the_copy_does_not_read_the_rows_a_typed_row_already_holds` gives the planner the cluster's estimate and
   fails for the old check (it reads the 60,000 rows of one typed row) and passes for this one.
 - Not addressed here: the evidence a typed row keeps from sources it lost. It is a matter of what the row means and of

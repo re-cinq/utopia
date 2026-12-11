@@ -579,7 +579,7 @@ const COPY_BATCH_ROWS: u32 = 300;
 const GATHERED_EVIDENCE: u32 = 60_000;
 const OTHER_EVIDENCE: u32 = 400_000;
 
-/// The copy skips what a typed row already holds by each row's own key, so a typed row in the
+/// The copy checks what a typed row already holds by each row's own key, so a typed row in the
 /// batch that has gathered many rows from former sources is not read whole: on
 /// the internal cluster one such row with 356,000 evidence rows made a batch of 2,000 read all of
 /// them, 126 s instead of 0.5 s (RC-061).

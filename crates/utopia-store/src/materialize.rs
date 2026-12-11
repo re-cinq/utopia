@@ -1399,7 +1399,9 @@ const COPY_EVIDENCE_SQL: &str =
                  SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
            JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
            JOIN fact_evidence e ON e.fact_id = src.statement_id
-         -- what the row already holds is skipped by its primary key, one key at a time (RC-061)
+          -- one key lookup per candidate: OFFSET 0 keeps the check from becoming a join (RC-061)
+          WHERE NOT EXISTS (SELECT 1 FROM fact_evidence h
+                             WHERE h.fact_id = src.fact_id AND h.chunk_id = e.chunk_id OFFSET 0)
          ON CONFLICT DO NOTHING";
 
 /// The copy of [`copy_batch_rows`] for role words: `$1` are the typed rows.
@@ -1411,18 +1413,24 @@ const COPY_ROLE_WORDS_SQL: &str =
                  SELECT fact_id, statement_id FROM implied_fact_sources WHERE fact_id = ANY($1)) src
            JOIN facts t ON t.id = src.fact_id AND t.invalidated_at IS NULL
            JOIN statement_qualifiers q ON q.fact_id = src.statement_id
-         -- what the row already holds is skipped by its primary key, one key at a time (RC-061)
+          -- one key lookup per candidate: OFFSET 0 keeps the check from becoming a join (RC-061)
+          WHERE NOT EXISTS (SELECT 1 FROM statement_qualifiers h
+                             WHERE h.fact_id = src.fact_id AND h.role = q.role
+                               AND h.chunk_id = q.chunk_id OFFSET 0)
          ON CONFLICT DO NOTHING";
 
 /// Copies onto the given typed rows the evidence and role words of their sources that they lack.
 ///
-/// What a typed row already holds is skipped by the primary key at the insert, one key at a time,
-/// so the copy never reads the rows a typed row already holds (RC-061). Checking that beforehand
-/// with `NOT EXISTS` over the batch's rows (`h.fact_id = ANY($1)`) let the planner, which expects
-/// 2,351 evidence rows per fact where most have one, read every evidence row of every typed row in
-/// the batch: a typed row that had gathered 356,000 evidence rows from former sources made one
-/// batch of 2,000 take 126 s instead of 0.5 s, and a recompute on `re-cinq/lore-security` spent
-/// 15 and 21 minutes on one copy (2026-12-11).
+/// Whether a typed row already holds a row is checked in the statement's snapshot by that row's
+/// whole primary key, one lookup per candidate, so the copy never reads the rows a typed row
+/// already holds (RC-061). `OFFSET 0` keeps the `NOT EXISTS` a subplan: as an anti join bounded by
+/// the batch's rows (`h.fact_id = ANY($1)`) the planner, which expects 2,351 evidence rows per fact
+/// where most have one, read every evidence row of every typed row in the batch. A typed row that
+/// had gathered 356,000 evidence rows from former sources made one batch of 2,000 take 126 s
+/// instead of 0.5 s, and a recompute on `re-cinq/lore-security` spent 15 and 21 minutes on one
+/// copy (2026-12-11). The check stays ahead of `ON CONFLICT`: a key check at the insert sees a row
+/// that a concurrent purge has just deleted with its chunk as gone, and the insert would then fail
+/// on the chunk's foreign key and roll the batch back.
 async fn copy_batch_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rows: &[Uuid],
