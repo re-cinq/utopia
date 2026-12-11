@@ -230,19 +230,27 @@ pub async fn run_job_within(
         source_id: id("source_id"),
         unmark: payload.get("unmark").and_then(|v| v.as_bool()) == Some(true),
     };
-    match walk(pool, this, id("after"), budget).await? {
-        Some(after) => {
-            crate::jobs::enqueue(pool, MARK_KIND, this.payload(Some(after))).await?;
-        }
-        None if this.source_id.is_none() => {
-            sqlx::query(
-                "INSERT INTO judged_statement_backfills (kb_id) VALUES ($1) ON CONFLICT DO NOTHING",
-            )
-            .bind(kb_id)
-            .execute(pool)
-            .await?;
-        }
-        None => {}
+    if let Some(after) = walk(pool, this, id("after"), budget).await? {
+        crate::jobs::enqueue(pool, MARK_KIND, this.payload(Some(after))).await?;
+        return Ok(());
+    }
+    if this.source_id.is_none() {
+        sqlx::query(
+            "INSERT INTO judged_statement_backfills (kb_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(kb_id)
+        .execute(pool)
+        .await?;
+    }
+    // Statements that are judged now and were not before wait for the aligner. Without a push or an ontology change
+    // nothing else would start it, so the walk that marked them does
+    if !this.unmark {
+        crate::jobs::enqueue_unless_queued(
+            pool,
+            "align_phrases",
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -269,6 +277,30 @@ pub async fn switch_changed(
         kb_id,
         source_id: Some(source_id),
         unmark: !judged,
+    };
+    crate::jobs::enqueue_with_max_attempts_tx(tx, MARK_KIND, walk.payload(None), 5).await?;
+    Ok(())
+}
+
+/// A structured source is being deleted, in the transaction that deletes it. Its documents stay, without a source, and
+/// so their statements are judged from now on (`documents.source_id` is set to NULL). They are found by a walk over
+/// the whole base, queued with the deletion, since after it nothing names the source any more. Takes the source's
+/// advisory lock as [`switch_changed`] does, so evidence the source is writing commits first and the walk sees it.
+pub async fn structured_source_deleted(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    source_id: Uuid,
+) -> AppResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('judged_statements:' || $1::text, 0))",
+    )
+    .bind(source_id)
+    .execute(&mut **tx)
+    .await?;
+    let walk = Walk {
+        kb_id,
+        source_id: None,
+        unmark: false,
     };
     crate::jobs::enqueue_with_max_attempts_tx(tx, MARK_KIND, walk.payload(None), 5).await?;
     Ok(())

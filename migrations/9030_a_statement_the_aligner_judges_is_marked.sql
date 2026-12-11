@@ -34,43 +34,52 @@ CREATE TABLE IF NOT EXISTS public.judged_statement_backfills (
     completed_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Statement-level with a transition table: a push writes the evidence of one document, so the source
--- is looked up once per document and not once per row. Every lookup is by key in a LATERAL subquery
--- with LIMIT, for the reason 9026 gives: PL/pgSQL plans these statements once per connection, and a
--- join against the transition table planned for a large first call would scan `facts` on every later
--- one.
+-- Statement-level with a transition table, and one pass over it. The open statements are picked out first,
+-- each by its key: most writes of evidence mark nothing, and they must stay cheap. The provenance copy
+-- (`materialize::copy_batch_rows`) writes evidence from thousands of documents onto typed rows in one
+-- statement; a trigger that went through the documents first and read the transition table once per
+-- document read millions of rows for such a statement and wrote no mark (RC-045, RC-053). Only the
+-- documents of open statements are looked up, each source once.
 --
--- Only an open statement is marked: evidence copied onto typed rows writes nothing here.
+-- Every lookup is by key in a LATERAL subquery with LIMIT, for the reason 9026 gives: PL/pgSQL plans
+-- these statements once per connection, and a join against the transition table planned for a large
+-- first call would scan `facts` on every later one.
 --
 -- For a `statements` source the switch is read under the source's advisory lock (shared), and the
 -- transaction that changes the switch takes the same lock (exclusive), as 0129 does for identity
 -- names: evidence written first is committed before the switch changes and the job queued with the
--- change sees it; evidence written after reads the new switch. The source row is not locked (0129).
+-- change sees it; evidence written after reads the new switch. The locks are taken in source order
+-- before the switches are read; the source row is not locked (0129).
 CREATE OR REPLACE FUNCTION public.mark_judged_statements() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
-    doc RECORD;
+    open_kbs   UUID[];
+    open_facts UUID[];
+    open_docs  UUID[];
 BEGIN
-    FOR doc IN
-        SELECT n.document_id, s.id AS source_id, s.kind
-          FROM (SELECT DISTINCT document_id FROM new_rows WHERE document_id IS NOT NULL) n
-         CROSS JOIN LATERAL (SELECT source_id FROM public.documents WHERE id = n.document_id LIMIT 1) d
-          LEFT JOIN LATERAL (SELECT id, kind FROM public.sources WHERE id = d.source_id LIMIT 1) s ON true
-    LOOP
-        IF doc.kind = 'statements' THEN
-            PERFORM pg_advisory_xact_lock_shared(
-                hashtextextended('judged_statements:' || doc.source_id::text, 0));
-            CONTINUE WHEN NOT EXISTS (
-                SELECT 1 FROM public.sources
-                 WHERE id = doc.source_id AND config->'align_phrases' = 'true'::jsonb);
-        END IF;
-        INSERT INTO public.judged_statements (kb_id, fact_id)
-        SELECT f.kb_id, f.id
-          FROM (SELECT DISTINCT fact_id FROM new_rows WHERE document_id = doc.document_id) n
-         CROSS JOIN LATERAL (SELECT kb_id, id FROM public.facts
-                              WHERE id = n.fact_id AND layer = 'open' LIMIT 1) f
-        ON CONFLICT DO NOTHING;
-    END LOOP;
+    SELECT array_agg(f.kb_id), array_agg(f.id), array_agg(n.document_id)
+      INTO open_kbs, open_facts, open_docs
+      FROM (SELECT DISTINCT fact_id, document_id FROM new_rows WHERE document_id IS NOT NULL) n
+     CROSS JOIN LATERAL (SELECT kb_id, id FROM public.facts
+                          WHERE id = n.fact_id AND layer = 'open' LIMIT 1) f;
+    IF open_facts IS NULL THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('judged_statements:' || s.id::text, 0))
+       FROM (SELECT DISTINCT s.id
+               FROM (SELECT DISTINCT doc FROM unnest(open_docs) doc) o
+              CROSS JOIN LATERAL (SELECT source_id FROM public.documents WHERE id = o.doc LIMIT 1) d
+              CROSS JOIN LATERAL (SELECT id FROM public.sources
+                                   WHERE id = d.source_id AND kind = 'statements' LIMIT 1) s
+              ORDER BY s.id) s;
+    INSERT INTO public.judged_statements (kb_id, fact_id)
+    SELECT DISTINCT m.kb_id, m.fact_id
+      FROM (SELECT DISTINCT doc FROM unnest(open_docs) doc) o
+     CROSS JOIN LATERAL (SELECT source_id FROM public.documents WHERE id = o.doc LIMIT 1) d
+      LEFT JOIN LATERAL (SELECT kind, config FROM public.sources WHERE id = d.source_id LIMIT 1) s ON true
+      JOIN unnest(open_kbs, open_facts, open_docs) m(kb_id, fact_id, doc) ON m.doc = o.doc
+     WHERE s.kind IS DISTINCT FROM 'statements' OR s.config->'align_phrases' = 'true'::jsonb
+    ON CONFLICT DO NOTHING;
     RETURN NULL;
 END;
 $$;

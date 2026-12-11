@@ -119,6 +119,17 @@ impl Base {
         .await?)
     }
 
+    /// Takes the queued `align_phrases` jobs of the base off the queue and returns how many there were
+    async fn aligner_queued(&self) -> anyhow::Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM jobs WHERE kind = 'align_phrases' AND status = 'queued' AND payload->>'kb_id' = $1",
+        )
+        .bind(self.kb.to_string())
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
     async fn switch(&self, config: serde_json::Value) -> anyhow::Result<()> {
         crate::sources::update(
             &self.pool,
@@ -298,6 +309,7 @@ async fn a_source_that_changes_its_switch_has_its_statements_marked_or_unmarked(
         work_off_queued(&base.pool, base.kb, WALK_BUDGET).await?;
         run_job(&base.pool, &serde_json::json!({ "kb_id": base.kb })).await?;
         assert_eq!(base.marked().await?, vec![both]);
+        base.aligner_queued().await?;
 
         base.switch(serde_json::json!({ "align_phrases": true }))
             .await?;
@@ -307,6 +319,8 @@ async fn a_source_that_changes_its_switch_has_its_statements_marked_or_unmarked(
         );
         work_off_queued(&base.pool, base.kb, WALK_BUDGET).await?;
         assert_eq!(base.marked().await?, sorted(vec![pushed, both]));
+        // The statements just marked are judged without waiting for the next push: the walk queued the aligner
+        assert_eq!(base.aligner_queued().await?, 1);
         // Evidence written after the change is marked as it is written
         let later = base.statement("line_start").await?;
         base.says(Some(base.coverage), &[later]).await?;
@@ -337,6 +351,8 @@ async fn a_source_that_changes_its_switch_has_its_statements_marked_or_unmarked(
         assert!(aligner_waits(&base.pool, base.kb).await?);
         work_off_queued(&base.pool, base.kb, WALK_BUDGET).await?;
         assert_eq!(base.marked().await?, vec![both]);
+        // Nothing new to judge after an opt-out
+        assert_eq!(base.aligner_queued().await?, 0);
         assert!(!aligner_waits(&base.pool, base.kb).await?);
         assert_eq!(
             base.counts().await?,
@@ -351,4 +367,141 @@ async fn a_source_that_changes_its_switch_has_its_statements_marked_or_unmarked(
     .await;
     base.cleanup().await?;
     run
+}
+
+/// A deleted source leaves its documents, without a source (`documents.source_id` is set to NULL). The statements they
+/// say are judged from then on, also while another structured source stays: a walk over the base, queued with the
+/// deletion, marks them, and the aligner waits for it (RC-056).
+#[tokio::test]
+async fn the_statements_of_a_deleted_structured_source_are_judged() -> anyhow::Result<()> {
+    let Some(base) = Base::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let other = Uuid::now_v7();
+        sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES ($1,$2,'statements','other')")
+            .bind(other)
+            .bind(base.kb)
+            .execute(&base.pool)
+            .await?;
+        let pushed = base.statement("line_end").await?;
+        let kept = base.statement("line_start").await?;
+        base.says(Some(base.coverage), &[pushed]).await?;
+        base.says(Some(other), &[kept]).await?;
+        run_job(&base.pool, &serde_json::json!({ "kb_id": base.kb })).await?;
+        assert!(base.marked().await?.is_empty());
+
+        crate::sources::delete(&base.pool, base.coverage).await?;
+        assert_eq!(
+            base.queued().await?,
+            vec![serde_json::json!({ "kb_id": base.kb })]
+        );
+        assert!(aligner_waits(&base.pool, base.kb).await?);
+        work_off_queued(&base.pool, base.kb, WALK_BUDGET).await?;
+        assert_eq!(base.marked().await?, vec![pushed]);
+        assert!(!aligner_waits(&base.pool, base.kb).await?);
+        assert_eq!(
+            base.counts().await?,
+            vec![
+                ("line_end".to_string(), 1, 1),
+                ("line_start".to_string(), 0, 1),
+            ]
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    base.cleanup().await?;
+    run
+}
+
+/// The provenance copy writes evidence from thousands of documents onto typed rows in one statement
+/// (`materialize::copy_batch_rows`). The trigger picks the open statements out first, so for such a statement it looks
+/// up no document's source, and for one open statement among them it looks up that one document's source. Counted
+/// with this transaction's own table statistics (`pg_stat_xact_user_tables`), so other tests on the database do not
+/// count.
+#[tokio::test]
+async fn evidence_from_many_documents_on_typed_rows_looks_up_no_source() -> anyhow::Result<()> {
+    let Some(base) = Base::new().await? else {
+        return Ok(());
+    };
+    const DOCUMENTS: i64 = 2_000;
+    let run = async {
+        let open = base.statement("describes").await?;
+        sqlx::query(
+            "WITH d AS (INSERT INTO documents(id,kb_id,filename,sha256,source_id)
+                        SELECT gen_random_uuid(), $1, 'd', 'many' || n, $2 FROM generate_series(1, $3) n
+                        RETURNING id)
+             INSERT INTO chunks(id,kb_id,document_id,seq,text) SELECT gen_random_uuid(), $1, d.id, 0, 't' FROM d",
+        )
+        .bind(base.kb)
+        .bind(base.handbook)
+        .bind(DOCUMENTS)
+        .execute(&base.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value)
+             SELECT gen_random_uuid(), $1, $2, $3, jsonb_build_object('value', n::text)
+               FROM generate_series(1, $4) n",
+        )
+        .bind(base.kb)
+        .bind(base.subject)
+        .bind(base.property)
+        .bind(DOCUMENTS)
+        .execute(&base.pool)
+        .await?;
+        // Each typed row gets the evidence of one document, all in one statement, as the copy writes it; `$2` adds
+        // one piece of evidence for an open statement from the first document
+        let write = |with_open: bool| {
+            let pool = base.pool.clone();
+            let kb = base.kb;
+            async move {
+                let mut tx = pool.begin().await?;
+                let before = sources_read(&mut tx).await?;
+                sqlx::query(
+                    "INSERT INTO fact_evidence(fact_id,chunk_id,document_id)
+                     SELECT t.id, c.id, c.document_id
+                       FROM (SELECT id, row_number() OVER (ORDER BY id) n FROM facts
+                              WHERE kb_id = $1 AND layer = 'typed') t
+                       JOIN (SELECT c.id, c.document_id, row_number() OVER (ORDER BY c.id) n
+                               FROM chunks c JOIN documents d ON d.id = c.document_id
+                              WHERE d.kb_id = $1 AND d.sha256 LIKE 'many%') c ON c.n = t.n
+                     UNION ALL
+                     SELECT $2, c.id, c.document_id FROM chunks c JOIN documents d ON d.id = c.document_id
+                      WHERE $3 AND d.kb_id = $1 AND d.sha256 = 'many1'",
+                )
+                .bind(kb)
+                .bind(open)
+                .bind(with_open)
+                .execute(&mut *tx)
+                .await?;
+                let read = sources_read(&mut tx).await? - before;
+                let marked: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM judged_statements WHERE kb_id = $1")
+                        .bind(kb)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                tx.rollback().await?;
+                anyhow::Ok((read, marked))
+            }
+        };
+        assert_eq!(write(false).await?, (0, 0));
+        let (read, marked) = write(true).await?;
+        // Once for the lock (is it a statements source?), once for the mark
+        assert!(read <= 2, "one open statement looked up {read} sources");
+        assert_eq!(marked, 1);
+        anyhow::Ok(())
+    }
+    .await;
+    base.cleanup().await?;
+    run
+}
+
+/// How often this transaction has read `sources`, by any scan.
+async fn sources_read(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables
+          WHERE relid = 'public.sources'::regclass",
+    )
+    .fetch_one(&mut **tx)
+    .await?)
 }

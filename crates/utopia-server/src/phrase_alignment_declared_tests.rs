@@ -534,6 +534,7 @@ async fn the_ontology_takes_back_a_binding_of_a_structured_source_it_no_longer_d
                 Some(NO_LONGER_DECLARED.to_string())
             )]
         );
+        assert!(rig.bindings().await?[0].withdrawn);
         // No model was asked: an asked, unreachable model queues the run again
         assert_eq!(rig.queued("align_phrases").await?, 0);
         materialize::materialize(&rig.pool, rig.kb).await?;

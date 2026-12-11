@@ -47,7 +47,7 @@ nothing new.** ([validated by a_signature_too_large_for_the_aligner_is_left_to_a
 same reason,** so the queue shows it where no model is configured. **While the relation stays declared, neither a later
 push nor the aligner judges it again.** Without the row every push would count the base's signatures to reach the same
 answer (RC-011), and a vote of "none" from the aligner would take it out of the queue.
-([validated by the_ontology_does_not_bind_a_declared_relation_over_the_limit](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L683))
+([validated by the_ontology_does_not_bind_a_declared_relation_over_the_limit](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L684))
 
 The review page shows the server's message when a binding is refused. No binding is refused for its size.
 

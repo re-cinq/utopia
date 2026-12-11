@@ -847,8 +847,19 @@ async fn judged_signatures(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<J
     Ok(judged)
 }
 
-/// The reason on a binding the ontology made and took back (`votes.reason`).
-pub(crate) const NO_LONGER_DECLARED: &str = "no_longer_declared";
+pub(crate) use phrase_bindings::NO_LONGER_DECLARED;
+
+/// Whether the ontology takes back its binding of a signature the aligner does not judge ([`withdraw_undeclared`]).
+fn to_withdraw(
+    b: &phrase_bindings::Binding,
+    s: &PhraseSignature,
+    props: &[RelationTypeView],
+    closure: &Closure,
+) -> bool {
+    b.decided_by == "ontology"
+        && (b.status == "bound" || b.left_for_size)
+        && !settled(b, s, props, closure)
+}
 
 /// A signature the aligner does not judge keeps the binding the ontology gave it only while the relation still
 /// declares it (RC-056). The aligner used to judge such a row again once the relation was renamed or its ends were
@@ -869,10 +880,7 @@ async fn withdraw_undeclared(
         let Some(b) = existing.get(&s.key()) else {
             continue;
         };
-        if b.decided_by != "ontology"
-            || !(b.status == "bound" || b.left_for_size)
-            || settled(b, s, props, closure)
-        {
+        if !to_withdraw(b, s, props, closure) {
             continue;
         }
         if phrase_bindings::decide(
@@ -1632,7 +1640,7 @@ async fn align_phrases_locked(
         let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
         let closure = closures(classes.iter().map(|c| (c.id, c.parents.as_slice())));
         let versions = phrase_bindings::property_versions(pool, kb_id).await?;
-        let sigs = judged_signatures(pool, kb_id).await?.sigs;
+        let Judged { sigs, left, .. } = judged_signatures(pool, kb_id).await?;
         // The short list keeps the one computed at the start: if the vectors have not changed, the list has not; signatures that changed will be asked naturally later
         let now_considered = consider(&sigs, &props, &closure, &versions, Some(&short));
         let now: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)
@@ -1640,12 +1648,17 @@ async fn align_phrases_locked(
             .into_iter()
             .map(|b| (b.key(), b))
             .collect();
+        // A relation renamed or narrowed after this round took the ontology's bindings back leaves one to take back
+        // (RC-056): the next round does it
         sigs.iter().any(|s| match now.get(&s.key()) {
             None => !attempted.contains(&s.key()),
             Some(b) => {
                 !settled(b, s, &props, &closure)
                     && b.basis.as_deref() != Some(now_considered[&s.key()].1.as_str())
             }
+        }) || left.iter().any(|s| {
+            now.get(&s.key())
+                .is_some_and(|b| to_withdraw(b, s, &props, &closure))
         })
     };
     // Those this round did not finish (call failed, reply unreadable, the model skipped some) queue themselves again, at most MAX_REASK times,

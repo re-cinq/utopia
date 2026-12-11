@@ -1502,3 +1502,29 @@ async fn adoption_skips_negative_examples_without_vetoing_creation_or_reuse() ->
     }
     Ok(())
 }
+
+/// A shape alignment judged "none" or "undecided" goes to the agent; one the ontology took back because the relation no
+/// longer declares it is "none" too, but is of a structured source's statements and stays out (RC-056).
+#[test]
+fn a_binding_the_ontology_took_back_is_not_put_to_the_agent() {
+    let binding = |status: &str, withdrawn: bool| phrase_bindings::Binding {
+        phrase: "line_end".into(),
+        subject_type_id: None,
+        object_type_id: None,
+        object_is_value: true,
+        relation_type_id: None,
+        direction: None,
+        status: status.into(),
+        decided_at: chrono::Utc::now(),
+        decided_by: if withdrawn { "ontology" } else { "agent" }.into(),
+        basis: None,
+        marks: None,
+        marks_asked_at: None,
+        left_for_size: false,
+        withdrawn,
+    };
+    assert!(shape_is_proposable(&binding("none", false)));
+    assert!(shape_is_proposable(&binding("undecided", false)));
+    assert!(!shape_is_proposable(&binding("bound", false)));
+    assert!(!shape_is_proposable(&binding("none", true)));
+}

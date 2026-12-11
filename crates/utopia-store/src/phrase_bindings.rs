@@ -267,7 +267,14 @@ pub struct Binding {
     /// The judgment left this signature to a person because it carries too many statements to bind at once
     /// ([`TOO_MANY_STATEMENTS`])
     pub left_for_size: bool,
+    /// The ontology bound this signature and took the binding back once the relation stopped declaring it
+    /// ([`NO_LONGER_DECLARED`], RC-056). Nobody is asked about it again: not the aligner, not the ontology agent
+    pub withdrawn: bool,
 }
+
+/// The reason (`votes.reason`) on a binding the ontology made and took back because the relation no longer declares
+/// the phrase (RC-056).
+pub const NO_LONGER_DECLARED: &str = "no_longer_declared";
 
 impl Binding {
     /// The key that matches a signature: phrase + classes at both ends + whether the object is a literal value
@@ -298,7 +305,8 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
         "SELECT phrase, subject_type_id, object_type_id, object_is_value,
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
                 marks_asked_at,
-                COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size
+                COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size,
+                COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -365,7 +373,8 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
         "SELECT b.phrase, b.subject_type_id, b.object_type_id, b.object_is_value,
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
                 b.marks, b.marks_asked_at,
-                COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size
+                COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size,
+                COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -695,6 +704,7 @@ mod size_limit_tests {
             marks: None,
             marks_asked_at: None,
             left_for_size: false,
+            withdrawn: false,
         }
     }
 
