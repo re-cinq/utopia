@@ -51,22 +51,13 @@ pub struct PhraseSignature {
     pub example_statement_ids: Vec<Uuid>,
 }
 
-/// A source whose statements the aligner does not judge (RC-056): a `statements` source that has not opted in with
-/// `{"align_phrases": true}`. `$so` is the alias of a `sources` row. `Source::phrases_are_judged` (utopia-core) decides
-/// the same thing, so changing one means changing both.
-pub(crate) const STRUCTURED_SOURCE_SQL: &str =
-    "$so.kind = 'statements' AND $so.config->'align_phrases' IS DISTINCT FROM 'true'::jsonb";
-
-fn structured_source_sql(alias: &str) -> String {
-    STRUCTURED_SOURCE_SQL.replace("$so", alias)
-}
-
 /// The statement behind [`signatures`], `$1` = the library.
 pub(crate) fn signatures_sql() -> String {
     signatures_sql_for(false)
 }
 
 /// The statement behind [`signatures_to_judge`] on a base that has a structured source, `$1` = the library.
+/// It reads `judged_statements`, so the base's marks have to be complete (`judged_statements::aligner_waits`).
 pub(crate) fn judged_signatures_sql() -> String {
     signatures_sql_for(true)
 }
@@ -81,36 +72,19 @@ fn signatures_sql_for(judged_only: bool) -> String {
     // per example, preferring evidence with a full position. The evidence used to be looked up for every live statement, 5.3
     // million index lookups on the largest base, although only the three examples of a group are shown (RC-023).
     //
-    // Which statements the aligner leaves alone is worked out as one set, not asked per statement (RC-056): the
-    // statements with evidence in a document of a structured source, except those with evidence in any other document
-    // of the base. Both halves start from the documents, so they read the evidence by its document or in one pass,
-    // never once per statement. Evidence without a document says nothing either way; a statement without any evidence
-    // is judged, as before.
-    let (unjudged_ctes, judged, unjudged_join) = if judged_only {
+    // Which statements the aligner judges is not worked out here (RC-056). Read off the evidence it is a pass over every
+    // evidence row of the base, which ran into a ten-minute timeout on the largest one. It is recorded when the evidence
+    // is written (`judged_statements`, migration 9030), and joined here by the statement's key, within the base.
+    let (judged, judged_join) = if judged_only {
         (
-            format!(
-                "structured AS (
-             SELECT d.id FROM sources so JOIN documents d ON d.source_id = so.id
-             WHERE so.kb_id = $1 AND {structured}
-         ),
-         unjudged AS (
-             SELECT fe.fact_id FROM fact_evidence fe JOIN structured sd ON sd.id = fe.document_id
-             EXCEPT
-             SELECT fe.fact_id FROM fact_evidence fe JOIN documents d ON d.id = fe.document_id
-             WHERE d.kb_id = $1
-               AND NOT EXISTS (SELECT 1 FROM sources so WHERE so.id = d.source_id AND {structured})
-         ),
-         ",
-                structured = structured_source_sql("so")
-            ),
-            "(u.fact_id IS NULL)",
-            "LEFT JOIN unjudged u ON u.fact_id = f.id",
+            "(j.fact_id IS NOT NULL)",
+            "LEFT JOIN judged_statements j ON j.kb_id = $1 AND j.fact_id = f.id",
         )
     } else {
-        (String::new(), "true", "")
+        ("true", "")
     };
     format!(
-        "WITH {unjudged_ctes}live AS (
+        "WITH live AS (
              SELECT f.id, {phrase} AS phrase,
                     s.type_id AS subject_type_id, o.type_id AS object_type_id,
                     (f.object_id IS NULL) AS object_is_value,
@@ -118,7 +92,7 @@ fn signatures_sql_for(judged_only: bool) -> String {
              FROM facts f
              JOIN entities s ON s.id = f.subject_id
              LEFT JOIN entities o ON o.id = f.object_id
-             {unjudged_join}
+             {judged_join}
              WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
                AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
          ),
@@ -199,21 +173,14 @@ pub struct JudgedSignature {
     pub statements: i64,
 }
 
-/// The signatures as the aligner counts them (RC-056): as [`signatures`], but a statement whose evidence comes only
-/// from structured sources, that is `statements` sources that did not opt in ([`STRUCTURED_SOURCE_SQL`]), is not
-/// counted. A statement that also has evidence from a document is counted as before. A signature with no counted
-/// statement comes back with a `count` of 0, last.
+/// The signatures as the aligner counts them (RC-056). On a base with a structured source, that is a `statements`
+/// source that did not opt in (`judged_statements::STRUCTURED_SOURCE_SQL`), a statement counts only when it is marked
+/// in `judged_statements`: it has evidence from a source the aligner reads. A statement only structured sources brought
+/// is not counted. A signature with no counted statement comes back with a `count` of 0, last.
 ///
-/// A base without a structured source is read exactly as [`signatures`] reads it.
+/// A base without a structured source is read exactly as [`signatures`] reads it, and no mark is looked at.
 pub async fn signatures_to_judge(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<JudgedSignature>> {
-    let structured: bool = sqlx::query_scalar(&format!(
-        "SELECT EXISTS (SELECT 1 FROM sources so WHERE so.kb_id = $1 AND {})",
-        structured_source_sql("so")
-    ))
-    .bind(kb_id)
-    .fetch_one(pool)
-    .await?;
-    let sql = if structured {
+    let sql = if crate::judged_statements::has_structured_source(pool, kb_id).await? {
         judged_signatures_sql()
     } else {
         signatures_sql()

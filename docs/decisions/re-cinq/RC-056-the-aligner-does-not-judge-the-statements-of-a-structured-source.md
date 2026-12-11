@@ -24,42 +24,75 @@ votes, a row in the review queue when the votes differ, and typed rows nobody as
 **The aligner does not count a statement whose evidence comes only from structured sources.** A structured source is a
 `statements` source that has not opted in. Such a statement is not counted into a signature and is not shown as an
 example. A signature made of nothing else is not judged: no model is asked and no row is written.
-([validated by a_statement_only_a_statements_source_brought_is_not_judged](crates/utopia-server/src/phrase_alignment_tests.rs#L1725))
+([validated by a_statement_only_a_statements_source_brought_is_not_judged](crates/utopia-server/src/phrase_alignment_tests.rs#L1735))
 
 **A statement that also has evidence from a document is judged as before.**
-([validated by a_statement_a_document_also_says_is_judged_as_before](crates/utopia-server/src/phrase_alignment_tests.rs#L1748))
-A statement without evidence is judged as before too. Evidence that names no document says nothing either way.
+([validated by a_statement_a_document_also_says_is_judged_as_before](crates/utopia-server/src/phrase_alignment_tests.rs#L1758))
+Evidence from a document without a source counts as a document's. On a base with a structured source, a statement
+without any evidence is not judged: nothing says it came from a document. Both paths that write an open statement
+(extraction and a person's nod to a pending item) write its evidence with it.
 
 **A statements source opts in with `"align_phrases": true` in its config. The default is off.** The switch lives where
 `names` (0071) and `extract` live, and is set the same way: when the source is created or with an update, by a person
-or a write token. Only the boolean `true` counts; any other value is unset. `Source::phrases_are_judged` and
-`phrase_bindings::STRUCTURED_SOURCE_SQL` decide the same thing and change together.
-([validated by a_statements_source_that_opted_in_is_judged](crates/utopia-server/src/phrase_alignment_tests.rs#L1775),
-[and by only_a_base_with_a_structured_source_is_read_with_the_source_check](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L287))
+or a write token. Only the boolean `true` counts; any other value is unset. `Source::phrases_are_judged`,
+`judged_statements::STRUCTURED_SOURCE_SQL` and the trigger of migration 9030 decide the same thing and change together.
+([validated by a_statements_source_that_opted_in_is_judged](crates/utopia-server/src/phrase_alignment_tests.rs#L1785),
+[and by a_source_that_changes_its_switch_has_its_statements_marked_or_unmarked](crates/utopia-store/src/judged_statements_tests.rs#L288))
 
 **The ontology still binds a pushed phrase that names a declared relation (#1242), without a model.** That path reads
 the signatures of the pushed document and counts every statement, as before.
-([validated by a_declared_relation_from_a_statements_source_binds_and_its_other_phrases_are_not_judged](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L569))
+([validated by a_declared_relation_from_a_statements_source_binds_and_its_other_phrases_are_not_judged](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L579))
 
 **The ontology takes back a binding it made once the relation stops declaring it.** The aligner used to judge such a
 row again after the relation was renamed or its ends were narrowed. For a signature it no longer judges, the aligner's
 run records `none` in the ontology's name with the reason `no_longer_declared`, and the recompute retires the typed
 rows. When a relation is called the phrase again, the next push binds it again.
-([validated by the_ontology_takes_back_a_binding_of_a_structured_source_it_no_longer_declares](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L496))
+([validated by the_ontology_takes_back_a_binding_of_a_structured_source_it_no_longer_declares](crates/utopia-server/src/phrase_alignment_declared_tests.rs#L506))
 
 **The limit on one judgment (RC-054) counts every statement under the signature.** A binding is by signature, so a
 signature that a document and a program share projects the program's statements too when it is bound. The model is shown
 the judged count and judged examples; the limit of 100,000 is checked against the whole signature.
-([validated by the_size_limit_counts_the_statements_the_aligner_does_not_judge](crates/utopia-server/src/phrase_alignment_tests.rs#L1814))
+([validated by the_size_limit_counts_the_statements_the_aligner_does_not_judge](crates/utopia-server/src/phrase_alignment_tests.rs#L1829))
 
-**Which statements are left out is worked out as one set, not asked per statement.** The set is the statements with
-evidence in a document of a structured source, except those with evidence in any other document of the base. Both
-halves start from the documents and read the evidence in one pass or once per document. Asked per statement it would be
-the plan RC-023 removed, on a base of 6.3 million live open statements.
-([validated by the_source_check_reads_the_evidence_by_document_not_by_statement](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L389),
-[and by a_statement_counts_unless_all_its_evidence_is_of_a_structured_source](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L180))
-A base without a structured source is read by the statement every other caller uses, without the check.
-([validated by a_base_without_a_structured_source_is_read_as_before](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L246))
+**Which statements the aligner judges is recorded when their evidence is written, not worked out when the
+signatures are read.** The first form of this decision worked it out as one set from the evidence when the signatures
+were read. On the internal cluster on 11 Dec 2026 that part alone ran into a ten-minute timeout for
+re-cinq/lore-security and wrote 4.4 GB of temporary files: it reads every evidence row of the base, and that base has
+many times its 6.3 million live open statements in evidence. Where a piece of evidence comes from is known when it is
+written and changes only with a source's switch, so it is recorded then, as identity names are (0129):
+
+- `judged_statements(kb_id, fact_id)` has one row per open statement with evidence from a source the aligner reads.
+  The signatures join it by key, within the base, and read no evidence but the examples' (RC-023).
+  ([validated by the_signatures_to_judge_read_the_marks_once_and_no_evidence_but_the_examples](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L317),
+  [and by a_statement_counts_unless_all_its_evidence_is_of_a_structured_source](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L190))
+- A trigger on `fact_evidence` writes the row with the evidence. It looks up the source once per document of the
+  insert, and every row by its key.
+  ([validated by evidence_from_a_document_marks_its_statement_and_evidence_from_a_statements_source_does_not](crates/utopia-store/src/judged_statements_tests.rs#L168))
+- Statements written before the migration are marked by a job, `mark_judged_statements`, that walks the base's
+  documents 200 at a time, commits each batch, and queues its continuation after a minute. The migration itself
+  writes no row, so Utopia starts at once however large the base is. `judged_statement_backfills` records a base whose
+  walk has finished.
+  ([validated by a_base_is_marked_by_a_walk_in_batches_and_the_aligner_waits_for_it](crates/utopia-store/src/judged_statements_tests.rs#L217))
+- A change of a source's switch queues a walk over that source's documents in the same transaction. Turned on, it
+  marks their statements; turned off, it takes the marks back from statements no other judged document says. The
+  change and the trigger take the same advisory lock on the source, so evidence written under the old switch is
+  committed before the change, and evidence written later reads the new one.
+- **While a base with a structured source has a walk queued or running, or its first walk has not finished, the
+  aligner judges nothing for it.** It queues itself half a minute later, as it does while category words are being
+  aligned. Judging with incomplete marks would leave document statements out, and a vote of `none` on a signature
+  would stand until its inputs changed.
+  ([validated by the_aligner_waits_until_the_statements_it_judges_are_marked](crates/utopia-server/src/phrase_alignment_tests.rs#L1888))
+- A base without a structured source is read by the statement every other caller uses. It looks at no mark and never
+  waits.
+  ([validated by the_statement_for_a_base_without_a_structured_source_looks_at_no_mark](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L258),
+  [and by a_base_of_documents_does_not_wait_for_marks](crates/utopia-store/src/judged_statements_tests.rs#L265))
+
+Evidence that goes away is not followed. A statement whose document evidence is deleted stays marked until the
+statement itself goes. It is judged as before until then; nothing about it is bound that was not bound before.
+
+Deciding by signature instead, so a group is judged when any of its statements comes from a document, is not cheaper:
+whether a group has such a statement is the same question asked of its statements, and the count shown to the model
+and checked against the limit would be wrong.
 
 Only the aligner reads the signatures this way. The ontology agent and the push path read all of them, as before.
 
@@ -76,11 +109,7 @@ structured source that pushes such a phrase gets no binding for it unless it opt
 Existing bindings are not changed. A binding the aligner made on a signature of structured sources stays as it is and
 is no longer judged again when its property changes; a person may withdraw it. A binding a person made stays, as always.
 
-On a base with a structured source the aligner's read of the signatures reads the base's evidence once more. Measured
-on 11 Dec 2026 in a local Postgres 16, on the seed of the plan test with 481,606 live statements and 1,142,857 pieces of
-evidence, of which 235,636 statements were left out: 2.4 seconds without the check, 4.2 seconds with it. The plan read
-the evidence in one pass and once for each of the 20 documents of the structured source. The time grows with the
-evidence, as the read without the check grows with the statements; it is not measured on the internal cluster yet.
+The cost of the read and of the walk is measured in the pull request (utopia#214).
 
 The category-word aligner still judges the category words a structured source pushes. The same check can be applied
 there.

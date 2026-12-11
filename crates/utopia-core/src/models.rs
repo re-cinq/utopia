@@ -204,8 +204,8 @@ impl Source {
     ///
     /// A `statements` source pushes statements a program made, and the aligner leaves them alone unless the
     /// config says `{"align_phrases": true}`. Every other kind delivers documents, and their statements are judged.
-    /// Anything but the boolean `true` is unset. `phrase_bindings::STRUCTURED_SOURCE_SQL` decides the same thing in
-    /// SQL, so changing one means changing both.
+    /// Anything but the boolean `true` is unset. `judged_statements::STRUCTURED_SOURCE_SQL` and the trigger of
+    /// migration 9030 decide the same thing in SQL, so changing one means changing all three.
     pub fn phrases_are_judged(&self) -> bool {
         self.kind != "statements"
             || self.config.get("align_phrases") == Some(&serde_json::Value::Bool(true))

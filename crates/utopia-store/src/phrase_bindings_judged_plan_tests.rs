@@ -1,15 +1,17 @@
-//! The aligner's signatures leave out the statements of structured sources without asking per statement (RC-056).
+//! The aligner's signatures leave out the statements of structured sources without reading the base's evidence (RC-056).
 //!
 //! On the internal cluster the largest base has about 6.3 million live open statements, nearly all of them pushed by
-//! `statements` sources. Whether a statement has evidence from a document is a question about its evidence, and
-//! asking it once per statement is the plan RC-023 removed. The statement works the answer out as one set, starting
-//! from the documents.
+//! a `statements` source, and many times that in evidence rows. Whether a statement has evidence from another source
+//! was first worked out from the evidence when the signatures were read: on that base the part alone ran into a
+//! ten-minute timeout (2026-12-11). It is now recorded when the evidence is written (`judged_statements`), and the
+//! signatures join that table by key.
 //!
-//! The tests run against temp copies of the tables, as `signatures_plan_tests` does. Three things are checked: the
-//! counts are what a plain per-statement question answers (`REFERENCE_SQL`), a base without a structured source is
-//! read by the statement every other caller uses, and the plan reads the evidence a fixed number of times plus the
-//! examples, however many statements there are.
-use super::{judged_signatures_sql, signatures_sql, signatures_to_judge, JudgedSignature};
+//! The tests run against temp copies of the tables, as `signatures_plan_tests` does. A temp copy has no trigger, so
+//! the seed fills `judged_statements` itself; `judged_statements::tests` checks the trigger, the walk and the switch
+//! on the real tables. Three things are checked here: the counts are what a plain per-statement question about the
+//! evidence answers (`reference_sql`), a base without a structured source is read by the statement every other
+//! caller uses, and the plan reads no evidence but the examples' and reads the marks in one pass.
+use super::{judged_signatures_sql, signatures_sql, JudgedSignature};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Postgres;
 use uuid::Uuid;
@@ -20,30 +22,31 @@ const OTHER_KB: &str = "00000000-0000-4000-8000-00000000000b";
 /// 26 to 30 under a folder, 31 without a source.
 const DOCUMENTS: usize = 31;
 
-/// The same answer asked the plain way, once per statement: a statement is left out when it has evidence from a
-/// structured source and none from any other document.
-const REFERENCE_SQL: &str = r#"
-    SELECT lower(btrim(regexp_replace(f.phrase, '\s+', ' ', 'g'))) AS phrase,
-           s.type_id, o.type_id, (f.object_id IS NULL),
-           count(*) FILTER (WHERE NOT x.structured OR x.document) AS judged,
-           count(*) AS statements
-      FROM facts f
-      JOIN entities s ON s.id = f.subject_id
- LEFT JOIN entities o ON o.id = f.object_id
-     CROSS JOIN LATERAL (
-           SELECT coalesce(bool_or(so.kind = 'statements'
-                                   AND so.config->'align_phrases' IS DISTINCT FROM 'true'::jsonb), false) AS structured,
-                  coalesce(bool_or(d.id IS NOT NULL
-                                   AND NOT coalesce(so.kind = 'statements'
-                                       AND so.config->'align_phrases' IS DISTINCT FROM 'true'::jsonb, false)), false) AS document
-             FROM fact_evidence fe
-        LEFT JOIN documents d ON d.id = fe.document_id
-        LEFT JOIN sources so ON so.id = d.source_id
-            WHERE fe.fact_id = f.id
-           ) x
-     WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
-       AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
-     GROUP BY 1, 2, 3, 4"#;
+/// A statement the aligner judges, asked the plain way of its evidence: it has evidence in a document of a source
+/// that is not structured. `$f` is the statement's id.
+const JUDGED_SQL: &str = "EXISTS (SELECT 1 FROM fact_evidence fe
+                    JOIN documents d ON d.id = fe.document_id
+               LEFT JOIN sources so ON so.id = d.source_id
+                   WHERE fe.fact_id = $f
+                     AND NOT coalesce(so.kind = 'statements'
+                                      AND so.config->'align_phrases' IS DISTINCT FROM 'true'::jsonb, false))";
+
+/// The signatures counted once per statement from the evidence, without the marks.
+fn reference_sql() -> String {
+    format!(
+        r#"SELECT lower(btrim(regexp_replace(f.phrase, '\s+', ' ', 'g'))) AS phrase,
+                  s.type_id, o.type_id, (f.object_id IS NULL),
+                  count(*) FILTER (WHERE {judged}) AS judged,
+                  count(*) AS statements
+             FROM facts f
+             JOIN entities s ON s.id = f.subject_id
+        LEFT JOIN entities o ON o.id = f.object_id
+            WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
+              AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
+            GROUP BY 1, 2, 3, 4"#,
+        judged = JUDGED_SQL.replace("$f", "f.id")
+    )
+}
 
 type Counted = (String, Option<Uuid>, Option<Uuid>, bool, i64, i64);
 
@@ -73,6 +76,7 @@ async fn seed(
     structured: bool,
 ) -> anyhow::Result<()> {
     let pushed = if structured { "statements" } else { "folder" };
+    let judged = JUDGED_SQL.replace("$f", "f.id");
     sqlx::raw_sql(&format!(
         "CREATE TEMP TABLE entities (LIKE public.entities INCLUDING ALL) ON COMMIT DROP;
          CREATE TEMP TABLE facts (LIKE public.facts INCLUDING ALL) ON COMMIT DROP;
@@ -81,6 +85,7 @@ async fn seed(
          CREATE TEMP TABLE entity_types (LIKE public.entity_types INCLUDING ALL) ON COMMIT DROP;
          CREATE TEMP TABLE sources (LIKE public.sources INCLUDING ALL) ON COMMIT DROP;
          CREATE TEMP TABLE documents (LIKE public.documents INCLUDING ALL) ON COMMIT DROP;
+         CREATE TEMP TABLE judged_statements (LIKE public.judged_statements INCLUDING ALL) ON COMMIT DROP;
 
          INSERT INTO entity_types (id, kb_id, key, label)
               VALUES ('00000000-0000-4000-8000-0000000000a1', '{KB}', 'test', 'Test'),
@@ -152,7 +157,12 @@ async fn seed(
                                           ELSE k * 200 + 1 + (n * (k + 1)) % 200 END AS c) pick
                WHERE (n % 9 <> 0 OR n % 7 = 0) AND k <= n % 3;
 
+         -- What the trigger of migration 9030 writes, and for the statements of another base too
+         INSERT INTO judged_statements (kb_id, fact_id)
+              SELECT f.kb_id, f.id FROM facts f WHERE f.layer = 'open' AND {judged};
+
          ANALYZE pg_temp.entities;
+         ANALYZE pg_temp.judged_statements;
          ANALYZE pg_temp.facts;
          ANALYZE pg_temp.chunks;
          ANALYZE pg_temp.fact_evidence;
@@ -190,7 +200,7 @@ async fn a_statement_counts_unless_all_its_evidence_is_of_a_structured_source() 
         .bind(kb)
         .fetch_all(&mut *tx)
         .await?;
-    let mut reference: Vec<Counted> = sqlx::query_as(REFERENCE_SQL)
+    let mut reference: Vec<Counted> = sqlx::query_as(&reference_sql())
         .bind(kb)
         .fetch_all(&mut *tx)
         .await?;
@@ -242,8 +252,11 @@ async fn a_statement_counts_unless_all_its_evidence_is_of_a_structured_source() 
     Ok(())
 }
 
+/// The statement every other caller uses counts every statement, marked or not: on the same base pushed as
+/// documents, where the ninth of the statements without evidence has no mark, nothing is left out.
 #[tokio::test]
-async fn a_base_without_a_structured_source_is_read_as_before() -> anyhow::Result<()> {
+async fn the_statement_for_a_base_without_a_structured_source_looks_at_no_mark(
+) -> anyhow::Result<()> {
     let Some(pool) = connect().await? else {
         return Ok(());
     };
@@ -254,116 +267,31 @@ async fn a_base_without_a_structured_source_is_read_as_before() -> anyhow::Resul
         .bind(kb)
         .fetch_all(&mut *tx)
         .await?;
-    // The same base read by the statement with the source check: nothing is left out
-    let checked: Vec<JudgedSignature> = sqlx::query_as(&judged_signatures_sql())
-        .bind(kb)
-        .fetch_all(&mut *tx)
-        .await?;
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (FORMAT JSON) {}", signatures_sql()))
+            .persistent(false)
+            .bind(kb)
+            .fetch_one(&mut *tx)
+            .await?;
+    let unmarked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM facts f
+          WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM judged_statements j WHERE j.fact_id = f.id)",
+    )
+    .bind(kb)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.rollback().await?;
     assert!(all.len() >= 6, "{} groups", all.len());
+    assert!(unmarked > 0, "the seed has statements without a mark");
     assert!(all.iter().all(|j| j.signature.count == j.statements));
-    let shape = |found: Vec<JudgedSignature>| -> Vec<_> {
-        found
-            .into_iter()
-            .map(|j| {
-                (
-                    j.signature.key(),
-                    j.signature.count,
-                    j.statements,
-                    j.signature.examples,
-                    j.signature.quotes,
-                    j.signature.example_statement_ids,
-                )
-            })
-            .collect()
-    };
-    assert_eq!(shape(all), shape(checked));
+    assert!(!plan.to_string().contains("judged_statements"), "{plan:#}");
     Ok(())
 }
 
-/// A base whose sources all deliver documents does not pay for the check: `signatures_to_judge` reads it with the
-/// statement every other caller uses. Real tables here, so the base is its own.
-#[tokio::test]
-async fn only_a_base_with_a_structured_source_is_read_with_the_source_check() -> anyhow::Result<()>
-{
-    let Some(pool) = connect().await? else {
-        return Ok(());
-    };
-    let (org, ws, kb, subject, source, document, chunk, statement) = (
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-        Uuid::now_v7(),
-    );
-    sqlx::raw_sql(&format!(
-        "INSERT INTO organizations(id,name) VALUES ('{org}','judged-signatures');
-         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','judged-signatures');
-         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','judged-signatures');
-         INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','api','pushed documents');
-         INSERT INTO documents(id,kb_id,filename,sha256,source_id) VALUES ('{document}','{kb}','a.md','x{document}','{source}');
-         INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ('{chunk}','{kb}','{document}',0,'a.ts has 40 lines');
-         INSERT INTO entities(id,kb_id,canonical_name) VALUES ('{subject}','{kb}','a.ts');
-         INSERT INTO facts(id,kb_id,subject_id,object_value,layer,phrase)
-              VALUES ('{statement}','{kb}','{subject}','{{\"value\": \"40\"}}','open','line_end');
-         INSERT INTO fact_evidence(fact_id,chunk_id,document_id) VALUES ('{statement}','{chunk}','{document}');"
-    ))
-    .execute(&pool)
-    .await?;
-    let run = async {
-        let counts = |found: Vec<JudgedSignature>| -> Vec<(i64, i64)> {
-            found
-                .iter()
-                .map(|j| (j.signature.count, j.statements))
-                .collect()
-        };
-        // Documents pushed through `api` are documents
-        assert_eq!(counts(signatures_to_judge(&pool, kb).await?), vec![(1, 1)]);
-        sqlx::query("UPDATE sources SET kind='statements' WHERE id=$1")
-            .bind(source)
-            .execute(&pool)
-            .await?;
-        assert_eq!(counts(signatures_to_judge(&pool, kb).await?), vec![(0, 1)]);
-        // The switch, stored the way the source's other settings are
-        crate::sources::update(
-            &pool,
-            source,
-            None,
-            Some(&serde_json::json!({ "align_phrases": true })),
-            None,
-            None,
-            None,
-        )
-        .await?;
-        assert_eq!(counts(signatures_to_judge(&pool, kb).await?), vec![(1, 1)]);
-        // Anything but the boolean is unset
-        crate::sources::update(
-            &pool,
-            source,
-            None,
-            Some(&serde_json::json!({ "align_phrases": "yes" })),
-            None,
-            None,
-            None,
-        )
-        .await?;
-        assert_eq!(counts(signatures_to_judge(&pool, kb).await?), vec![(0, 1)]);
-        anyhow::Ok(())
-    }
-    .await;
-    sqlx::query("DELETE FROM organizations WHERE id=$1")
-        .bind(org)
-        .execute(&pool)
-        .await?;
-    run
-}
-
-/// Scans and lookups of `fact_evidence` in the plan, over all loops, and the rows they read.
-fn evidence_reads(node: &serde_json::Value) -> (f64, f64) {
-    let own = if node["Relation Name"].as_str() == Some("fact_evidence") {
+/// Scans and lookups of `relation` in the plan, over all loops, and the rows they read.
+fn reads(node: &serde_json::Value, relation: &str) -> (f64, f64) {
+    let own = if node["Relation Name"].as_str() == Some(relation) {
         let loops = node["Actual Loops"].as_f64().unwrap_or(0.0);
         let rows = [
             "Actual Rows",
@@ -380,13 +308,14 @@ fn evidence_reads(node: &serde_json::Value) -> (f64, f64) {
     node["Plans"].as_array().map_or(own, |children| {
         children
             .iter()
-            .map(evidence_reads)
+            .map(|child| reads(child, relation))
             .fold(own, |(l, r), (cl, cr)| (l + cl, r + cr))
     })
 }
 
 #[tokio::test]
-async fn the_source_check_reads_the_evidence_by_document_not_by_statement() -> anyhow::Result<()> {
+async fn the_signatures_to_judge_read_the_marks_once_and_no_evidence_but_the_examples(
+) -> anyhow::Result<()> {
     let Some(pool) = connect().await? else {
         return Ok(());
     };
@@ -407,23 +336,31 @@ async fn the_source_check_reads_the_evidence_by_document_not_by_statement() -> a
             .fetch_all(&mut *tx)
             .await?
             .len();
-        let evidence: i64 = sqlx::query_scalar("SELECT count(*) FROM fact_evidence")
+        let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM judged_statements")
             .fetch_one(&mut *tx)
             .await?;
         tx.rollback().await?;
-        let (lookups, rows) = evidence_reads(&plan[0]["Plan"]);
-        // Three examples per group, one lookup each (RC-023), and the two halves of the source check: each reads the
-        // evidence in one pass or once per document. Asked per statement it would be one lookup for each of the
-        // 15,000 live statements of the smaller seed, and three times that for the larger.
-        let allowed = (groups * 3 + 2 * DOCUMENTS) as f64;
+        // The evidence is read for the examples only, as before the source check (RC-023): three per group, one
+        // lookup each, at most three rows. The first form of this check read every evidence row of the base twice.
+        let (lookups, rows) = reads(&plan[0]["Plan"], "fact_evidence");
         assert!(
-            lookups <= allowed,
+            lookups <= (groups * 3) as f64,
             "{lookups} evidence lookups for {groups} groups and {facts} statements: {plan:#}"
         );
-        // Each half reads each piece of evidence at most once; an example reads at most three
         assert!(
-            rows <= (2 * evidence + (groups * 3 * 3) as i64) as f64,
-            "{rows} evidence rows read of {evidence}: {plan:#}"
+            rows <= (groups * 3 * 3) as f64,
+            "{rows} evidence rows read for {groups} groups: {plan:#}"
+        );
+        // The marks are read in one pass, not looked up once per statement. On a table this small the pass is over
+        // the whole table; the key starts with the base, so a large table is read for the base alone
+        let (passes, read) = reads(&plan[0]["Plan"], "judged_statements");
+        assert!(
+            passes <= 1.0,
+            "{passes} reads of the marks for {facts} statements: {plan:#}"
+        );
+        assert!(
+            read <= marks as f64,
+            "{read} marks read of {marks}: {plan:#}"
         );
     }
     Ok(())

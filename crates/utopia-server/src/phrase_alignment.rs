@@ -751,6 +751,10 @@ pub async fn align_phrases_reasking(
         Some("类别词对齐")
     } else if utopia_store::jobs::pending_for_kb(pool, "embed_ontology", kb_id).await? {
         Some("本体向量补齐")
+    } else if utopia_store::judged_statements::aligner_waits(pool, kb_id).await? {
+        // A base with a structured source reads its signatures against the marks of the statements it judges (RC-056). They
+        // are not complete yet: the base's first walk, or the walk after a source's switch changed, is queued or running
+        Some("the marks of the statements the aligner judges are")
     } else {
         None
     };

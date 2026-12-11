@@ -71,6 +71,9 @@ impl Rig {
             &dir.path().join("search"),
         )?);
         let state = AppState::new(pool.clone(), &cfg, search, "test-only".into());
+        // The base has a statements source, so the aligner reads the marks of the statements it judges (RC-056): the
+        // base's first walk has run, as the worker runs it
+        utopia_store::judged_statements::run_job(&pool, &json!({ "kb_id": kb })).await?;
         Ok(Some(Self {
             pool,
             state,
@@ -169,6 +172,13 @@ impl Rig {
             None,
             None,
             None,
+        )
+        .await?;
+        // The walk over the source's documents that the change queued
+        utopia_store::judged_statements::work_off_queued(
+            &self.pool,
+            self.kb,
+            utopia_store::judged_statements::WALK_BUDGET,
         )
         .await?;
         Ok(())

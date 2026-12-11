@@ -396,6 +396,16 @@ pub async fn update(
     if previous.names_are_identities() && !source.names_are_identities() {
         crate::name_vectors::clear_for_source(&mut tx, id).await?;
     }
+    // The aligner's switch changed (RC-056): the marks of this source's statements follow in a job queued with the change
+    if previous.phrases_are_judged() != source.phrases_are_judged() {
+        crate::judged_statements::switch_changed(
+            &mut tx,
+            source.kb_id,
+            id,
+            source.phrases_are_judged(),
+        )
+        .await?;
+    }
     tx.commit().await?;
     opened(source)
 }

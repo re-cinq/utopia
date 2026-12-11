@@ -1714,7 +1714,17 @@ impl Fx {
         ))
         .execute(&self.pool)
         .await?;
+        self.marks_ready().await?;
         Ok(source)
+    }
+
+    /// The base's marks of judged statements are complete (RC-056): the walks queued for it have run, and its first
+    /// walk has. In the server the worker runs them and the aligner waits meanwhile
+    async fn marks_ready(&self) -> anyhow::Result<()> {
+        use utopia_store::judged_statements as marks;
+        marks::work_off_queued(&self.pool, self.kb, marks::WALK_BUDGET).await?;
+        marks::run_job(&self.pool, &json!({ "kb_id": self.kb })).await?;
+        Ok(())
     }
 }
 
@@ -1793,6 +1803,11 @@ async fn a_statements_source_that_opted_in_is_judged() -> anyhow::Result<()> {
         )
         .await?;
         assert!(saved.phrases_are_judged());
+        // The change queued the walk over the source's documents; until it has run the aligner waits
+        f.run().await?;
+        assert!(f.requests().is_empty());
+        assert!(f.requeued().await?);
+        f.marks_ready().await?;
         f.run().await?;
         assert!(!f.requests().is_empty());
         let b = f.binding().await?;
@@ -1859,6 +1874,46 @@ async fn the_size_limit_counts_the_statements_the_aligner_does_not_judge() -> an
         .await?;
         assert_eq!(statements, Some(phrase_bindings::BIND_AT_ONCE_LIMIT + 1));
         assert_eq!(f.typed().await?, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-056: on a base with a structured source the aligner reads its signatures against the marks of the statements it
+/// judges. While those are not complete, here because the base's first walk has not run, it judges nothing: it queues
+/// the walk and itself for later, as it does while category words are being aligned.
+#[tokio::test]
+async fn the_aligner_waits_until_the_statements_it_judges_are_marked() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        f.evidence_from("statements").await?;
+        f.evidence_from("folder").await?;
+        // As after the migration, before the base was walked
+        sqlx::query("DELETE FROM judged_statement_backfills WHERE kb_id=$1")
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        f.script(bound());
+        f.run().await?;
+        assert!(f.requests().is_empty(), "the model was asked");
+        assert!(phrase_bindings::bindings(&f.pool, f.kb).await?.is_empty());
+        assert!(f.requeued().await?);
+        let walks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE kind=$1 AND status='queued' AND payload->>'kb_id'=$2",
+        )
+        .bind(utopia_store::judged_statements::MARK_KIND)
+        .bind(f.kb.to_string())
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(walks, 1);
+
+        f.marks_ready().await?;
+        f.run().await?;
+        assert_eq!(f.binding().await?.status, "bound");
         anyhow::Ok(())
     }
     .await;
