@@ -101,6 +101,13 @@ pub async fn export(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
+    // Between two pages the transaction waits on the client, not on the database: it gets the longer idle budget of a
+    // stream, so a client that pauses does not have its download cut off after the 200 (RC-060)
+    utopia_store::db::allow_idle_while_streaming(
+        &mut tx,
+        utopia_store::db::STREAM_IDLE_IN_TRANSACTION_TIMEOUT,
+    )
+    .await?;
 
     // Provenance chains that cross databases are always refused (0070 blocks new rows, here we block existing bad rows): better to send not a single byte
     // than attach another database's objects to this database's IRIs -- the file would look complete but dangle.
