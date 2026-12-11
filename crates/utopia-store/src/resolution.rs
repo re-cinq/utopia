@@ -2345,7 +2345,6 @@ pub async fn merge_entities(
     let mut dup_ids = Vec::new();
     let mut dup_survivors = Vec::new();
     let mut copied_edge_members: Vec<i64> = Vec::new();
-    let mut moved_edge_members = serde_json::json!([]);
     let (mut copied_to, mut copied_chunks) = (Vec::new(), Vec::new());
     for (ids,) in dups {
         // First attach the sources to the surviving row, otherwise the next materialization could void it; then rebuild from the original text, dropping a person's correction.
@@ -2396,24 +2395,25 @@ pub async fn merge_entities(
         .bind(&dup_survivors)
         .fetch_all(&mut *tx)
         .await?;
-        // Ranges travel as text: the revert casts them back to int4range.
-        moved_edge_members = sqlx::query_scalar(
-            "WITH gone AS (DELETE FROM edge_set_members WHERE fact_id = ANY($1) RETURNING *)
-             SELECT coalesce(jsonb_agg(jsonb_build_object(
-                        'source_id', source_id, 'set_key', set_key, 'fact_id', fact_id,
-                        'subject_lines', subject_lines::text, 'object_lines', object_lines::text)),
-                    '[]'::jsonb)
-               FROM gone",
-        )
-        .bind(&dup_ids)
-        .fetch_one(&mut *tx)
-        .await?;
         sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = ANY($1)")
             .bind(&dup_ids)
             .execute(&mut *tx)
             .await?;
         invalidated.extend(dup_ids);
     }
+    // RC-055: a self-loop leaves its set too; the snapshot lets the undo give it back
+    // Ranges travel as text: the revert casts them back to int4range.
+    let moved_edge_members: serde_json::Value = sqlx::query_scalar(
+        "WITH gone AS (DELETE FROM edge_set_members WHERE fact_id = ANY($1) RETURNING *)
+         SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'source_id', source_id, 'set_key', set_key, 'fact_id', fact_id,
+                    'subject_lines', subject_lines::text, 'object_lines', object_lines::text)),
+                '[]'::jsonb)
+           FROM gone",
+    )
+    .bind(&invalidated)
+    .fetch_one(&mut *tx)
+    .await?;
     // If what was copied is identity evidence, the surviving name should no longer keep its vector (0071 decision 5)
     crate::name_vectors::drop_with_identity_evidence(&mut tx, &copied_to).await?;
 
