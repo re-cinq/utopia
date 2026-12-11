@@ -575,6 +575,117 @@ async fn attestation_sync_of_given_rows_reads_only_their_sources() -> anyhow::Re
     Ok(())
 }
 
+const COPY_BATCH_ROWS: u32 = 300;
+const GATHERED_EVIDENCE: u32 = 60_000;
+const OTHER_EVIDENCE: u32 = 400_000;
+
+/// The copy skips what a typed row already holds by each row's own key, so a typed row in the
+/// batch that has gathered many rows from former sources is not read whole: on
+/// the internal cluster one such row with 356,000 evidence rows made a batch of 2,000 read all of
+/// them, 126 s instead of 0.5 s (RC-061).
+#[tokio::test]
+async fn the_copy_does_not_read_the_rows_a_typed_row_already_holds() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let base = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    for table in [
+        "facts",
+        "typed_fact_sources",
+        "implied_fact_sources",
+        "fact_evidence",
+        "statement_qualifiers",
+    ] {
+        sqlx::raw_sql(&format!(
+            "CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL) ON COMMIT DROP"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::raw_sql(&format!(
+        "INSERT INTO facts (id, kb_id, subject_id, object_value, layer, phrase)
+              SELECT gen_random_uuid(), '{base}', gen_random_uuid(), '1'::jsonb, 'open', 'statement ' || n
+                FROM generate_series(1, {COPY_BATCH_ROWS}) n;
+         INSERT INTO facts (id, kb_id, subject_id, object_value, layer, phrase)
+              SELECT gen_random_uuid(), '{base}', gen_random_uuid(), '1'::jsonb, 'typed', 'typed ' || n
+                FROM generate_series(1, {COPY_BATCH_ROWS}) n;
+         INSERT INTO typed_fact_sources (fact_id, statement_id)
+              SELECT t.id, s.id
+                FROM (SELECT id, row_number() OVER () n FROM facts WHERE layer = 'typed') t
+                JOIN (SELECT id, row_number() OVER () n FROM facts WHERE layer = 'open') s
+                  USING (n);
+         -- each statement has one evidence row and one role word, already copied to its typed row
+         INSERT INTO fact_evidence (fact_id, chunk_id, quote)
+              SELECT s.id, gen_random_uuid(), 'quote' FROM facts s WHERE s.layer = 'open';
+         INSERT INTO fact_evidence (fact_id, chunk_id, quote)
+              SELECT ts.fact_id, e.chunk_id, e.quote
+                FROM typed_fact_sources ts JOIN fact_evidence e ON e.fact_id = ts.statement_id;
+         INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
+              SELECT s.id, 'mood', '\"possible\"'::jsonb, gen_random_uuid() FROM facts s WHERE s.layer = 'open';
+         INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
+              SELECT ts.fact_id, q.role, q.value, q.chunk_id
+                FROM typed_fact_sources ts JOIN statement_qualifiers q ON q.fact_id = ts.statement_id;
+         -- the evidence of other statements, so the table is not read whole
+         INSERT INTO fact_evidence (fact_id, chunk_id, quote)
+              SELECT gen_random_uuid(), gen_random_uuid(), 'other' FROM generate_series(1, {OTHER_EVIDENCE});
+         INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
+              SELECT gen_random_uuid(), 'mood', '\"possible\"'::jsonb, gen_random_uuid()
+                FROM generate_series(1, {OTHER_EVIDENCE});
+         -- one typed row also holds the rows of sources it no longer has
+         INSERT INTO fact_evidence (fact_id, chunk_id, quote)
+              SELECT (SELECT min(fact_id::text)::uuid FROM typed_fact_sources), gen_random_uuid(), 'former'
+                FROM generate_series(1, {GATHERED_EVIDENCE});
+         INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
+              SELECT (SELECT min(fact_id::text)::uuid FROM typed_fact_sources), 'mood', '\"possible\"'::jsonb,
+                     gen_random_uuid()
+                FROM generate_series(1, {GATHERED_EVIDENCE});
+         -- the cluster's estimate: its sample of 199 M evidence rows counts 84,683 facts, so the planner
+         -- expects 2,351 rows per fact where most have one, and a batch of 2,000 to reach 2.4 % of
+         -- the table; the same share here
+         ALTER TABLE pg_temp.fact_evidence ALTER COLUMN fact_id SET (n_distinct = 12500);
+         ALTER TABLE pg_temp.statement_qualifiers ALTER COLUMN fact_id SET (n_distinct = 12500);
+         ANALYZE pg_temp.facts; ANALYZE pg_temp.typed_fact_sources; ANALYZE pg_temp.implied_fact_sources;
+         ANALYZE pg_temp.fact_evidence; ANALYZE pg_temp.statement_qualifiers"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let rows: Vec<Uuid> = sqlx::query_scalar("SELECT fact_id FROM typed_fact_sources")
+        .fetch_all(&mut *tx)
+        .await?;
+
+    // the cluster's tables are too large to be read whole for one batch; these are not
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await?;
+    let mut read = Vec::new();
+    for (sql, table) in [
+        (super::COPY_EVIDENCE_SQL, "fact_evidence"),
+        (super::COPY_ROLE_WORDS_SQL, "statement_qualifiers"),
+    ] {
+        let plan: serde_json::Value =
+            sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"))
+                .persistent(false)
+                .bind(&rows)
+                .fetch_one(&mut *tx)
+                .await?;
+        read.push((table, rows_read_from(&plan[0]["Plan"], table), plan));
+    }
+    tx.rollback().await?;
+
+    for (table, read, plan) in read {
+        assert!(
+            read < u64::from(COPY_BATCH_ROWS) * 10,
+            "{read} {table} rows read to copy onto {COPY_BATCH_ROWS} typed rows, one of which holds {GATHERED_EVIDENCE}: {plan:#}"
+        );
+    }
+    Ok(())
+}
+
 /// Rows the plan read from `relation`, counting what filters threw away, over all loops.
 fn rows_read_from(node: &serde_json::Value, relation: &str) -> u64 {
     let own_rows = if node["Relation Name"].as_str() == Some(relation) {
