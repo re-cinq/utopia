@@ -957,6 +957,40 @@ async fn undoing_a_merge_gives_each_set_its_own_edge_back() -> anyhow::Result<()
     .await
 }
 
+#[tokio::test]
+async fn a_merge_that_makes_an_edge_a_self_loop_drops_it_from_its_set_and_undoing_gives_it_back(
+) -> anyhow::Result<()> {
+    in_base(|base| async move {
+        base.write("a", "r", &[covers("o/r:x.ts", "o/r:y.ts", Some([3, 4]))])
+            .await?;
+        let fact = base.the_fact("o/r:x.ts", "o/r:y.ts").await?;
+        let entity = |name: &'static str| {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = $2",
+            )
+            .bind(base.kb)
+            .bind(name)
+            .fetch_one(&base.pool)
+        };
+        let (x, y) = (entity("o/r:x.ts").await?, entity("o/r:y.ts").await?);
+        let members_of_fact = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM edge_set_members WHERE fact_id = $1")
+                .bind(fact)
+                .fetch_one(&base.pool)
+        };
+
+        let merge =
+            utopia_store::resolution::merge_entities(&base.pool, base.kb, y, x, None, "test")
+                .await?;
+        assert_eq!(members_of_fact().await?, 0, "after the merge");
+
+        utopia_store::resolution::revert_merge(&base.pool, base.kb, merge).await?;
+        assert_eq!(members_of_fact().await?, 1, "after the undo");
+        Ok(())
+    })
+    .await
+}
+
 /// The measurement RC-055 names: one set of 2,000 edges whose names the base already holds.
 #[tokio::test]
 async fn a_set_of_two_thousand_edges_with_known_names_is_one_short_write() -> anyhow::Result<()> {
