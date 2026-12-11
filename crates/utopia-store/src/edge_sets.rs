@@ -269,6 +269,10 @@ async fn classes_of_kinds(
 /// One query finds the names the base holds (the same match `create_entity` repeats under its lock: exact
 /// `canonical_name` or a live `known_as` name fact, which a merge leaves on the survivor, the class, not merged, not a described thing). Each missing name goes through the
 /// existing creation path, one short transaction each, outside the transaction that replaces the set.
+///
+/// The `known_as` half probes `facts_value_text_idx` once per name (`LATERAL ... OFFSET 0`): with `= ANY` over a
+/// 2,000-name push the planner read every name fact of the base, 40 s on production's largest base (3.4M), where
+/// the probes take 0.2 s.
 async fn resolve_names(
     pool: &PgPool,
     kb_id: Uuid,
@@ -288,10 +292,11 @@ async fn resolve_names(
                 AND e.merged_into IS NULL AND e.description IS NULL AND e.type_id IS NOT NULL
              UNION ALL
              SELECT e.type_id, v.name, e.id, 1
-               FROM (SELECT nf.subject_id, nf.predicate_id, nf.object_value->>'value' AS name FROM facts nf
-                      WHERE nf.kb_id = $1 AND nf.invalidated_at IS NULL
-                        AND lower(nf.object_value->>'value') = ANY($2)
-                     OFFSET 0) v
+               FROM unnest($2::text[]) AS wanted(name)
+              CROSS JOIN LATERAL (SELECT nf.subject_id, nf.predicate_id, nf.object_value->>'value' AS name FROM facts nf
+                                   WHERE nf.kb_id = $1 AND nf.invalidated_at IS NULL AND nf.object_value IS NOT NULL
+                                     AND lower(nf.object_value->>'value') = wanted.name
+                                  OFFSET 0) v
                JOIN relation_types nr ON nr.id = v.predicate_id
                JOIN entities e ON e.id = v.subject_id
               WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $3
