@@ -74,11 +74,11 @@ written and changes only with a source's switch, so it is recorded then, as iden
 - A trigger on `fact_evidence` writes the row with the evidence. It reads the insert once and picks out the open
   statements first, each by its key; only their documents are looked up, each source once. Most evidence writes mark
   nothing: the provenance copy writes evidence from thousands of documents onto typed rows in one statement (RC-045),
-  and for it the trigger looks up no document and no source. The first version went through the documents first and
+  and for it the trigger looks up no document and no source: its time grows with the rows of the insert, not faster. The first version went through the documents first and
   read the whole insert again for each one, about four million rows for a copy batch of 2,000 rows from 2,000
   documents.
   ([validated by evidence_from_a_document_marks_its_statement_and_evidence_from_a_statements_source_does_not](crates/utopia-store/src/judged_statements_tests.rs#L179),
-  [and by evidence_from_many_documents_on_typed_rows_looks_up_no_source](crates/utopia-store/src/judged_statements_tests.rs#L423))
+  [and by evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_per_document](crates/utopia-store/src/judged_statements_tests.rs#L428))
 - Statements written before the migration are marked by a job, `mark_judged_statements`, that walks the base's
   documents 200 at a time, commits each batch, and queues its continuation after a minute. The migration itself
   writes no row, so Utopia starts at once however large the base is. `judged_statement_backfills` records a base whose

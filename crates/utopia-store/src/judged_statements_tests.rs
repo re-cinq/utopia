@@ -415,16 +415,23 @@ async fn the_statements_of_a_deleted_structured_source_are_judged() -> anyhow::R
 }
 
 /// The provenance copy writes evidence from thousands of documents onto typed rows in one statement
-/// (`materialize::copy_batch_rows`). The trigger picks the open statements out first, so for such a statement it looks
-/// up no document's source, and for one open statement among them it looks up that one document's source. Counted
-/// with this transaction's own table statistics (`pg_stat_xact_user_tables`), so other tests on the database do not
-/// count.
+/// (`materialize::copy_batch_rows`). The trigger picks the open statements out first, so its cost grows with the rows
+/// of such a statement and not faster. The first version went through the documents and read the whole insert again
+/// for each one: ten times the documents took about a hundred times as long (98 ms for 2,000 documents locally).
+///
+/// Measured as the trigger's own time, which `EXPLAIN ANALYZE` reports per trigger, the faster of three runs for 200
+/// and for 2,000 documents. Table counters cannot tell the two versions apart: the documents of one source share one
+/// cached source lookup (Memoize), every row's foreign key reads `documents`, and with statistics on `sources` merely
+/// planning the identity-name trigger of migration 0129 probes its index (6 scans in CI, none of them a row read).
+/// After `ANALYZE`, as the database has in CI.
 #[tokio::test]
-async fn evidence_from_many_documents_on_typed_rows_looks_up_no_source() -> anyhow::Result<()> {
+async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_per_document(
+) -> anyhow::Result<()> {
     let Some(base) = Base::new().await? else {
         return Ok(());
     };
     const DOCUMENTS: i64 = 2_000;
+    const FEW: i64 = 200;
     let run = async {
         let open = base.statement("describes").await?;
         sqlx::query(
@@ -449,59 +456,72 @@ async fn evidence_from_many_documents_on_typed_rows_looks_up_no_source() -> anyh
         .bind(DOCUMENTS)
         .execute(&base.pool)
         .await?;
-        // Each typed row gets the evidence of one document, all in one statement, as the copy writes it; `$2` adds
-        // one piece of evidence for an open statement from the first document
-        let write = |with_open: bool| {
+        sqlx::query("ANALYZE sources, documents, chunks, facts, relation_types")
+            .execute(&base.pool)
+            .await?;
+        // The first `documents` typed rows each get the evidence of one document, all in one statement, as the copy
+        // writes them; `with_open` adds one piece of evidence for an open statement from the first document. Returns
+        // the trigger's time in milliseconds and the marks written, and rolls back
+        let write = |documents: i64, with_open: bool| {
             let pool = base.pool.clone();
             let kb = base.kb;
             async move {
                 let mut tx = pool.begin().await?;
-                let before = sources_read(&mut tx).await?;
-                sqlx::query(
-                    "INSERT INTO fact_evidence(fact_id,chunk_id,document_id)
+                let plan: serde_json::Value = sqlx::query_scalar(
+                    "EXPLAIN (ANALYZE, FORMAT JSON)
+                     INSERT INTO fact_evidence(fact_id,chunk_id,document_id)
                      SELECT t.id, c.id, c.document_id
                        FROM (SELECT id, row_number() OVER (ORDER BY id) n FROM facts
-                              WHERE kb_id = $1 AND layer = 'typed') t
+                              WHERE kb_id = $1::uuid AND layer = 'typed') t
                        JOIN (SELECT c.id, c.document_id, row_number() OVER (ORDER BY c.id) n
                                FROM chunks c JOIN documents d ON d.id = c.document_id
-                              WHERE d.kb_id = $1 AND d.sha256 LIKE 'many%') c ON c.n = t.n
+                              WHERE d.kb_id = $1::uuid AND d.sha256 LIKE 'many%') c ON c.n = t.n
+                      WHERE t.n <= $4::bigint
                      UNION ALL
-                     SELECT $2, c.id, c.document_id FROM chunks c JOIN documents d ON d.id = c.document_id
-                      WHERE $3 AND d.kb_id = $1 AND d.sha256 = 'many1'",
+                     SELECT $2::uuid, c.id, c.document_id FROM chunks c JOIN documents d ON d.id = c.document_id
+                      WHERE $3::boolean AND d.kb_id = $1::uuid AND d.sha256 = 'many1'",
                 )
                 .bind(kb)
                 .bind(open)
                 .bind(with_open)
-                .execute(&mut *tx)
+                .bind(documents)
+                .fetch_one(&mut *tx)
                 .await?;
-                let read = sources_read(&mut tx).await? - before;
+                let took = plan[0]["Triggers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|t| t["Trigger Name"] == "fact_evidence_marks_judged_statements")
+                    .and_then(|t| t["Time"].as_f64())
+                    .ok_or_else(|| anyhow::anyhow!("no time for the trigger in {plan}"))?;
                 let marked: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM judged_statements WHERE kb_id = $1")
                         .bind(kb)
                         .fetch_one(&mut *tx)
                         .await?;
                 tx.rollback().await?;
-                anyhow::Ok((read, marked))
+                anyhow::Ok((took, marked))
             }
         };
-        assert_eq!(write(false).await?, (0, 0));
-        let (read, marked) = write(true).await?;
-        // Once for the lock (is it a statements source?), once for the mark
-        assert!(read <= 2, "one open statement looked up {read} sources");
-        assert_eq!(marked, 1);
+        for with_open in [false, true] {
+            let (mut few, mut many) = (f64::MAX, f64::MAX);
+            for _ in 0..3 {
+                let (took, marked) = write(FEW, with_open).await?;
+                assert_eq!(marked, i64::from(with_open));
+                few = few.min(took);
+                let (took, marked) = write(DOCUMENTS, with_open).await?;
+                assert_eq!(marked, i64::from(with_open));
+                many = many.min(took);
+            }
+            // Ten times the rows: about ten times the time. A pass over the insert per document would be a hundred
+            assert!(
+                many <= 25.0 * few + 10.0,
+                "open statement {with_open}: the trigger took {few:.2} ms for {FEW} documents, {many:.2} ms for {DOCUMENTS}"
+            );
+        }
         anyhow::Ok(())
     }
     .await;
     base.cleanup().await?;
     run
-}
-
-/// How often this transaction has read `sources`, by any scan.
-async fn sources_read(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables
-          WHERE relid = 'public.sources'::regclass",
-    )
-    .fetch_one(&mut **tx)
-    .await?)
 }
