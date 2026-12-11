@@ -1719,11 +1719,19 @@ impl Fx {
     }
 
     /// The base's marks of judged statements are complete (RC-056): the walks queued for it have run, and its first
-    /// walk has. In the server the worker runs them and the aligner waits meanwhile
+    /// walk has. In the server the worker runs them and the aligner waits meanwhile. A walk that marks queues the
+    /// aligner when it ends; that run is the one the test makes by hand, so its job is taken off the queue, and
+    /// [`Fx::requeued`] sees only what the handler itself queues
     async fn marks_ready(&self) -> anyhow::Result<()> {
         use utopia_store::judged_statements as marks;
         marks::work_off_queued(&self.pool, self.kb, marks::WALK_BUDGET).await?;
         marks::run_job(&self.pool, &json!({ "kb_id": self.kb })).await?;
+        sqlx::query(
+            "DELETE FROM jobs WHERE kind='align_phrases' AND status='queued' AND payload->>'kb_id'=$1",
+        )
+        .bind(self.kb.to_string())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
@@ -1869,6 +1877,19 @@ async fn the_size_limit_counts_the_statements_the_aligner_does_not_judge() -> an
         .fetch_one(&f.pool)
         .await?;
         assert_eq!(statements, Some(phrase_bindings::BIND_AT_ONCE_LIMIT + 1));
+        // The size a person sees in the review queue is what a binding by hand would project; the model was shown
+        // the one statement it judged
+        let shown: i32 =
+            sqlx::query_scalar("SELECT statement_count FROM phrase_bindings WHERE kb_id=$1")
+                .bind(f.kb)
+                .fetch_one(&f.pool)
+                .await?;
+        assert_eq!(i64::from(shown), phrase_bindings::BIND_AT_ONCE_LIMIT + 1);
+        let whole = (phrase_bindings::BIND_AT_ONCE_LIMIT + 1).to_string();
+        assert!(
+            !f.prompt_of(0).contains(&whole),
+            "the model was shown every statement"
+        );
         assert_eq!(f.typed().await?, 0);
         anyhow::Ok(())
     }

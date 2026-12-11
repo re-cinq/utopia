@@ -74,6 +74,11 @@ impl Rig {
         // The base has a statements source, so the aligner reads the marks of the statements it judges (RC-056): the
         // base's first walk has run, as the worker runs it
         utopia_store::judged_statements::run_job(&pool, &json!({ "kb_id": kb })).await?;
+        // The walk queues the aligner when it ends; the tests run the aligner by hand
+        sqlx::query("DELETE FROM jobs WHERE kind='align_phrases' AND payload->>'kb_id'=$1")
+            .bind(kb.to_string())
+            .execute(&pool)
+            .await?;
         Ok(Some(Self {
             pool,
             state,
@@ -181,6 +186,11 @@ impl Rig {
             utopia_store::judged_statements::WALK_BUDGET,
         )
         .await?;
+        // It queued the aligner when it ended; the tests run the aligner by hand
+        sqlx::query("DELETE FROM jobs WHERE kind='align_phrases' AND payload->>'kb_id'=$1")
+            .bind(self.kb.to_string())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

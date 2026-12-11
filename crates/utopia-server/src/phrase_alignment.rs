@@ -828,6 +828,16 @@ struct Judged {
     statements: HashMap<SignatureKey, i64>,
 }
 
+/// The signature as the aligner writes it, and as a person sees it in the review queue (`statement_count`): `count`
+/// is every statement a binding of it projects, those of structured sources too (RC-054, RC-056). The model is shown
+/// the judged statements; that count stays on the signature it is asked about.
+fn as_written(s: &PhraseSignature, statements: &HashMap<SignatureKey, i64>) -> PhraseSignature {
+    PhraseSignature {
+        count: statements.get(&s.key()).copied().unwrap_or(s.count),
+        ..s.clone()
+    }
+}
+
 async fn judged_signatures(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<Judged> {
     let mut judged = Judged {
         sigs: Vec::new(),
@@ -973,6 +983,7 @@ async fn align_phrases_locked(
     // No attribute to bind to: each is "none"; once an attribute appears the fingerprint changes, and they will be handed back
     if props.is_empty() {
         for s in &todo {
+            let s = &as_written(s, &statements);
             phrase_bindings::decide(
                 pool,
                 kb_id,
@@ -1193,6 +1204,8 @@ async fn align_phrases_locked(
         }
         for (i, s) in batch.iter().enumerate() {
             let basis = considered[&s.key()].1.as_str();
+            // From here on the signature is written, not asked about
+            let s = &as_written(s, statements);
             if let Some(asked) = marks_only.get(&s.key()) {
                 // Re-ask marks (0053 revision 2026-09-27): both votes name this binding's attribute and direction and give the same
                 // value, which is written down; any other answer (no attribute picked, a different one picked, nothing said, or said differently) leaves the binding as it is.
@@ -1341,7 +1354,7 @@ async fn align_phrases_locked(
             if let Some((p, d)) = chosen {
                 // A binding projects every statement under the signature, those of structured sources too, so the
                 // limit is on the signature's whole size and not on the statements judged here (RC-056)
-                let binds = statements.get(&s.key()).copied().unwrap_or(s.count);
+                let binds = s.count;
                 if phrase_bindings::binds_too_many(binds, existing.get(&s.key()), p.id, d.as_str())
                 {
                     record["reason"] = serde_json::json!(phrase_bindings::TOO_MANY_STATEMENTS);
@@ -1456,6 +1469,7 @@ async fn align_phrases_locked(
             .map(|b| (b.key(), b))
             .collect();
         for s in repair {
+            let s = &as_written(s, &statements);
             let Some(b) = now.get(&s.key()) else {
                 continue;
             };
