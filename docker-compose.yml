@@ -73,6 +73,8 @@ services:
       # 服务端还会另开一个交互读的池子（工具调用、图的读路由与分块检索，每条语句 30 秒超时）：
       # 取这个值的四分之一、至少 2 个，所以实际占用的连接约为这个值的 1.25 倍。
       UTOPIA_DB_MAX_CONNECTIONS: ${UTOPIA_DB_MAX_CONNECTIONS:-32}
+      # A connection idle inside a transaction this many seconds is ended and its locks freed (RC-060). Unset: 30 minutes
+      UTOPIA_DB_IDLE_IN_TRANSACTION_SECS:
       # 不设：被取代的分块一直留着向量。只写键名，理由同上面三条。
       UTOPIA_SUPERSEDED_VECTOR_DAYS:
       # Unset: the chat / embedding model's API key goes as Authorization: Bearer. Set (x-api-key, Ocp-Apim-Subscription-Key) for a gateway that refuses Bearer.

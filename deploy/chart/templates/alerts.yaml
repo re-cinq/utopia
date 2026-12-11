@@ -25,4 +25,52 @@ spec:
           annotations:
             summary: "Utopia volume {{ `{{ $labels.persistentvolumeclaim }}` }} is {{ `{{ $value | humanizePercentage }}` }} full, writes will fail soon"
             description: {{ $runbook | quote }}
+---
+# The age of the oldest lock wait, which CloudNativePG's default queries do not give (RC-060)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: utopia-db-monitoring
+  labels:
+    cnpg.io/reload: ""
+data:
+  queries: |
+    utopia_lock_waits:
+      query: |
+        SELECT COALESCE(EXTRACT(EPOCH FROM max(now() - waitstart)), 0) AS oldest_seconds,
+               count(*) AS waiting
+          FROM pg_catalog.pg_locks
+         WHERE NOT granted AND waitstart IS NOT NULL
+      metrics:
+        - oldest_seconds:
+            usage: GAUGE
+            description: "How long the oldest lock wait has lasted, in seconds"
+        - waiting:
+            usage: GAUGE
+            description: "Lock requests waiting right now"
+---
+# RC-060: a lock nobody frees makes its waiters wait for ever, and Postgres sees no deadlock.
+# On 2026-12-11 two tests waited 53 minutes in CI behind a transaction that never ended.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: utopia-database-waits
+spec:
+  groups:
+    - name: utopia-database-waits
+      rules:
+        - alert: UtopiaDatabaseLockWait
+          expr: max(cnpg_utopia_lock_waits_oldest_seconds{namespace="{{ .Release.Namespace }}"}) > 600
+          for: 2m
+          labels: { severity: warning }
+          annotations:
+            summary: "A query in Utopia's database has waited on a lock for 10 minutes"
+            description: "Find the holder with SELECT pid, pg_blocking_pids(pid), state, now() - xact_start, query FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0. A holder idle in a transaction is ended after UTOPIA_DB_IDLE_IN_TRANSACTION_SECS (30 minutes); a working one may be a long recompute."
+        - alert: UtopiaDatabaseLongTransaction
+          expr: max(cnpg_backends_max_tx_duration_seconds{namespace="{{ .Release.Namespace }}"}) > 7200
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "A transaction in Utopia's database has been open for more than 2 hours"
+            description: "Every lock it took is held until it ends. Look it up in pg_stat_activity by xact_start; if it is idle and not a migration, pg_terminate_backend(pid) rolls it back."
 {{- end }}
