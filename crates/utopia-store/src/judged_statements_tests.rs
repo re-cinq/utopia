@@ -434,6 +434,10 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
     const FEW: i64 = 200;
     let run = async {
         let open = base.statement("describes").await?;
+        // One transaction holds the documents, the typed rows and the statistics, and is rolled back: the plan tests beside
+        // this one analyze the same tables, and 2,000 committed rows or statistics left on them changed their plans (three
+        // of them failed in CI by turns)
+        let mut tx = base.pool.begin().await?;
         sqlx::query(
             "WITH d AS (INSERT INTO documents(id,kb_id,filename,sha256,source_id)
                         SELECT gen_random_uuid(), $1, 'd', 'many' || n, $2 FROM generate_series(1, $3) n
@@ -443,7 +447,7 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
         .bind(base.kb)
         .bind(base.handbook)
         .bind(DOCUMENTS)
-        .execute(&base.pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value)
@@ -454,19 +458,19 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
         .bind(base.subject)
         .bind(base.property)
         .bind(DOCUMENTS)
-        .execute(&base.pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("ANALYZE sources, documents, chunks, facts, relation_types")
-            .execute(&base.pool)
+            .execute(&mut *tx)
             .await?;
-        // The first `documents` typed rows each get the evidence of one document, all in one statement, as the copy
-        // writes them; `with_open` adds one piece of evidence for an open statement from the first document. Returns
-        // the trigger's time in milliseconds and the marks written, and rolls back
-        let write = |documents: i64, with_open: bool| {
-            let pool = base.pool.clone();
-            let kb = base.kb;
-            async move {
-                let mut tx = pool.begin().await?;
+        for with_open in [false, true] {
+            let (mut few, mut many) = (f64::MAX, f64::MAX);
+            for round in 0..6 {
+                let documents = if round % 2 == 0 { FEW } else { DOCUMENTS };
+                // The first `documents` typed rows each get the evidence of one document, all in one statement, as the
+                // copy writes them; `with_open` adds one piece of evidence for an open statement from the first document.
+                // Taken back each time, so every run writes the same rows
+                sqlx::query("SAVEPOINT written").execute(&mut *tx).await?;
                 let plan: serde_json::Value = sqlx::query_scalar(
                     "EXPLAIN (ANALYZE, FORMAT JSON)
                      INSERT INTO fact_evidence(fact_id,chunk_id,document_id)
@@ -481,7 +485,7 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
                      SELECT $2::uuid, c.id, c.document_id FROM chunks c JOIN documents d ON d.id = c.document_id
                       WHERE $3::boolean AND d.kb_id = $1::uuid AND d.sha256 = 'many1'",
                 )
-                .bind(kb)
+                .bind(base.kb)
                 .bind(open)
                 .bind(with_open)
                 .bind(documents)
@@ -496,22 +500,18 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
                     .ok_or_else(|| anyhow::anyhow!("no time for the trigger in {plan}"))?;
                 let marked: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM judged_statements WHERE kb_id = $1")
-                        .bind(kb)
+                        .bind(base.kb)
                         .fetch_one(&mut *tx)
                         .await?;
-                tx.rollback().await?;
-                anyhow::Ok((took, marked))
-            }
-        };
-        for with_open in [false, true] {
-            let (mut few, mut many) = (f64::MAX, f64::MAX);
-            for _ in 0..3 {
-                let (took, marked) = write(FEW, with_open).await?;
+                sqlx::query("ROLLBACK TO SAVEPOINT written")
+                    .execute(&mut *tx)
+                    .await?;
                 assert_eq!(marked, i64::from(with_open));
-                few = few.min(took);
-                let (took, marked) = write(DOCUMENTS, with_open).await?;
-                assert_eq!(marked, i64::from(with_open));
-                many = many.min(took);
+                if documents == FEW {
+                    few = few.min(took);
+                } else {
+                    many = many.min(took);
+                }
             }
             // Ten times the rows: about ten times the time. A pass over the insert per document would be a hundred
             assert!(
@@ -519,6 +519,7 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
                 "open statement {with_open}: the trigger took {few:.2} ms for {FEW} documents, {many:.2} ms for {DOCUMENTS}"
             );
         }
+        tx.rollback().await?;
         anyhow::Ok(())
     }
     .await;

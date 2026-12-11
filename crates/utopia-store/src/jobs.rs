@@ -662,6 +662,8 @@ enum ClaimFrom {
     Any,
     /// only tasks of this `job_priority` (0, 1 or 2)
     Lane(u8),
+    /// only the short tasks of lane 2 ([`QUICK_KINDS`]), for the kept slot long model work may not take (RC-059)
+    Quick,
 }
 
 /// A claimed task and its lane (`job_priority`), so the worker gives the slot back to the right count
@@ -703,6 +705,56 @@ pub const REATTEST_AT_ONCE: usize = 4;
 
 const REATTEST_KIND: &str = "reattest_facts";
 
+/// The narrowing a delete or a restore queues (RC-050). It reads the same evidence a `reattest_facts` task does and locks the same
+/// timelines, so it counts toward [`REATTEST_AT_ONCE`] with it: a cleanup that queues one narrowing per deleted document would otherwise
+/// fill every regular slot with narrowings waiting on one another's timelines, and work of other kinds could not be claimed.
+const NARROW_REATTEST_KIND: &str = "narrow_reattest";
+
+/// Lane-2 kinds that take seconds where the rest of lane 2 (model work: `govern`, `align_types`, `propose_ontology`, `errata_review`, ...)
+/// takes minutes (RC-059). Measured on the internal cluster over the 24 hours to 11 Dec 2026 16:00 UTC, 95th percentile of the run time:
+/// `reattest_facts` 25 s (12,949 runs), `cleanup_missing` 46 s (955); `govern` 575 s, `align_types` 394 s, `errata_review` 366 s,
+/// `propose_ontology` 310 s. `narrow_reattest` does the work of a `reattest_facts` task (RC-050).
+const QUICK_KINDS: [&str; 3] = [REATTEST_KIND, NARROW_REATTEST_KIND, "cleanup_missing"];
+
+/// Whether a task of `kind` is one of [`QUICK_KINDS`].
+fn is_quick(kind: &str) -> bool {
+    QUICK_KINDS.contains(&kind)
+}
+
+/// What a regular claim for lane 2 looks at, given how many lane-2 tasks run and how many of them are quick (RC-059). While lane 2 keeps at
+/// least two slots and long tasks already hold all but one of them, the last one is for quick tasks only: on 11 Dec 2026 the five slots kept
+/// for lane 2 were held for minutes at a time by model work (one `align_types` run for three hours), and `reattest_facts` tasks of a few
+/// seconds waited up to 14 minutes behind a lane-0 delivery. With one kept slot there is nothing to split: long work keeps it, as before,
+/// so model work cannot be left without a slot again (RC-030).
+fn lane_two_claim(kept: usize, running: usize, quick: usize) -> ClaimFrom {
+    if kept >= 2 && running.saturating_sub(quick) >= kept - 1 {
+        ClaimFrom::Quick
+    } else {
+        ClaimFrom::Lane(2)
+    }
+}
+
+/// Whether a regular claim tries quick tasks first (RC-059): while lane 0 runs something, no quick task runs, and long tasks already hold
+/// all but one of the slots kept for lane 2, or more. Lane 2 may hold more than it keeps (tasks it took in priority order before a delivery
+/// came); without this a quick task would wait for one of them to end, as the next free slot goes to the delivery
+fn quick_owed(kept: usize, running: &[usize; LANES], quick: usize) -> bool {
+    running[0] > 0 && kept >= 2 && quick == 0 && running[2] >= kept - 1
+}
+
+/// What a regular claim for `lane` (1 or 2) looks at
+fn kept_claim(lane: u8, kept: usize, running: &[usize; LANES], quick: usize) -> ClaimFrom {
+    if lane == 2 {
+        lane_two_claim(kept, running[2], quick)
+    } else {
+        ClaimFrom::Lane(lane)
+    }
+}
+
+/// Whether a task of `kind` counts toward [`REATTEST_AT_ONCE`].
+fn counts_as_reattest(kind: &str) -> bool {
+    kind == REATTEST_KIND || kind == NARROW_REATTEST_KIND
+}
+
 /// Claim one due task; return None if there is none.
 ///
 /// Tasks that do not call the chat model are queued first (`job_priority`, migration 0116, #1300): synchronous and document-ingest work, a few seconds
@@ -727,12 +779,17 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     let only = match from {
         ClaimFrom::Any => String::new(),
         ClaimFrom::Lane(lane) => format!("AND job_priority(kind) = {lane}"),
+        ClaimFrom::Quick => return quick_claim_sql(reattest_full),
     };
     // A literal too: it matches the predicate of `jobs_priority_claim_other_than_reattest_idx` (9024), so the claim reads only the other kinds.
     // The `id` at the end of the order is in that index and not in `jobs_priority_claim_idx`: the planner cannot tell how many reattest tasks
     // queue ahead, and with the same order both indexes look equally cheap, so without it the choice flips with the statistics
     let (skip, then_id) = if reattest_full {
-        ("AND kind <> 'reattest_facts'", ", id")
+        // Two conditions, not `NOT IN`: the first is the index predicate word for word, so the planner still proves the partial index applies
+        (
+            "AND kind <> 'reattest_facts' AND kind <> 'narrow_reattest'",
+            ", id",
+        )
     } else {
         ("", "")
     };
@@ -750,21 +807,69 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     )
 }
 
-/// The next task for a regular slot: first for the lane a slot is kept for, if it has a due task, else in priority order
+/// The claim statement for [`ClaimFrom::Quick`]: the earliest due task of each quick kind, read through `jobs_quick_claim_idx` (9032) by
+/// kind, then the earliest of those. One scan over the kinds together would read every lane-2 task queued ahead of them, and model work
+/// and extractions queue per document. While the reattest share is full only `cleanup_missing` is read
+fn quick_claim_sql(reattest_full: bool) -> String {
+    let branches: Vec<String> = QUICK_KINDS
+        .iter()
+        .filter(|kind| !(reattest_full && counts_as_reattest(kind)))
+        .map(|kind| {
+            // Wrapped once more: a UNION input may not lock rows itself, a subquery in its FROM may
+            format!(
+                "SELECT * FROM (SELECT id, run_at FROM jobs
+                   WHERE status = 'queued' AND kind = '{kind}' AND run_at <= now()
+                   ORDER BY run_at, id
+                   FOR UPDATE SKIP LOCKED
+                   LIMIT 1) {}",
+                kind.replace(' ', "_")
+            )
+        })
+        .collect();
+    format!(
+        "UPDATE jobs SET status = 'running', locked_at = now(),
+                attempts = attempts + 1, updated_at = now()
+         WHERE id = (
+             SELECT id FROM ({}) due
+             ORDER BY run_at, id
+             LIMIT 1
+         )
+         RETURNING id, kind, payload, attempts, max_attempts, locked_at, job_priority(kind) AS lane",
+        branches.join(" UNION ALL ")
+    )
+}
+
+/// The next task for a regular slot: first for the lane a slot is kept for, if it has a due task, else in priority order. `quick`: the
+/// running tasks of [`QUICK_KINDS`]; the last slot kept for lane 2 takes only those while long tasks hold the others (RC-059)
 async fn claim_regular(
     pool: &PgPool,
     cap: usize,
     running: &[usize; LANES],
+    quick: usize,
     reattest_full: bool,
 ) -> AppResult<Option<Claimed>> {
+    let kept = kept_for_later_lanes(cap);
+    if quick_owed(kept, running, quick) {
+        // lane 1's kept slot first, as RC-030 keeps it: the quick slot takes its place ahead of lane 0, not ahead of lane 1
+        if running[1] < kept {
+            if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(1), reattest_full).await? {
+                return Ok(Some(claimed));
+            }
+        }
+        if let Some(claimed) = claim_one(pool, ClaimFrom::Quick, reattest_full).await? {
+            return Ok(Some(claimed));
+        }
+    }
     if let Some(lane) = kept_lane(cap, running) {
-        if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(lane), reattest_full).await? {
+        let from = kept_claim(lane, kept, running, quick);
+        if let Some(claimed) = claim_one(pool, from, reattest_full).await? {
             return Ok(Some(claimed));
         }
         // the kept lane has nothing due; the other later lane may still be short
         let other = 3 - lane;
-        if running[other as usize] < kept_for_later_lanes(cap) {
-            if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(other), reattest_full).await? {
+        if running[other as usize] < kept {
+            let from = kept_claim(other, kept, running, quick);
+            if let Some(claimed) = claim_one(pool, from, reattest_full).await? {
                 return Ok(Some(claimed));
             }
         }
@@ -1478,8 +1583,10 @@ pub async fn run_worker_with<M, F, Fut, O>(
     // running tasks per `job_priority`, over the regular slots and the reserved lane together
     let per_lane: Arc<[AtomicUsize; LANES]> =
         Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
-    // running `reattest_facts` tasks, held at [`REATTEST_AT_ONCE`] (RC-040)
+    // running `reattest_facts` and `narrow_reattest` tasks, held at [`REATTEST_AT_ONCE`] together (RC-040, RC-050)
     let reattest = Arc::new(AtomicUsize::new(0));
+    // running tasks of [`QUICK_KINDS`] (RC-059)
+    let quick = Arc::new(AtomicUsize::new(0));
     // Orphan reclaim: when the process is killed, running tasks have no one to clean up, so documents stay stuck in extracting forever.
     // In a single-process deployment, any task still marked running at startup must be an orphan (RC-025: within its attempts).
     match reclaim_orphans(&pool).await {
@@ -1642,7 +1749,14 @@ pub async fn run_worker_with<M, F, Fut, O>(
             claim_one(&pool, ClaimFrom::Lane(0), reattest_full).await
         } else {
             let now: [usize; LANES] = std::array::from_fn(|l| per_lane[l].load(Ordering::Acquire));
-            claim_regular(&pool, cap, &now, reattest_full).await
+            claim_regular(
+                &pool,
+                cap,
+                &now,
+                quick.load(Ordering::Acquire),
+                reattest_full,
+            )
+            .await
         };
         match claim {
             Ok(Some(Claimed {
@@ -1656,11 +1770,16 @@ pub async fn run_worker_with<M, F, Fut, O>(
                     .unwrap_or(LANES - 1)
                     .min(LANES - 1);
                 per_lane[claimed_lane].fetch_add(1, Ordering::Relaxed);
-                let is_reattest = job.kind == REATTEST_KIND;
+                let is_reattest = counts_as_reattest(&job.kind);
                 if is_reattest {
                     reattest.fetch_add(1, Ordering::Relaxed);
                 }
+                let is_quick = is_quick(&job.kind);
+                if is_quick {
+                    quick.fetch_add(1, Ordering::Relaxed);
+                }
                 let reattest = reattest.clone();
+                let quick = quick.clone();
                 let per_lane = per_lane.clone();
                 let pool = pool.clone();
                 let handler = handler.clone();
@@ -1731,6 +1850,9 @@ pub async fn run_worker_with<M, F, Fut, O>(
                     }
                     if is_reattest {
                         reattest.fetch_sub(1, Ordering::Release);
+                    }
+                    if is_quick {
+                        quick.fetch_sub(1, Ordering::Release);
                     }
                     per_lane[claimed_lane].fetch_sub(1, Ordering::Release);
                     running.fetch_sub(1, Ordering::Release);

@@ -259,7 +259,7 @@ async fn cleanup_case(url: &str) -> anyhow::Result<()> {
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query(&super::source_cleanup_sql())
+    sqlx::query(&super::source_cleanup_sql(false))
         .persistent(false)
         .bind(kb)
         .execute(&mut *tx)

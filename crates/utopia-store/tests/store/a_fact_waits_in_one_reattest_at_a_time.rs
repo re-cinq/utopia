@@ -1,9 +1,8 @@
-//! RC-027: a delete or a restore leaves a fact out of the `reattest_facts` task it queues when an untried task of the base already waits with it.
+//! RC-027: a delete or a restore leaves a fact out of the `reattest_facts` task its narrowing (`narrow_reattest`) queues when an untried task of the base already waits with it.
 //!
 //! - A fact already in a waiting, untried task of the base is left to that task; the other facts get a new task, and when every fact waits, none is queued;
 //! - that waiting task, run after the push, reads what the push changed;
 //! - a running task, a task that failed once (also when put back by hand), a task of another base, and a task a worker is claiming right now take over nothing;
-//! - while the push has not committed, no worker can claim the waiting task it left a fact to;
 //! - a direct delete still recomputes before it returns and leaves no task behind, running or waiting; the task it settles itself takes over nothing;
 //! - a typed row and the statement it follows, and the facts on one uniqueness timeline, are left to a waiting task only when that one task holds all of them.
 //!
@@ -188,7 +187,13 @@ async fn a_fact_already_waiting_is_left_to_the_waiting_task() -> anyhow::Result<
             ("untried, with f and g", vec![f, g], "queued", 0, kb),
             ("running, with f", vec![f], "running", 0, kb),
             ("failed once, with f", vec![f], "queued", 1, kb),
-            ("failed and put back by hand, with f", vec![f], "failed", 0, kb),
+            (
+                "failed and put back by hand, with f",
+                vec![f],
+                "failed",
+                0,
+                kb,
+            ),
             ("of another base, with f", vec![f], "queued", 0, other_kb),
         ];
         for (name, with, status, attempts, base) in cases {
@@ -196,12 +201,15 @@ async fn a_fact_already_waiting_is_left_to_the_waiting_task() -> anyhow::Result<
             let waiting = waiting_task(&pool, base, &with, status, attempts).await?;
             if status == "failed" {
                 // `requeue_failed` puts a failed task back untried and keeps its error
-                sqlx::query("UPDATE jobs SET status = 'queued', last_error = 'it failed' WHERE id = $1")
-                    .bind(waiting)
-                    .execute(&pool)
-                    .await?;
+                sqlx::query(
+                    "UPDATE jobs SET status = 'queued', last_error = 'it failed' WHERE id = $1",
+                )
+                .bind(waiting)
+                .execute(&pool)
+                .await?;
             }
             utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await?;
+            crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
             seen.push((name, tasks_besides(&pool, kb, waiting).await?, None));
             if name == "untried, with f" {
                 // the waiting task, run after the push, reads what the push brought back
@@ -222,6 +230,7 @@ async fn a_fact_already_waiting_is_left_to_the_waiting_task() -> anyhow::Result<
         )
         .await?;
         utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         seen.push((
             "settled inline, with f",
             tasks_besides(&pool, kb, waiting).await?,
@@ -237,12 +246,13 @@ async fn a_fact_already_waiting_is_left_to_the_waiting_task() -> anyhow::Result<
             .bind(waiting)
             .execute(&mut *claiming)
             .await?;
+        utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await?;
         tokio::time::timeout(
             Duration::from_secs(20),
-            utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true),
+            crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("the push waited for a task being claimed"))??;
+        .map_err(|_| anyhow::anyhow!("the narrowing waited for a task being claimed"))??;
         claiming.rollback().await?;
         seen.push((
             "being claimed, with f",
@@ -250,55 +260,6 @@ async fn a_fact_already_waiting_is_left_to_the_waiting_task() -> anyhow::Result<
             None,
         ));
 
-        // while the push has not committed, no worker can claim the task it left `f` to
-        utopia_store::documents::delete(&pool, kb, early, None).await?;
-        clear_tasks(&pool, &[kb, other_kb]).await?;
-        let waiting = waiting_task(&pool, kb, &[f], "queued", 0).await?;
-        let mut hold = pool.begin().await?;
-        sqlx::query(
-            "SELECT id FROM document_deletions WHERE document_id = $1 AND reverted_at IS NULL FOR UPDATE",
-        )
-        .bind(early)
-        .execute(&mut *hold)
-        .await?;
-        let push = tokio::spawn({
-            let pool = pool.clone();
-            async move {
-                utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await
-            }
-        });
-        let mut parked = false;
-        for _ in 0..200 {
-            parked = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                                 WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE document_deletions SET reverted_at%')",
-            )
-            .fetch_one(&pool)
-            .await?;
-            if parked {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let claimed: Option<i64> = sqlx::query_scalar(
-            "UPDATE jobs SET status = 'running', locked_at = now(), attempts = attempts + 1
-              WHERE id = (SELECT id FROM jobs WHERE id = $1 AND status = 'queued' FOR UPDATE SKIP LOCKED)
-          RETURNING id",
-        )
-        .bind(waiting)
-        .fetch_optional(&pool)
-        .await?;
-        hold.rollback().await?;
-        push.await??;
-        seen.push((
-            if parked && claimed.is_none() {
-                "held until the push commits"
-            } else {
-                "claimed while the push was open"
-            },
-            tasks_besides(&pool, kb, waiting).await?,
-            None,
-        ));
         anyhow::Ok((seen, f, g))
     }
     .await;
@@ -333,7 +294,6 @@ async fn a_fact_already_waiting_is_left_to_the_waiting_task() -> anyhow::Result<
             ("of another base, with f", vec![both.clone()], None),
             ("settled inline, with f", vec![both.clone()], None),
             ("being claimed, with f", vec![both.clone()], None),
-            ("held until the push commits", vec![vec![g]], None),
         ]
     );
     Ok(())
@@ -427,6 +387,7 @@ async fn a_typed_row_waits_only_together_with_its_statement() -> anyhow::Result<
             clear_tasks(&pool, &[kb]).await?;
             let waiting = waiting_task(&pool, kb, &with, "queued", 0).await?;
             utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await?;
+            crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
             seen.push((name, tasks_besides(&pool, kb, waiting).await?));
             utopia_store::documents::delete(&pool, kb, early, None).await?;
         }
@@ -529,6 +490,7 @@ async fn facts_on_one_timeline_wait_only_together() -> anyhow::Result<()> {
             clear_tasks(&pool, &[kb]).await?;
             let waiting = waiting_task(&pool, kb, &with, "queued", 0).await?;
             utopia_store::documents::restore_queueing_reattest(&pool, kb, early, true).await?;
+            crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
             seen.push((name, tasks_besides(&pool, kb, waiting).await?));
             utopia_store::documents::delete(&pool, kb, early, None).await?;
         }

@@ -175,3 +175,54 @@ fn plan_rows(node: &serde_json::Value, relation: &str) -> f64 {
                 .sum()
         })
 }
+
+/// RC-059: the claim for the slot kept for quick lane-2 work reads each quick kind's earliest due task through `jobs_quick_claim_idx`
+/// (9032), not the model work and extractions queued ahead of it in lane 2; with the reattest share full it reads only `cleanup_missing`
+#[tokio::test]
+async fn a_quick_claim_reads_only_quick_work() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    for (reattest_full, expected) in [(false, "reattest_facts"), (true, "cleanup_missing")] {
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(&format!(
+            "CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP;
+             INSERT INTO jobs (kind, payload, status)
+                  SELECT 'kind ' || (n % 12), '{{}}', 'done' FROM generate_series(1, {FINISHED}) n;
+             INSERT INTO jobs (kind, payload, run_at)
+                  SELECT 'extract_document', '{{}}', now() - interval '3 hours' FROM generate_series(1, {QUEUED}) n;
+             INSERT INTO jobs (kind, payload, run_at)
+                  SELECT 'reattest_facts', '{{}}', now() - interval '2 hours' FROM generate_series(1, {QUEUED}) n;
+             INSERT INTO jobs (kind, payload, run_at)
+                  SELECT 'cleanup_missing', '{{}}', now() - interval '1 hour' FROM generate_series(1, 50) n;
+             ANALYZE pg_temp.jobs"
+        ))
+        .execute(&mut *tx)
+        .await?;
+
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+            claim_sql(ClaimFrom::Quick, reattest_full)
+        ))
+        .persistent(false)
+        .fetch_one(&mut *tx)
+        .await?;
+        let claimed: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM jobs WHERE status = 'running'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.rollback().await?;
+
+        assert_eq!(claimed.as_deref(), Some(expected), "full {reattest_full}");
+        let read = job_rows_read(&plan[0]["Plan"]);
+        assert!(
+            read < 1_000,
+            "full {reattest_full}: {read} job rows read: {plan:#}"
+        );
+    }
+    Ok(())
+}
