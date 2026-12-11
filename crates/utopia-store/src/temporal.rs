@@ -1357,6 +1357,8 @@ pub async fn correct_interval(
     fact_id: Uuid,
     validity: crate::graph::Validity<'_>,
 ) -> AppResult<Option<Uuid>> {
+    // A correction mints a new fact id; a set's member rows would stay on the dead one (RC-055)
+    crate::edge_sets::refuse_if_held(pool, fact_id).await?;
     // A person's edit of an interval is also normalized by the predicate's temporal semantics (0031): filling in a span for an event still lands on its moment
     let predicate: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT predicate_id FROM facts WHERE id = $1")

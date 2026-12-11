@@ -1388,6 +1388,9 @@ async fn delete_settling(
                              JOIN entities ne ON ne.id = f.subject_id
                             WHERE nr.id = f.predicate_id AND nr.builtin AND nr.key = 'known_as'
                               AND lower(f.object_value->>'value') = lower(ne.canonical_name))
+            -- A fact an edge set holds stays: extraction may have added this document's evidence to a row
+            -- a source wrote as an edge, and the set still asserts it (RC-055)
+            AND NOT EXISTS (SELECT 1 FROM edge_set_members held WHERE held.fact_id = f.id)
           RETURNING f.id",
     )
     .bind(kb_id)

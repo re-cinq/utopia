@@ -32,7 +32,7 @@ pub(crate) fn new_ingest_token() -> String {
 ///
 /// A length mismatch returns immediately: `ct_eq` is only meaningful for equal-length slices. The key length is fixed (`utp_` + 64
 /// hex characters) and is not part of the secret, so short-circuiting here leaks nothing.
-fn push_key_matches(stored: Option<&str>, offered: &str) -> bool {
+pub(super) fn push_key_matches(stored: Option<&str>, offered: &str) -> bool {
     let Some(stored) = stored else {
         return false;
     };

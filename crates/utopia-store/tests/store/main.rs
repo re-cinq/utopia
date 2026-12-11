@@ -137,6 +137,7 @@ mod a_source_decays_only_when_asked;
 mod a_source_kind_is_listed_once;
 mod a_source_over_its_cap_gives_up_its_lowest_scores;
 mod a_source_reaches_only_where_it_was_granted;
+mod a_source_writes_its_edge_sets;
 mod a_stale_document_is_found_among_a_decaying_sources;
 mod a_statement_is_attested_by_what_its_document_says;
 mod a_statement_is_materialized_only_when_its_binding_fits;
