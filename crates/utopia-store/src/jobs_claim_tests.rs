@@ -966,6 +966,20 @@ async fn the_last_kept_slot_of_lane_two_takes_a_quick_task_before_earlier_model_
         "with lane 0 empty the plain priority order takes the model work"
     );
 
+    // lane 2 already holds five long ones it took before the delivery came: the next free slot still goes to a quick task
+    let Some(pool) = isolated_queue(&rows).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 5], 0, false).await?).as_deref(),
+        Some("cleanup")
+    );
+    // once a quick task runs, the delivery comes first again
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 5], 1, false).await?).as_deref(),
+        Some("intake")
+    );
+
     // three long ones run: the fourth kept slot takes the earlier model work, as before
     let Some(pool) = isolated_queue(&rows).await? else {
         return Ok(());

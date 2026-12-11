@@ -32,6 +32,17 @@ not given to model work: the claim falls through to the priority order, as a kep
 RC-030, so a lane-0 delivery takes it.
 ([validated by the_last_kept_slot_of_lane_two_takes_a_quick_task_before_earlier_model_work](crates/utopia-store/src/jobs_claim_tests.rs#L928))
 
+**A quick task does not wait for model work that lane 2 already runs beyond its kept slots.** Lane 2 can hold more
+than it keeps: tasks it took in priority order before a delivery came. While lane 0 runs something, no quick task
+runs and long tasks hold at least all but one of the kept slots, a regular claim tries quick tasks first, so the next
+free slot goes to one instead of to the delivery.
+([validated by the_last_kept_slot_of_lane_two_takes_a_quick_task_before_earlier_model_work](crates/utopia-store/src/jobs_claim_tests.rs#L928))
+
+**The quick claim reads only quick tasks.** It takes the earliest due task of each quick kind through
+`jobs_quick_claim_idx` (9032, by kind and claim order, queued quick tasks only), then the earliest of those, so model
+work and extractions queued ahead of them in lane 2 are not read at each claim.
+([validated by a_quick_claim_reads_only_quick_work](crates/utopia-store/src/jobs_plan_tests.rs#L182))
+
 **With one kept slot there is nothing to split.** A worker with 8 to 15 slots keeps one slot for lane 2, and model
 work keeps it, as before; otherwise a steady stream of quick tasks could leave model work without a slot, which is
 what RC-030 was written against.
@@ -48,6 +59,7 @@ The worker counts running quick tasks as it counts running `reattest_facts` task
 - A quick task waits at most for one quick task ahead of it in that slot, not for model work.
 - The list of quick kinds is fixed in code. A kind whose run time grows past a minute belongs in model work and should
   leave the list.
-- The claim for quick tasks filters by kind inside lane 2 (`job_priority(kind) = 2 AND kind IN (...)`). Long kinds
-  queued ahead of the first quick one are read and passed over. They are few: `govern`, `align_types` and
-  `propose_ontology` are queued at most once per base.
+- Migration 9032 builds `jobs_quick_claim_idx` without `CONCURRENTLY`, as 9024 does: writes to `jobs` wait while it
+  reads the table once at the deploy.
+- A worker may run one task more in lane 2 than it keeps while a delivery runs (the quick one beside long ones it
+  already ran). That slot comes from lane 0.

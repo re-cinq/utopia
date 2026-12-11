@@ -734,6 +734,13 @@ fn lane_two_claim(kept: usize, running: usize, quick: usize) -> ClaimFrom {
     }
 }
 
+/// Whether a regular claim tries quick tasks first (RC-059): while lane 0 runs something, no quick task runs, and long tasks already hold
+/// all but one of the slots kept for lane 2, or more. Lane 2 may hold more than it keeps (tasks it took in priority order before a delivery
+/// came); without this a quick task would wait for one of them to end, as the next free slot goes to the delivery
+fn quick_owed(kept: usize, running: &[usize; LANES], quick: usize) -> bool {
+    running[0] > 0 && kept >= 2 && quick == 0 && running[2] >= kept - 1
+}
+
 /// What a regular claim for `lane` (1 or 2) looks at
 fn kept_claim(lane: u8, kept: usize, running: &[usize; LANES], quick: usize) -> ClaimFrom {
     if lane == 2 {
@@ -772,10 +779,7 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     let only = match from {
         ClaimFrom::Any => String::new(),
         ClaimFrom::Lane(lane) => format!("AND job_priority(kind) = {lane}"),
-        ClaimFrom::Quick => format!(
-            "AND job_priority(kind) = 2 AND kind IN ({})",
-            QUICK_KINDS.map(|k| format!("'{k}'")).join(", ")
-        ),
+        ClaimFrom::Quick => return quick_claim_sql(reattest_full),
     };
     // A literal too: it matches the predicate of `jobs_priority_claim_other_than_reattest_idx` (9024), so the claim reads only the other kinds.
     // The `id` at the end of the order is in that index and not in `jobs_priority_claim_idx`: the planner cannot tell how many reattest tasks
@@ -803,6 +807,38 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     )
 }
 
+/// The claim statement for [`ClaimFrom::Quick`]: the earliest due task of each quick kind, read through `jobs_quick_claim_idx` (9032) by
+/// kind, then the earliest of those. One scan over the kinds together would read every lane-2 task queued ahead of them, and model work
+/// and extractions queue per document. While the reattest share is full only `cleanup_missing` is read
+fn quick_claim_sql(reattest_full: bool) -> String {
+    let branches: Vec<String> = QUICK_KINDS
+        .iter()
+        .filter(|kind| !(reattest_full && counts_as_reattest(kind)))
+        .map(|kind| {
+            // Wrapped once more: a UNION input may not lock rows itself, a subquery in its FROM may
+            format!(
+                "SELECT * FROM (SELECT id, run_at FROM jobs
+                   WHERE status = 'queued' AND kind = '{kind}' AND run_at <= now()
+                   ORDER BY run_at, id
+                   FOR UPDATE SKIP LOCKED
+                   LIMIT 1) {}",
+                kind.replace(' ', "_")
+            )
+        })
+        .collect();
+    format!(
+        "UPDATE jobs SET status = 'running', locked_at = now(),
+                attempts = attempts + 1, updated_at = now()
+         WHERE id = (
+             SELECT id FROM ({}) due
+             ORDER BY run_at, id
+             LIMIT 1
+         )
+         RETURNING id, kind, payload, attempts, max_attempts, locked_at, job_priority(kind) AS lane",
+        branches.join(" UNION ALL ")
+    )
+}
+
 /// The next task for a regular slot: first for the lane a slot is kept for, if it has a due task, else in priority order. `quick`: the
 /// running tasks of [`QUICK_KINDS`]; the last slot kept for lane 2 takes only those while long tasks hold the others (RC-059)
 async fn claim_regular(
@@ -813,6 +849,11 @@ async fn claim_regular(
     reattest_full: bool,
 ) -> AppResult<Option<Claimed>> {
     let kept = kept_for_later_lanes(cap);
+    if quick_owed(kept, running, quick) {
+        if let Some(claimed) = claim_one(pool, ClaimFrom::Quick, reattest_full).await? {
+            return Ok(Some(claimed));
+        }
+    }
     if let Some(lane) = kept_lane(cap, running) {
         let from = kept_claim(lane, kept, running, quick);
         if let Some(claimed) = claim_one(pool, from, reattest_full).await? {
