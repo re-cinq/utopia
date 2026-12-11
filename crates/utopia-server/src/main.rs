@@ -398,6 +398,40 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Nightly full recompute (RC-058): a recompute reads only what its base's marks reach, and once a night each base with
+    // typed rows gets one run over the whole base, which also takes what no mark records. Waits for the next 02:00 UTC before
+    // the first round, so a restart does not queue a full run of every base at once
+    let full_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(utopia_store::materialize::until_next_full_run(
+            chrono::Utc::now(),
+        ))
+        .await;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(86_400));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            match utopia_store::materialize::bases_with_typed_rows(&full_state.pool).await {
+                Ok(bases) => {
+                    for kb_id in bases {
+                        if let Err(e) = utopia_store::jobs::enqueue_unless_queued(
+                            &full_state.pool,
+                            utopia_store::phrase_bindings::MATERIALIZE_KIND,
+                            serde_json::json!({ "kb_id": kb_id, utopia_store::materialize::FULL: true }),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%kb_id, error = %e, "failed to queue the nightly full recompute");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to list the bases for the nightly full recompute")
+                }
+            }
+        }
+    });
+
     // Daily decay sweep (RC-003): for sources with decay on, where live documents exceed max_items, queue an eviction task
     let decay_state = state.clone();
     tokio::spawn(async move {
@@ -769,6 +803,9 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             // The run after one that stopped at its limit takes the statements it left, without the cleanup (RC-054)
             let recompute = if utopia_store::materialize::is_rest_only(&job.payload) {
                 utopia_store::materialize::try_materialize_rest(&st.pool, kb_id).await?
+            } else if utopia_store::materialize::is_full(&job.payload) {
+                // The nightly run over the whole base, which also takes what no mark records (RC-058)
+                utopia_store::materialize::try_materialize_full(&st.pool, kb_id).await?
             } else {
                 utopia_store::materialize::try_materialize(&st.pool, kb_id).await?
             };

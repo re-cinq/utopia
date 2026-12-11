@@ -183,7 +183,7 @@ async fn source_cleanup_plan_case(url: &str) -> anyhow::Result<()> {
     .await?;
     let plan: serde_json::Value = sqlx::query_scalar(&format!(
         "EXPLAIN (FORMAT JSON) {}",
-        super::source_cleanup_sql()
+        super::source_cleanup_sql(false)
     ))
     .persistent(false)
     .bind(base)
