@@ -443,6 +443,7 @@ async fn deleting_a_document_stops_its_queued_extraction_job() -> anyhow::Result
     };
     let pool = PgPool::connect(&url).await?;
     let f = seed(&pool).await?;
+    let other_document = Uuid::now_v7();
     let run = async {
         let a = document(&pool, &f, "a.md", "sha-a").await?;
         // one queued, one running — only the queued one can be stopped
@@ -465,9 +466,10 @@ async fn deleting_a_document_stops_its_queued_extraction_job() -> anyhow::Result
         // another document's jobs stay untouched
         let other: i64 = sqlx::query_scalar(
             "INSERT INTO jobs (kind, payload, status)
-             VALUES ('extract_document', jsonb_build_object('document_id', '00000000-0000-0000-0000-000000000000'), 'queued')
+             VALUES ('extract_document', jsonb_build_object('document_id', $1::text), 'queued')
              RETURNING id",
         )
+        .bind(other_document)
         .fetch_one(&pool)
         .await?;
 
@@ -493,6 +495,15 @@ async fn deleting_a_document_stops_its_queued_extraction_job() -> anyhow::Result
         anyhow::Ok(())
     };
     let result = run.await;
+    // Jobs name their document only in the payload, so deleting the base leaves them
+    sqlx::query(
+        "DELETE FROM jobs WHERE payload->>'document_id' = $2::text
+            OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $1)",
+    )
+    .bind(f.kb)
+    .bind(other_document)
+    .execute(&pool)
+    .await?;
     sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
         .bind(f.kb)
         .execute(&pool)
