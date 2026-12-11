@@ -300,6 +300,11 @@ async fn reconcile_written(
 /// to the next retry; it is better not to wait at all. A human's single click commits only the decision and this job (same transaction,
 /// `phrase_bindings::decide_with_delivery`); what the screen waits on is an event, not a lock.
 pub async fn try_materialize(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
+    try_materialize_run(pool, kb_id, Run::Marked).await
+}
+
+/// [`try_materialize`] over the whole base (RC-058): the nightly run, which also takes what no mark records.
+pub async fn try_materialize_full(pool: &PgPool, kb_id: Uuid) -> AppResult<Option<Outcome>> {
     try_materialize_run(pool, kb_id, Run::Whole).await
 }
 
@@ -420,8 +425,13 @@ pub const WRITTEN_PER_RUN: u64 = 10_000;
 /// Which part of a recompute a run does (RC-054).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Run {
-    /// Everything: the cleanup of sources and rows that no longer hold (steps 0 to 2), then the due statements.
+    /// Everything: the cleanup of sources and rows that no longer hold (steps 0 to 2) over the whole base, then the
+    /// due statements, and the witnesses of every typed row. The nightly run, and a base's first run after migration
+    /// 9031 (RC-058).
     Whole,
+    /// The cleanup and the witness sync for what the base's marks reach (RC-058), then the due statements. A base
+    /// that has not had its first full run yet runs [`Run::Whole`] instead.
+    Marked,
     /// The due statements a run that stopped at [`WRITTEN_PER_RUN`] left. The cleanup is not repeated: the stopped run
     /// did it, and on a large base it is the longer part (over an hour on the internal cluster, #199). A binding
     /// changed since then has queued a whole recompute of its own.
@@ -430,6 +440,45 @@ pub(crate) enum Run {
 
 /// The payload field that marks a `materialize_typed` job as the run after one that stopped at its limit ([`Run::Rest`]).
 pub const REST_ONLY: &str = "rest_only";
+
+/// The payload field that marks a `materialize_typed` job as the nightly run over the whole base (RC-058).
+pub const FULL: &str = "full";
+
+/// The hour of the nightly full recompute, UTC (RC-058): night in Europe, where the internal cluster's users work, and
+/// three hours before Lore's nightly jobs at 05:00.
+pub const FULL_RUN_HOUR_UTC: u32 = 2;
+
+/// How long from `now` until the next nightly full recompute.
+pub fn until_next_full_run(now: chrono::DateTime<chrono::Utc>) -> std::time::Duration {
+    use chrono::Duration;
+    let today = now
+        .date_naive()
+        .and_hms_opt(FULL_RUN_HOUR_UTC, 0, 0)
+        .expect("a valid hour")
+        .and_utc();
+    let next = if now < today {
+        today
+    } else {
+        today + Duration::days(1)
+    };
+    (next - now).to_std().unwrap_or_default()
+}
+
+/// The bases that have live typed rows: the ones the nightly full recompute runs for (RC-058).
+pub async fn bases_with_typed_rows(pool: &PgPool) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT kb.id FROM knowledge_bases kb
+          WHERE EXISTS (SELECT 1 FROM facts f
+                         WHERE f.kb_id = kb.id AND f.layer = 'typed' AND f.invalidated_at IS NULL)",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Whether a `materialize_typed` job payload asks for the whole base.
+pub fn is_full(payload: &serde_json::Value) -> bool {
+    payload.get(FULL).and_then(|v| v.as_bool()) == Some(true)
+}
 
 /// Whether a `materialize_typed` job payload asks only for the statements a stopped run left.
 pub fn is_rest_only(payload: &serde_json::Value) -> bool {
@@ -458,7 +507,52 @@ async fn materialize_in_tx_within(
     // seconds (#1298). The per-row statements in the loops stay cached.
     // The rows written this round (newly created and merged) are reconciled after commit
     let mut written: Vec<Uuid> = Vec::new();
-    let retired = if run == Run::Whole {
+    // The run's own writes record no marks (migration 9031): it takes them into account itself
+    sqlx::query("SELECT set_config('utopia.typed_recompute', 'on', true)")
+        .execute(&mut **tx)
+        .await?;
+    // Marks exist only from migration 9031 on: a base reads them once it had a full run since (RC-058)
+    let run = if run == Run::Marked && !marked::had_full_run(tx, kb_id).await? {
+        Run::Whole
+    } else {
+        run
+    };
+    // What the marks reach, for a marked run; a full run covers it all and forgets the same marks (RC-058)
+    // A full run holds the base row before it writes, so a base delete cannot deadlock with it (RC-058)
+    if run == Run::Whole && !marked::hold_base(tx, kb_id).await? {
+        return Ok((Outcome::default(), written));
+    }
+    let mut reach = match run {
+        Run::Marked => marked::reach(tx, kb_id).await?,
+        Run::Whole => marked::read_all(tx, kb_id).await?,
+        Run::Rest => marked::Reach::default(),
+    };
+    let retired = if run == Run::Marked {
+        // 1 and 2 for what the marks reach (RC-058): the sources of the reached statements that no longer hold, then the
+        // reached rows left without a source. Step 0 is a repair of rows written before #966 and waits for the nightly run;
+        // 1b reads only the base's rules and stays whole
+        // The rows whose sources step 1 deletes are found by those sources, so they are taken from the delete itself,
+        // and step 2 and the witness sync reach them as rows
+        let cut: Vec<Uuid> = if reach.statements.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(&format!(
+                "{} RETURNING src.fact_id",
+                source_cleanup_sql(true)
+            ))
+            .persistent(false)
+            .bind(kb_id)
+            .bind(&reach.statements)
+            .fetch_all(&mut **tx)
+            .await?
+        };
+        let lost = implied_source_cleanup(tx, kb_id).await?;
+        reach.rows.extend(cut);
+        reach.rows.extend(lost);
+        reach.rows.sort_unstable();
+        reach.rows.dedup();
+        marked::retire_reached(tx, kb_id, &reach.statements, &reach.rows).await?
+    } else if run == Run::Whole {
         // 0. A materialized state row whose start equals its end (copied as-is before #966 wrote a moment) holds at no moment: void it; its statement
         //    is recomputed in step 3 with the reading the binding gives — "joined that day" and "since that day" settle again into a span starting that day.
         //    Only copies are recognized: it has a source statement whose two ends are exactly this moment (typed rows check typed_fact_sources; implied rows
@@ -489,36 +583,13 @@ async fn materialize_in_tx_within(
         .rows_affected();
 
         // 1. Delete sources that no longer hold: the statement is dead, the row is dead, the signature no longer binds, the attribute or direction changed, or the statement now carries a mood
-        sqlx::query(&source_cleanup_sql())
+        sqlx::query(&source_cleanup_sql(false))
             .persistent(false)
             .bind(kb_id)
             .execute(&mut **tx)
             .await?;
 
-        // 1b. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word:
-        //     delete the source; same rule as 1, only the source table is different (implied_fact_sources)
-        sqlx::query(&format!(
-        "DELETE FROM implied_fact_sources i
-          USING implication_rules r
-          WHERE i.rule_id = r.id AND r.kb_id = $1
-            AND (r.status <> 'approved'
-                 OR (i.statement_id IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM facts s
-                          JOIN entities se ON se.id = s.subject_id
-                     LEFT JOIN entities oe ON oe.id = s.object_id
-                         WHERE s.id = i.statement_id AND s.layer = 'open' AND s.invalidated_at IS NULL
-                           AND r.trigger = 'phrase' AND {RULE_MATCH}))
-                 OR (i.entity_id IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM entities e
-                         WHERE e.id = i.entity_id AND e.merged_into IS NULL
-                           AND r.trigger = 'kind_word' AND {KIND} = r.phrase)))",
-        RULE_MATCH = crate::implication_rules::RULE_MATCH,
-        KIND = kind_word_sql("e.specific_type"),
-    ))
-    .persistent(false)
-    .bind(kb_id)
-    .execute(&mut **tx)
-    .await?;
+        implied_source_cleanup(tx, kb_id).await?;
 
         // 2. Void typed rows whose sources are all gone: only computed rows are touched (those with from_statement_id, or rule-derived); human-written rows are left alone
         let retired = sqlx::query(
@@ -693,7 +764,39 @@ async fn materialize_in_tx_within(
     //     computation fills in the current moment when a statement has no witness (the default for facts written by humans); here it is switched back to the statement's.
     //     Runs after 3a: rule-derived rows are written this way too.
     //     Existing rows whose witness moved, together with newly written rows, are reconciled after commit: the witness is the moment the timeline uses for ordering.
-    written.extend(sync_typed_attestation(&mut **tx, kb_id, None).await?);
+    //     A marked run syncs the rows that follow the reached statements and the rows it wrote or reached; a run for the rest of
+    //     a stopped run the rows it wrote; the full run every row of the base (RC-058)
+    match run {
+        Run::Whole => written.extend(sync_typed_attestation(&mut **tx, kb_id, None).await?),
+        Run::Marked => {
+            written.extend(
+                sync_typed_attestation_following(&mut **tx, kb_id, &reach.statements).await?,
+            );
+            let rows: Vec<Uuid> = written.iter().chain(&reach.rows).copied().collect();
+            if !rows.is_empty() {
+                written.extend(sync_typed_attestation(&mut **tx, kb_id, Some(&rows)).await?);
+            }
+        }
+        Run::Rest => {
+            if !written.is_empty() {
+                let rows = written.clone();
+                written.extend(sync_typed_attestation(&mut **tx, kb_id, Some(&rows)).await?);
+            }
+        }
+    }
+    if run == Run::Whole {
+        marked::record_full_run(tx, kb_id).await?;
+    }
+    marked::forget_marks(tx, kb_id, &reach.read).await?;
+    if reach.more {
+        // The run read its share of a long backlog of marks; the next takes the rest (RC-058)
+        crate::jobs::enqueue_unless_queued_tx(
+            tx,
+            crate::phrase_bindings::MATERIALIZE_KIND,
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
     if more {
         // Queued last: enqueuing takes the lock that a person's decision on this base waits on, and everything above
         // can take minutes. Committed with the rows, so a stopped run always has its successor
@@ -717,6 +820,37 @@ async fn materialize_in_tx_within(
         },
         written,
     ))
+}
+
+/// Step 1b of a recompute: deletes the sources of implied rows that no longer hold, and returns the implied rows that lost one. Sources of implied rows: the rule no longer approves them, the statement that triggered them died or changed its signature, or the entity is gone or changed its category word;
+/// same rule as step 1, only the source table is different (implied_fact_sources). It reads the base's rules, not its rows, so a marked run runs it whole (RC-058)
+async fn implied_source_cleanup(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(&format!(
+        "DELETE FROM implied_fact_sources i
+          USING implication_rules r
+          WHERE i.rule_id = r.id AND r.kb_id = $1
+            AND (r.status <> 'approved'
+                 OR (i.statement_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM facts s
+                          JOIN entities se ON se.id = s.subject_id
+                     LEFT JOIN entities oe ON oe.id = s.object_id
+                         WHERE s.id = i.statement_id AND s.layer = 'open' AND s.invalidated_at IS NULL
+                           AND r.trigger = 'phrase' AND {RULE_MATCH}))
+                 OR (i.entity_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM entities e
+                         WHERE e.id = i.entity_id AND e.merged_into IS NULL
+                           AND r.trigger = 'kind_word' AND {KIND} = r.phrase)))
+         RETURNING i.fact_id",
+        RULE_MATCH = crate::implication_rules::RULE_MATCH,
+        KIND = kind_word_sql("e.specific_type"),
+    ))
+    .persistent(false)
+    .bind(kb_id)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// How many live typed rows one batch of [`copy_provenance`] covers, in the walk and after it
@@ -1864,11 +1998,17 @@ fn due_sql() -> String {
 /// a subplan per source rather than a join, and the bindings are a `LATERAL` subquery with `LIMIT 1`, which is never flattened: no plan can start
 /// from the bindings, and nothing is hashed or sorted for the check. The direction is tested with a `CASE`, which adds no `direction` filter to
 /// the binding estimate. The condition and the deleted rows are unchanged.
-fn source_cleanup_sql() -> String {
+fn source_cleanup_sql(reached_only: bool) -> String {
+    // A marked run checks only the sources of the statements its marks reach, found through `typed_fact_sources_statement_idx` (RC-058)
+    let reached = if reached_only {
+        "AND src.statement_id = ANY($2)"
+    } else {
+        ""
+    };
     format!(
         "DELETE FROM typed_fact_sources src
           USING facts t
-          WHERE src.fact_id = t.id AND t.kb_id = $1
+          WHERE src.fact_id = t.id AND t.kb_id = $1 {reached}
             AND NOT (t.invalidated_at IS NULL AND EXISTS (
                 SELECT 1
                   FROM facts s
@@ -1890,6 +2030,9 @@ fn source_cleanup_sql() -> String {
         NO_MOOD = no_mood_spoken(),
     )
 }
+
+#[path = "materialize_marked.rs"]
+mod marked;
 
 #[cfg(test)]
 #[path = "materialize_delivery_tests.rs"]
