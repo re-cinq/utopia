@@ -34,19 +34,27 @@ pub const IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The `SET` each connection of both pools runs when it opens, with the timeout `UTOPIA_DB_IDLE_IN_TRANSACTION_SECS`
 /// names (seconds; `0` turns the timeout off), else [`IDLE_IN_TRANSACTION_TIMEOUT`].
 pub fn idle_in_transaction_sql(env: Option<&str>) -> String {
-    let millis = env
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    format!(
+        "SET idle_in_transaction_session_timeout = {}",
+        idle_in_transaction_millis(env)
+    )
+}
+
+/// The timeout in milliseconds, at most Postgres's own limit for the setting (`i32::MAX`): a larger value would make
+/// every new connection's `SET` fail, and the pool would not start.
+pub fn idle_in_transaction_millis(env: Option<&str>) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
         .map(|secs| secs.saturating_mul(1000))
-        .unwrap_or(IDLE_IN_TRANSACTION_TIMEOUT.as_millis() as u64);
-    format!("SET idle_in_transaction_session_timeout = {millis}")
+        .unwrap_or(IDLE_IN_TRANSACTION_TIMEOUT.as_millis() as u64)
+        .min(i32::MAX as u64)
+}
+
+fn idle_in_transaction_env() -> Option<String> {
+    std::env::var("UTOPIA_DB_IDLE_IN_TRANSACTION_SECS").ok()
 }
 
 fn idle_in_transaction_from_env() -> String {
-    idle_in_transaction_sql(
-        std::env::var("UTOPIA_DB_IDLE_IN_TRANSACTION_SECS")
-            .ok()
-            .as_deref(),
-    )
+    idle_in_transaction_sql(idle_in_transaction_env().as_deref())
 }
 
 /// A quarter of the main pool, never fewer than 2.

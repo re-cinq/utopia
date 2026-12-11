@@ -26,6 +26,29 @@ spec:
             summary: "Utopia volume {{ `{{ $labels.persistentvolumeclaim }}` }} is {{ `{{ $value | humanizePercentage }}` }} full, writes will fail soon"
             description: {{ $runbook | quote }}
 ---
+# The age of the oldest lock wait, which CloudNativePG's default queries do not give (RC-060)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: utopia-db-monitoring
+  labels:
+    cnpg.io/reload: ""
+data:
+  queries: |
+    utopia_lock_waits:
+      query: |
+        SELECT COALESCE(EXTRACT(EPOCH FROM max(now() - waitstart)), 0) AS oldest_seconds,
+               count(*) AS waiting
+          FROM pg_catalog.pg_locks
+         WHERE NOT granted AND waitstart IS NOT NULL
+      metrics:
+        - oldest_seconds:
+            usage: GAUGE
+            description: "How long the oldest lock wait has lasted, in seconds"
+        - waiting:
+            usage: GAUGE
+            description: "Lock requests waiting right now"
+---
 # RC-060: a lock nobody frees makes its waiters wait for ever, and Postgres sees no deadlock.
 # On 2026-12-11 two tests waited 53 minutes in CI behind a transaction that never ended.
 apiVersion: monitoring.coreos.com/v1
@@ -37,8 +60,8 @@ spec:
     - name: utopia-database-waits
       rules:
         - alert: UtopiaDatabaseLockWait
-          expr: max(cnpg_backends_waiting_total{namespace="{{ .Release.Namespace }}"}) > 0
-          for: 10m
+          expr: max(cnpg_utopia_lock_waits_oldest_seconds{namespace="{{ .Release.Namespace }}"}) > 600
+          for: 2m
           labels: { severity: warning }
           annotations:
             summary: "A query in Utopia's database has waited on a lock for 10 minutes"

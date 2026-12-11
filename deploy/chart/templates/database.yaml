@@ -29,6 +29,9 @@ spec:
   # Scraped so the alerts below see waiting and long transactions (RC-060)
   monitoring:
     enablePodMonitor: true
+    customQueriesConfigMap:
+      - name: utopia-db-monitoring
+        key: queries
   {{- end }}
   bootstrap:
     {{- if .Values.database.restore.host }}

@@ -19,10 +19,11 @@ would end it and nothing would report it.
 **Every connection of both pools ends a transaction that sits idle for 30 minutes.** `db::connect` and
 `db::connect_interactive` run `SET idle_in_transaction_session_timeout` when a connection opens. Postgres then ends
 the connection, which rolls the transaction back and frees its locks, transaction-level advisory locks included.
-([validated by a_transaction_left_idle_past_the_timeout_ends_and_frees_its_lock](../../../crates/utopia-store/src/db_idle_tests.rs#L29))
+([validated by a_transaction_left_idle_past_the_timeout_ends_and_frees_its_lock](../../../crates/utopia-store/src/db_idle_tests.rs#L43))
 
-`UTOPIA_DB_IDLE_IN_TRANSACTION_SECS` sets another limit in seconds; `0` turns it off.
-([validated by the_timeout_is_thirty_minutes_unless_the_environment_names_another](../../../crates/utopia-store/src/db_idle_tests.rs#L6))
+`UTOPIA_DB_IDLE_IN_TRANSACTION_SECS` sets another limit in seconds; `0` turns it off. A value above what Postgres takes
+for the setting is cut to its limit, so the pool still starts.
+([validated by the_timeout_is_thirty_minutes_unless_the_environment_names_another](../../../crates/utopia-store/src/db_idle_tests.rs#L9))
 
 A transaction that works is not idle: its statements run one after the other, and a long statement counts as active.
 Thirty minutes is far above any pause between two statements of one transaction in Utopia. A session-level advisory
@@ -32,7 +33,9 @@ not affected, and `idle_session_timeout` stays off for that reason.
 **Two alerts report what the timeout cannot end.** With `alerts.enabled`, the chart turns on CloudNativePG's pod monitor,
 lets Prometheus reach the exporter port 9187, and adds:
 
-- `UtopiaDatabaseLockWait`: a backend has waited on a lock for 10 minutes (`cnpg_backends_waiting_total`).
+- `UtopiaDatabaseLockWait`: one lock request has waited for 10 minutes. The chart adds a query of its own for this
+  (`utopia_lock_waits`, the age of the oldest wait from `pg_locks.waitstart`), because the default `backends_waiting`
+  only counts waiters, and short waits that follow one another would read as one long one.
 - `UtopiaDatabaseLongTransaction`: a transaction has been open for more than 2 hours
   (`cnpg_backends_max_tx_duration_seconds`). A full typed recompute takes about 35 minutes on the largest base, and the
   startup check gives migrations an hour.
