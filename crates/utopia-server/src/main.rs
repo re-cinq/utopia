@@ -661,6 +661,31 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
             st.emit_graph(kb_id);
             Ok(())
         }
+        // RC-010: the narrowing of a delete or an undo (RC-026) runs here, in a transaction that holds no source row; it queues the recompute
+        "narrow_reattest" => {
+            let kb_id: Uuid = job
+                .payload
+                .get("kb_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("payload is missing kb_id"))?;
+            let document_id = payload_document_id(&job.payload)?;
+            let cited: Vec<Uuid> =
+                serde_json::from_value(job.payload.get("cited").cloned().unwrap_or_default())?;
+            let always: Vec<Uuid> =
+                serde_json::from_value(job.payload.get("always").cloned().unwrap_or_default())?;
+            let derive = job.payload.get("derive").and_then(|v| v.as_bool()) == Some(true);
+            utopia_store::documents::narrow_reattest_task(
+                &st.pool,
+                kb_id,
+                document_id,
+                &cited,
+                &always,
+                derive,
+            )
+            .await?;
+            Ok(())
+        }
         utopia_store::jobs::EXTRACT_DOCUMENT | utopia_store::jobs::EXTRACT_STATEMENTS => {
             let id = payload_document_id(&job.payload)?;
             extraction::extract_document(st, id, payload_proposer(&job.payload)).await

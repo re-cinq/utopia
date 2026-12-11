@@ -242,7 +242,7 @@ impl Fixture {
     /// The inference and recompute tasks this fixture's deletes and cleanups queued: deleting the base does not take them along.
     async fn drop_jobs(&self) -> anyhow::Result<()> {
         sqlx::query(
-            "DELETE FROM jobs WHERE kind IN ('materialize_inferences', 'reattest_facts') AND payload->>'kb_id' = $1",
+            "DELETE FROM jobs WHERE kind IN ('materialize_inferences', 'reattest_facts', 'narrow_reattest') AND payload->>'kb_id' = $1",
         )
         .bind(self.kb.to_string())
         .execute(&self.pool)
@@ -414,7 +414,7 @@ async fn a_cleanup_stops_at_its_budget_and_the_next_call_goes_on() -> anyhow::Re
             .await?
             .len();
         let queued: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jobs WHERE kind = 'reattest_facts' AND status = 'queued' AND payload->>'kb_id' = $1",
+            "SELECT count(*) FROM jobs WHERE kind = 'narrow_reattest' AND status = 'queued' AND payload->>'kb_id' = $1",
         )
         .bind(f.kb.to_string())
         .fetch_one(&f.pool)
@@ -428,7 +428,7 @@ async fn a_cleanup_stops_at_its_budget_and_the_next_call_goes_on() -> anyhow::Re
         anyhow::Ok((first, left, queued, status, body))
     }
     .await;
-    sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
+    sqlx::query("DELETE FROM jobs WHERE kind IN ('reattest_facts', 'narrow_reattest') AND payload->>'kb_id' = $1")
         .bind(f.kb.to_string())
         .execute(&f.pool)
         .await?;
@@ -438,7 +438,7 @@ async fn a_cleanup_stops_at_its_budget_and_the_next_call_goes_on() -> anyhow::Re
     assert_eq!(left, 2);
     assert_eq!(
         queued, 1,
-        "the delete queued its recompute and did not run it"
+        "the delete queued its narrowing and ran neither it nor the recompute"
     );
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -521,7 +521,7 @@ async fn a_cleanup_left_unfinished_goes_on_in_a_task() -> anyhow::Result<()> {
         ))
     }
     .await;
-    sqlx::query("DELETE FROM jobs WHERE kind IN ('cleanup_missing', 'reattest_facts') AND (payload->>'source_id' = $1 OR payload->>'kb_id' = $2)")
+    sqlx::query("DELETE FROM jobs WHERE kind IN ('cleanup_missing', 'reattest_facts', 'narrow_reattest') AND (payload->>'source_id' = $1 OR payload->>'kb_id' = $2)")
         .bind(f.source.to_string())
         .bind(f.kb.to_string())
         .execute(&f.pool)

@@ -703,6 +703,16 @@ pub const REATTEST_AT_ONCE: usize = 4;
 
 const REATTEST_KIND: &str = "reattest_facts";
 
+/// The narrowing a delete or a restore queues (RC-050). It reads the same evidence a `reattest_facts` task does and locks the same
+/// timelines, so it counts toward [`REATTEST_AT_ONCE`] with it: a cleanup that queues one narrowing per deleted document would otherwise
+/// fill every regular slot with narrowings waiting on one another's timelines, and work of other kinds could not be claimed.
+const NARROW_REATTEST_KIND: &str = "narrow_reattest";
+
+/// Whether a task of `kind` counts toward [`REATTEST_AT_ONCE`].
+fn counts_as_reattest(kind: &str) -> bool {
+    kind == REATTEST_KIND || kind == NARROW_REATTEST_KIND
+}
+
 /// Claim one due task; return None if there is none.
 ///
 /// Tasks that do not call the chat model are queued first (`job_priority`, migration 0116, #1300): synchronous and document-ingest work, a few seconds
@@ -732,7 +742,11 @@ fn claim_sql(from: ClaimFrom, reattest_full: bool) -> String {
     // The `id` at the end of the order is in that index and not in `jobs_priority_claim_idx`: the planner cannot tell how many reattest tasks
     // queue ahead, and with the same order both indexes look equally cheap, so without it the choice flips with the statistics
     let (skip, then_id) = if reattest_full {
-        ("AND kind <> 'reattest_facts'", ", id")
+        // Two conditions, not `NOT IN`: the first is the index predicate word for word, so the planner still proves the partial index applies
+        (
+            "AND kind <> 'reattest_facts' AND kind <> 'narrow_reattest'",
+            ", id",
+        )
     } else {
         ("", "")
     };
@@ -1478,7 +1492,7 @@ pub async fn run_worker_with<M, F, Fut, O>(
     // running tasks per `job_priority`, over the regular slots and the reserved lane together
     let per_lane: Arc<[AtomicUsize; LANES]> =
         Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
-    // running `reattest_facts` tasks, held at [`REATTEST_AT_ONCE`] (RC-040)
+    // running `reattest_facts` and `narrow_reattest` tasks, held at [`REATTEST_AT_ONCE`] together (RC-040, RC-050)
     let reattest = Arc::new(AtomicUsize::new(0));
     // Orphan reclaim: when the process is killed, running tasks have no one to clean up, so documents stay stuck in extracting forever.
     // In a single-process deployment, any task still marked running at startup must be an orphan (RC-025: within its attempts).
@@ -1656,7 +1670,7 @@ pub async fn run_worker_with<M, F, Fut, O>(
                     .unwrap_or(LANES - 1)
                     .min(LANES - 1);
                 per_lane[claimed_lane].fetch_add(1, Ordering::Relaxed);
-                let is_reattest = job.kind == REATTEST_KIND;
+                let is_reattest = counts_as_reattest(&job.kind);
                 if is_reattest {
                     reattest.fetch_add(1, Ordering::Relaxed);
                 }

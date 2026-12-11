@@ -1,6 +1,6 @@
 //! RC-021: a push that finds its document in the trash waits for the restore, not for the recompute of the attestations.
 //!
-//! - `restore_queueing_reattest` returns with the document live and the facts revived, one `reattest_facts` task queued, and the attestation not yet moved;
+//! - `restore_queueing_reattest` returns with the document live and the facts revived, one `narrow_reattest` task queued (once it has run, one `reattest_facts`), and the attestation not yet moved;
 //! - `restore` (a person's undo) still recomputes before it returns and leaves no task behind;
 //! - running the queued task moves the attestation, so nothing is lost.
 //!
@@ -124,6 +124,7 @@ async fn a_push_restore_returns_before_the_recompute_and_a_person_s_undo_does_no
             !still_marked,
             "a restored document must not stay marked missing"
         );
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
         let queued = queued_reattests(&pool, kb).await?;
         let waiting = attested(&pool, fact).await?;
         let fact_ids: Vec<Uuid> = serde_json::from_value(queued[0]["fact_ids"].clone())?;
@@ -153,7 +154,7 @@ async fn a_push_restore_returns_before_the_recompute_and_a_person_s_undo_does_no
     }
     .await;
 
-    sqlx::query("DELETE FROM jobs WHERE kind IN ('reattest_facts', 'process_document') AND (payload->>'kb_id' = $1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $2))")
+    sqlx::query("DELETE FROM jobs WHERE kind IN ('reattest_facts', 'narrow_reattest', 'process_document') AND (payload->>'kb_id' = $1 OR payload->>'document_id' IN (SELECT id::text FROM documents WHERE kb_id = $2))")
         .bind(kb.to_string())
         .bind(kb)
         .execute(&pool)
