@@ -68,7 +68,9 @@ CREATE TRIGGER facts_statement_change_marks_recompute
                OR OLD.object_id IS DISTINCT FROM NEW.object_id))
     EXECUTE FUNCTION public.mark_changed_statement();
 
--- A typed row came back to life (a document restore, a merge retraction): mark its source statements.
+-- A typed row was voided or came back to life outside a recompute (a timeline rewrite, a merge, a document restore):
+-- mark its source statements, so their sources are checked again (a voided row's sources do not hold), and a revived
+-- row itself, so it is retired if none of its sources is left.
 CREATE OR REPLACE FUNCTION public.mark_sources_of_revived_typed_row() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -78,7 +80,7 @@ BEGIN
     INSERT INTO public.typed_recompute_marks (kb_id, kind, id)
     SELECT NEW.kb_id, 's', ts.statement_id FROM public.typed_fact_sources ts WHERE ts.fact_id = NEW.id
     UNION ALL
-    SELECT NEW.kb_id, 't', NEW.id;
+    SELECT NEW.kb_id, 't', NEW.id WHERE NEW.invalidated_at IS NULL;
     RETURN NULL;
 END;
 $$;
@@ -87,7 +89,7 @@ DROP TRIGGER IF EXISTS facts_typed_revived_marks_recompute ON public.facts;
 CREATE TRIGGER facts_typed_revived_marks_recompute
     AFTER UPDATE OF invalidated_at ON public.facts
     FOR EACH ROW
-    WHEN (OLD.layer <> 'open' AND OLD.invalidated_at IS NOT NULL AND NEW.invalidated_at IS NULL)
+    WHEN (OLD.layer <> 'open' AND OLD.invalidated_at IS DISTINCT FROM NEW.invalidated_at)
     EXECUTE FUNCTION public.mark_sources_of_revived_typed_row();
 
 -- A typed row lost a source: mark the row. Statement-level; the row is looked up by its key, and a row deleted

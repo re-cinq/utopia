@@ -518,6 +518,10 @@ async fn materialize_in_tx_within(
         run
     };
     // What the marks reach, for a marked run; a full run covers it all and forgets the same marks (RC-058)
+    // A full run holds the base row before it writes, so a base delete cannot deadlock with it (RC-058)
+    if run == Run::Whole && !marked::hold_base(tx, kb_id).await? {
+        return Ok((Outcome::default(), written));
+    }
     let mut reach = match run {
         Run::Marked => marked::reach(tx, kb_id).await?,
         Run::Whole => marked::read_all(tx, kb_id).await?,
@@ -784,6 +788,15 @@ async fn materialize_in_tx_within(
         marked::record_full_run(tx, kb_id).await?;
     }
     marked::forget_marks(tx, kb_id, &reach.read).await?;
+    if reach.more {
+        // The run read its share of a long backlog of marks; the next takes the rest (RC-058)
+        crate::jobs::enqueue_unless_queued_tx(
+            tx,
+            crate::phrase_bindings::MATERIALIZE_KIND,
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
     if more {
         // Queued last: enqueuing takes the lock that a person's decision on this base waits on, and everything above
         // can take minutes. Committed with the rows, so a stopped run always has its successor

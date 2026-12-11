@@ -411,22 +411,14 @@ async fn main() -> anyhow::Result<()> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            match utopia_store::materialize::bases_with_typed_rows(&full_state.pool).await {
-                Ok(bases) => {
-                    for kb_id in bases {
-                        if let Err(e) = utopia_store::jobs::enqueue_unless_queued(
-                            &full_state.pool,
-                            utopia_store::phrase_bindings::MATERIALIZE_KIND,
-                            serde_json::json!({ "kb_id": kb_id, utopia_store::materialize::FULL: true }),
-                        )
-                        .await
-                        {
-                            tracing::warn!(%kb_id, error = %e, "failed to queue the nightly full recompute");
-                        }
-                    }
+            // A round that could not list the bases or queue one of them tries again after five minutes, for up to an
+            // hour, so a database that is away at 02:00 does not cost the night's run
+            for attempt in 0..12 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to list the bases for the nightly full recompute")
+                if queue_full_recomputes(&full_state.pool).await {
+                    break;
                 }
             }
         }
@@ -1079,4 +1071,30 @@ fn secret_key_file(data_dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
         path.display()
     );
     Ok(key)
+}
+
+/// Queues the nightly full recompute of every base with live typed rows (RC-058). `false` when the bases could not be
+/// listed or one of them could not be queued; a base already queued is left as it is.
+async fn queue_full_recomputes(pool: &sqlx::PgPool) -> bool {
+    let bases = match utopia_store::materialize::bases_with_typed_rows(pool).await {
+        Ok(bases) => bases,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to list the bases for the nightly full recompute");
+            return false;
+        }
+    };
+    let mut all = true;
+    for kb_id in bases {
+        if let Err(e) = utopia_store::jobs::enqueue_unless_queued(
+            pool,
+            utopia_store::phrase_bindings::MATERIALIZE_KIND,
+            serde_json::json!({ "kb_id": kb_id, utopia_store::materialize::FULL: true }),
+        )
+        .await
+        {
+            tracing::warn!(%kb_id, error = %e, "failed to queue the nightly full recompute");
+            all = false;
+        }
+    }
+    all
 }

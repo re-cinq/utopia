@@ -20,6 +20,8 @@ pub(crate) struct Reach {
     pub statements: Vec<Uuid>,
     /// Typed rows that lost a source outside a recompute, or came back to life: retired here if none is left.
     pub rows: Vec<Uuid>,
+    /// The run read [`MARKS_PER_RUN`] marks and more may be left: it queues the next run.
+    pub more: bool,
 }
 
 /// Whether the base has had its first full recompute since migration 9031. Marks exist only from then on, so
@@ -37,28 +39,35 @@ pub(crate) async fn had_full_run(
     )
 }
 
-/// The base's marks as they stand: `(seq, kind, id)`.
+/// The most marks one marked run reads (RC-058). A large re-push or a backlog can leave millions; a run reads the
+/// oldest this many and leaves the rest to the run it queues, so it holds a bounded set in memory, as a run writes a
+/// bounded number of rows (RC-054).
+pub(crate) const MARKS_PER_RUN: i64 = 100_000;
+
+/// The base's oldest marks, at most `limit`: `(seq, kind, id)`.
 async fn marks(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
+    limit: i64,
 ) -> AppResult<Vec<(i64, String, Uuid)>> {
-    Ok(
-        sqlx::query_as("SELECT seq, kind::text, id FROM typed_recompute_marks WHERE kb_id = $1")
-            .persistent(false)
-            .bind(kb_id)
-            .fetch_all(&mut **tx)
-            .await?,
+    Ok(sqlx::query_as(
+        "SELECT seq, kind::text, id FROM typed_recompute_marks WHERE kb_id = $1 ORDER BY seq LIMIT $2",
     )
+    .persistent(false)
+    .bind(kb_id)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// For a full run: the marks it covers, which it deletes. It reaches everything, so it needs nothing else.
 pub(crate) async fn read_all(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> AppResult<Reach> {
     Ok(Reach {
-        read: marks(tx, kb_id)
-            .await?
-            .into_iter()
-            .map(|(seq, _, _)| seq)
-            .collect(),
+        read: sqlx::query_scalar("SELECT seq FROM typed_recompute_marks WHERE kb_id = $1")
+            .persistent(false)
+            .bind(kb_id)
+            .fetch_all(&mut **tx)
+            .await?,
         ..Default::default()
     })
 }
@@ -72,7 +81,8 @@ pub(crate) async fn read_all(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) ->
 ///   `facts_live_predicate_idx` and the key of `typed_fact_sources`;
 /// - a marked typed row ('t') as a row.
 pub(crate) async fn reach(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> AppResult<Reach> {
-    let read = marks(tx, kb_id).await?;
+    let read = marks(tx, kb_id, MARKS_PER_RUN).await?;
+    let more = read.len() as i64 >= MARKS_PER_RUN;
     let of = |kind: &str| -> Vec<Uuid> {
         let mut ids: Vec<Uuid> = read
             .iter()
@@ -112,6 +122,7 @@ pub(crate) async fn reach(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> Ap
         read: read.into_iter().map(|(seq, _, _)| seq).collect(),
         statements,
         rows,
+        more,
     })
 }
 
@@ -132,16 +143,30 @@ pub(crate) async fn forget_marks(
     Ok(())
 }
 
+/// Takes the base row `FOR KEY SHARE` before a full run writes any fact (RC-058): a base delete holds that row and then
+/// waits for the base's facts, so a full run that locked facts first and the base row last could deadlock with it.
+/// `false` when the base is gone, and the run writes nothing.
+pub(crate) async fn hold_base(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> AppResult<bool> {
+    Ok(
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM knowledge_bases WHERE id = $1 FOR KEY SHARE")
+            .persistent(false)
+            .bind(kb_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some(),
+    )
+}
+
 /// Records that the base had a full recompute, so its next runs read marks.
 pub(crate) async fn record_full_run(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
 ) -> AppResult<()> {
-    // Only while the base exists, holding its row until commit: a base deleted meanwhile has had its rows removed by
-    // the delete's trigger, and a row written after it would stay (no foreign key, as for the marks)
+    // Only while the base exists: the full run holds its row since its start ([`hold_base`]), so a base delete waits
+    // for this commit, and a base deleted before the run has no row (no foreign key, as for the marks)
     sqlx::query(
         "INSERT INTO typed_recompute_full (kb_id)
-         SELECT kb.id FROM (SELECT id FROM knowledge_bases WHERE id = $1 FOR KEY SHARE) kb
+         SELECT id FROM knowledge_bases WHERE id = $1
          ON CONFLICT (kb_id) DO UPDATE SET completed_at = now()",
     )
     .persistent(false)

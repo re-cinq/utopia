@@ -32,7 +32,9 @@ and can be recorded as they happen, as RC-045 does for the provenance copy.
 - an entity whose class changes or which is merged;
 - the relation of a binding that stops binding it or binds it otherwise;
 - a typed row that loses a source or a rule source outside a recompute (a statement purged with its document, a rule
-  deleted with its class), and a typed row that comes back to life, with its source statements.
+  deleted with its class);
+- a typed row voided or brought back to life outside a recompute (a timeline rewrite, a merge, a document restore): its
+  source statements, so their sources are checked again, and a revived row itself.
 
 A recompute's own writes record nothing: it sets the transaction-local flag `utopia.typed_recompute`, and the trigger
 functions return at once while it is on.
@@ -43,16 +45,22 @@ live rows of a marked relation), checks the sources of those statements alone (t
 `typed_fact_sources_statement_idx`), retires the reached rows left without a source, and syncs the witness of the rows
 that follow those statements and of the rows it wrote. It then deletes the marks it read; a mark written meanwhile has a
 `seq` it did not read and stays, even a lower one, since `seq` is assigned at insert and not at commit: the run deletes
-the marks it read by their `seq`, not every mark up to the highest. The due statements (step 3) and the sources of implied rows (step 1b, which reads the base's
+the marks it read by their `seq`, not every mark up to the highest. A run reads at most 100,000 marks, the oldest; when it
+reads that many it queues the next run for the rest, so a backlog after a large re-push is held in memory a share at a
+time. The due statements (step 3) and the sources of implied rows (step 1b, which reads the base's
 rules) are read as before. ([validated by a_recompute_follows_each_recorded_change_and_the_full_run_the_rest](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L191), [a_moved_end_and_a_mood_that_speaks_again_are_followed](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L368))
 
 **Once a night, at 02:00 UTC, every base with live typed rows gets a full recompute** (`materialize_typed` with
 `{"full": true}`), which runs every step over the whole base as before, including step 0, and deletes the marks it covered.
+It holds the base row `FOR KEY SHARE` before it writes, so a base delete waits for it instead of deadlocking with it. A
+round that cannot list the bases or queue one tries again after five minutes, for up to an hour.
 It takes what no mark records. A base's first recompute after migration 9031 is a full one too, since marks exist only
 from then on (`typed_recompute_full`, written only while the base row exists, held `FOR KEY SHARE`). ([validated by a_recompute_follows_each_recorded_change_and_the_full_run_the_rest](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L191), [the_nightly_run_waits_for_the_next_two_o_clock_utc](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L355))
 
 ## Consequences
 
+- A mood can speak again without a mark when the newest evidence of a statement that has no live evidence left is purged,
+  so the last superseded evidence speaks again (0070). That waits for the nightly run.
 - A change no trigger records (a write that bypasses the columns above, or a code path added later) is put right by the
   next nightly run, not by the next recompute. A test that sets a typed row's witness by hand shows both.
 - Every update of a watched column now writes a mark row. Open statements change their witness on every re-push that
