@@ -595,6 +595,50 @@ async fn the_other_engines_leave_a_fact_a_set_holds() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_marked_recompute_leaves_a_fact_a_set_holds() -> anyhow::Result<()> {
+    in_base(|base| async move {
+        base.write("set", "r1", &[covers("o/r:t.ts", "o/r:doc.ts", None)]).await?;
+        let statement = base.statement("o/r:t.ts").await?;
+        let edge_fact = base.the_fact("o/r:t.ts", "o/r:doc.ts").await?;
+        // The base has had its full run, so the next run reads marks
+        utopia_store::materialize::materialize(&base.pool, base.kb).await?;
+
+        // A statement attached to the edge fact, which is then voided and revived outside a recompute: the revival
+        // marks the row, so the marked run reaches it with no source left
+        sqlx::query("UPDATE facts SET from_statement_id = $2 WHERE id = $1")
+            .bind(edge_fact)
+            .bind(statement)
+            .execute(&base.pool)
+            .await?;
+        sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = $1")
+            .bind(edge_fact)
+            .execute(&base.pool)
+            .await?;
+        sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = $1")
+            .bind(edge_fact)
+            .execute(&base.pool)
+            .await?;
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM typed_recompute_marks WHERE kb_id = $1 AND kind = 't' AND id = $2",
+        )
+        .bind(base.kb)
+        .bind(edge_fact)
+        .fetch_one(&base.pool)
+        .await?;
+        assert_eq!(marks, 1, "the revival marks the row, so the run reaches it");
+
+        utopia_store::materialize::try_materialize(&base.pool, base.kb).await?;
+        assert_eq!(
+            base.facts("o/r:t.ts", "o/r:doc.ts").await?,
+            vec![edge_fact],
+            "the marked run reaches the row with no statement source left, and leaves it to the set"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn deleting_the_source_retracts_its_sets_first() -> anyhow::Result<()> {
     in_base(|base| async move {
         base.write("one", "r", &[covers("o/r:t.ts", "o/r:a.ts", None), covers("o/r:t.ts", "o/r:doc.ts", None)]).await?;

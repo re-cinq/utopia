@@ -200,7 +200,9 @@ pub(crate) async fn retire_reached(
           WHERE t.id = r.id AND t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
             AND (t.from_statement_id IS NOT NULL OR t.implied)
             AND NOT EXISTS (SELECT 1 FROM typed_fact_sources src WHERE src.fact_id = t.id)
-            AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)",
+            AND NOT EXISTS (SELECT 1 FROM implied_fact_sources i WHERE i.fact_id = t.id)
+            -- A row an edge set holds is the source's, whatever a statement did to it since (RC-055)
+            AND NOT EXISTS (SELECT 1 FROM edge_set_members held WHERE held.fact_id = t.id)",
     )
     .persistent(false)
     .bind(kb_id)
