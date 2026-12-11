@@ -51,23 +51,23 @@ is found through `GCE_METADATA_HOST`, as Google's libraries find it.
 **`UTOPIA_DEFAULT_CHAT_BASE_URL`, `UTOPIA_DEFAULT_CHAT_MODEL`, `UTOPIA_DEFAULT_EMBED_BASE_URL`, `UTOPIA_DEFAULT_EMBED_MODEL`
 and `UTOPIA_DEFAULT_EMBED_DIM` are the models a workspace runs with when it has none of its own.**
 ([validated by the_default_chat_and_embedding_variables_become_the_gemini_model_defaults_with_3072_dimensions](crates/utopia-core/src/config.rs#L249))
-They carry no key. ([validated by a_workspace_with_no_settings_runs_with_the_default_gemini_3_flash_and_gemini_embedding_001](crates/utopia-core/src/models.rs#L1981))
+They carry no key. ([validated by a_workspace_with_no_settings_runs_with_the_default_gemini_3_flash_and_gemini_embedding_001](crates/utopia-core/src/models.rs#L2014))
 
 **Chat and embeddings fall back separately, each as a whole.** A workspace that set its own chat endpoint and model keeps
 them and its key, and still embeds with the default if it set no embedding model. When a default applies, a key the
 workspace left behind for that group is not sent.
-([validated by a_workspace_on_its_own_deepseek_flash_keeps_its_key_and_embeds_with_the_default_gemini_embedding_001](crates/utopia-core/src/models.rs#L2012))
+([validated by a_workspace_on_its_own_deepseek_flash_keeps_its_key_and_embeds_with_the_default_gemini_embedding_001](crates/utopia-core/src/models.rs#L2045))
 The same holds the other way round: a workspace's own embedding endpoint, key, model and dimension are kept.
-([validated by a_workspace_with_its_own_embedding_endpoint_keeps_it_and_chats_with_the_default_gemini_3_flash](crates/utopia-core/src/models.rs#L2150))
+([validated by a_workspace_with_its_own_embedding_endpoint_keeps_it_and_chats_with_the_default_gemini_3_flash](crates/utopia-core/src/models.rs#L2183))
 A group the workspace typed only half of, a base URL without a model, is replaced by the default whole.
-([validated by a_half_typed_chat_base_url_and_key_are_replaced_by_the_default_chat_model_and_lose_the_key](crates/utopia-core/src/models.rs#L2121),
-[validated by a_half_typed_embedding_base_url_and_key_without_a_model_are_replaced_by_the_default_gemini_embedding_001_and_lose_the_key](crates/utopia-core/src/models.rs#L2188))
+([validated by a_half_typed_chat_base_url_and_key_are_replaced_by_the_default_chat_model_and_lose_the_key](crates/utopia-core/src/models.rs#L2154),
+[validated by a_half_typed_embedding_base_url_and_key_without_a_model_are_replaced_by_the_default_gemini_embedding_001_and_lose_the_key](crates/utopia-core/src/models.rs#L2221))
 A deployment may set the chat default alone; a workspace then has no embedding model until it sets one.
-([validated by with_only_chat_defaults_a_workspace_with_no_settings_chats_with_gemini_3_flash_and_has_no_embeddings](crates/utopia-core/src/models.rs#L2220))
+([validated by with_only_chat_defaults_a_workspace_with_no_settings_chats_with_gemini_3_flash_and_has_no_embeddings](crates/utopia-core/src/models.rs#L2253))
 
 **A deployment that sets no defaults behaves as before.** A workspace with no settings has none,
-([validated by without_defaults_a_workspace_with_no_settings_has_none](crates/utopia-core/src/models.rs#L2248))
-and a half-typed endpoint is returned as typed. ([validated by without_defaults_a_half_typed_deepseek_endpoint_keeps_its_url_and_key](crates/utopia-core/src/models.rs#L2255))
+([validated by without_defaults_a_workspace_with_no_settings_has_none](crates/utopia-core/src/models.rs#L2281))
+and a half-typed endpoint is returned as typed. ([validated by without_defaults_a_half_typed_deepseek_endpoint_keeps_its_url_and_key](crates/utopia-core/src/models.rs#L2288))
 
 **The defaults are applied where a workspace's settings are read, not copied into its row.** Every caller of
 `settings::get` gets them, a base of such a workspace counts as ready to chat,
@@ -88,8 +88,8 @@ saving it stores no model for that card.
 ([validated by lock_model_defaults_true_locks_the_gemini_model_defaults](crates/utopia-core/src/config.rs#L286))
 With it on, a complete default group replaces what a workspace saved for that group, and the workspace's key is not sent.
 The reasoning effort stays the workspace's.
-([validated by locked_defaults_replace_a_workspaces_own_deepseek_flash_with_gemini_3_flash_and_drop_its_key](crates/utopia-core/src/models.rs#L2051),
-[validated by locked_defaults_replace_a_workspaces_own_bge_m3_with_gemini_embedding_001_at_3072_and_drop_its_key](crates/utopia-core/src/models.rs#L2086))
+([validated by locked_defaults_replace_a_workspaces_own_deepseek_flash_with_gemini_3_flash_and_drop_its_key](crates/utopia-core/src/models.rs#L2084),
+[validated by locked_defaults_replace_a_workspaces_own_bge_m3_with_gemini_embedding_001_at_3072_and_drop_its_key](crates/utopia-core/src/models.rs#L2119))
 A group whose default is incomplete is not locked, and falls back as before.
 
 **A locked group cannot be saved from the settings page.** A request that names a base URL, a model or a key for it is

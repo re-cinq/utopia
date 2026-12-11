@@ -668,6 +668,11 @@ async fn dispatch(st: &state::AppState, job: &utopia_store::jobs::Job) -> anyhow
         // Ontology vector index: **built in the background, not blocking requests**.
         // A first embedding of an ontology with 965 classes takes 2600 rows, six to eight minutes; if placed
         // in an interactive request, the first person to use retrieval after the import would wait
+        // The marks the aligner reads on a base with a structured source (RC-056): one bounded walk over documents, which queues its own continuation
+        utopia_store::judged_statements::MARK_KIND => {
+            utopia_store::judged_statements::run_job(&st.pool, &job.payload).await?;
+            Ok(())
+        }
         "embed_ontology" => {
             let kb_id: Uuid = job
                 .payload

@@ -53,36 +53,66 @@ pub struct PhraseSignature {
 
 /// The statement behind [`signatures`], `$1` = the library.
 pub(crate) fn signatures_sql() -> String {
+    signatures_sql_for(false)
+}
+
+/// The statement behind [`signatures_to_judge`] on a base that has a structured source, `$1` = the library.
+/// It reads `judged_statements`, so the base's marks have to be complete (`judged_statements::aligner_waits`).
+pub(crate) fn judged_signatures_sql() -> String {
+    signatures_sql_for(true)
+}
+
+/// `judged_only` = false: every live open statement counts. True: a statement counts into `count` and gives an
+/// example only when the aligner judges it; a group without such a statement has a `count` of 0 and shows the
+/// statements it has. `statements` is the group's whole size either way.
+fn signatures_sql_for(judged_only: bool) -> String {
     // Counting and ranking read only the narrow columns of every live statement (a sort of the whole set, no per-statement lookup);
     // the group's total comes from a window over the same partition. Only the (at most three) examples of each group go back to
     // `facts`, the two entities and the evidence by key. A statement can have several pieces of evidence: pick one stable reference
     // per example, preferring evidence with a full position. The evidence used to be looked up for every live statement, 5.3
     // million index lookups on the largest base, although only the three examples of a group are shown (RC-023).
+    //
+    // Which statements the aligner judges is not worked out here (RC-056). Read off the evidence it is a pass over every
+    // evidence row of the base, which ran into a ten-minute timeout on the largest one. It is recorded when the evidence
+    // is written (`judged_statements`, migration 9030), and joined here by the statement's key, within the base.
+    let (judged, judged_join) = if judged_only {
+        (
+            "(j.fact_id IS NOT NULL)",
+            "LEFT JOIN judged_statements j ON j.kb_id = $1 AND j.fact_id = f.id",
+        )
+    } else {
+        ("true", "")
+    };
     format!(
         "WITH live AS (
              SELECT f.id, {phrase} AS phrase,
                     s.type_id AS subject_type_id, o.type_id AS object_type_id,
                     (f.object_id IS NULL) AS object_is_value,
-                    f.recorded_at
+                    f.recorded_at, {judged} AS judged
              FROM facts f
              JOIN entities s ON s.id = f.subject_id
              LEFT JOIN entities o ON o.id = f.object_id
+             {judged_join}
              WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
                AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
          ),
          ranked AS (
-             SELECT l.id, l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value,
+             SELECT l.id, l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value, l.judged,
                     row_number() OVER w AS rn,
-                    count(*) OVER (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value) AS total
+                    count(*) FILTER (WHERE l.judged)
+                        OVER (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value) AS total,
+                    count(*) OVER (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value) AS statements
              FROM live l
+             -- judged statements first, so the three examples are judged ones wherever the group has them
              WINDOW w AS (PARTITION BY l.phrase, l.subject_type_id, l.object_type_id, l.object_is_value
-                          ORDER BY l.recorded_at, l.id)
+                          ORDER BY l.judged DESC, l.recorded_at, l.id)
          ),
          examples AS (
-             SELECT r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value, r.total, r.rn, r.id,
+             SELECT r.phrase, r.subject_type_id, r.object_type_id, r.object_is_value, r.total, r.statements, r.rn, r.id,
                     s.canonical_name AS subject_name,
                     coalesce(o.canonical_name, f.object_value #>> '{{value}}', '') AS object_name,
-                    f.phrase AS spelling, fe.chunk_id, fe.quote_start, fe.quote_end
+                    f.phrase AS spelling, fe.chunk_id, fe.quote_start, fe.quote_end,
+                    (r.judged OR r.total = 0) AS shown
              FROM ranked r
              JOIN facts f ON f.id = r.id
              JOIN entities s ON s.id = f.subject_id
@@ -98,15 +128,18 @@ pub(crate) fn signatures_sql() -> String {
          ),
          grouped AS (
              SELECT e.phrase, e.subject_type_id, e.object_type_id, e.object_is_value, max(e.total) AS count,
-                    array_agg(e.subject_name || ' —' || e.spelling || '→ ' || e.object_name ORDER BY e.rn) AS examples,
-                    array_agg(coalesce(substr(c.text, e.quote_start + 1, e.quote_end - e.quote_start), '') ORDER BY e.rn) AS quotes,
-                    array_agg(e.id ORDER BY e.rn) AS example_statement_ids
+                    max(e.statements) AS statements,
+                    array_agg(e.subject_name || ' —' || e.spelling || '→ ' || e.object_name ORDER BY e.rn)
+                        FILTER (WHERE e.shown) AS examples,
+                    array_agg(coalesce(substr(c.text, e.quote_start + 1, e.quote_end - e.quote_start), '') ORDER BY e.rn)
+                        FILTER (WHERE e.shown) AS quotes,
+                    array_agg(e.id ORDER BY e.rn) FILTER (WHERE e.shown) AS example_statement_ids
              FROM examples e
              LEFT JOIN chunks c ON c.id = e.chunk_id
              GROUP BY e.phrase, e.subject_type_id, e.object_type_id, e.object_is_value
          )
          SELECT g.phrase, g.subject_type_id, st.key AS subject_type_key,
-                g.object_type_id, ot.key AS object_type_key, g.object_is_value, g.count,
+                g.object_type_id, ot.key AS object_type_key, g.object_is_value, g.count, g.statements,
                 coalesce(g.examples, '{{}}') AS examples, coalesce(g.quotes, '{{}}') AS quotes,
                 coalesce(g.example_statement_ids, '{{}}'::uuid[]) AS example_statement_ids
          FROM grouped g
@@ -125,6 +158,33 @@ pub async fn signatures<'e>(
     kb_id: Uuid,
 ) -> AppResult<Vec<PhraseSignature>> {
     let sql = signatures_sql();
+    Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
+}
+
+/// A signature as the aligner sees it (RC-056).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct JudgedSignature {
+    /// `count` and the examples are of the statements the aligner judges. A `count` of 0 is a signature whose
+    /// statements all come from structured sources only: the aligner does not judge it
+    #[sqlx(flatten)]
+    pub signature: PhraseSignature,
+    /// Every live open statement under the signature, those of structured sources included. A binding is by signature,
+    /// so this is how many statements a judgment binds ([`binds_too_many`])
+    pub statements: i64,
+}
+
+/// The signatures as the aligner counts them (RC-056). On a base with a structured source, that is a `statements`
+/// source that did not opt in (`judged_statements::STRUCTURED_SOURCE_SQL`), a statement counts only when it is marked
+/// in `judged_statements`: it has evidence from a source the aligner reads. A statement only structured sources brought
+/// is not counted. A signature with no counted statement comes back with a `count` of 0, last.
+///
+/// A base without a structured source is read exactly as [`signatures`] reads it, and no mark is looked at.
+pub async fn signatures_to_judge(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<JudgedSignature>> {
+    let sql = if crate::judged_statements::has_structured_source(pool, kb_id).await? {
+        judged_signatures_sql()
+    } else {
+        signatures_sql()
+    };
     Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
 }
 
@@ -207,7 +267,14 @@ pub struct Binding {
     /// The judgment left this signature to a person because it carries too many statements to bind at once
     /// ([`TOO_MANY_STATEMENTS`])
     pub left_for_size: bool,
+    /// The ontology bound this signature and took the binding back once the relation stopped declaring it
+    /// ([`NO_LONGER_DECLARED`], RC-056). Nobody is asked about it again: not the aligner, not the ontology agent
+    pub withdrawn: bool,
 }
+
+/// The reason (`votes.reason`) on a binding the ontology made and took back because the relation no longer declares
+/// the phrase (RC-056).
+pub const NO_LONGER_DECLARED: &str = "no_longer_declared";
 
 impl Binding {
     /// The key that matches a signature: phrase + classes at both ends + whether the object is a literal value
@@ -238,7 +305,8 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
         "SELECT phrase, subject_type_id, object_type_id, object_is_value,
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
                 marks_asked_at,
-                COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size
+                COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size,
+                COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -305,7 +373,8 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
         "SELECT b.phrase, b.subject_type_id, b.object_type_id, b.object_is_value,
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
                 b.marks, b.marks_asked_at,
-                COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size
+                COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size,
+                COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -329,16 +398,18 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
 /// recorded as `undecided` for a person, who may bind it.
 pub const BIND_AT_ONCE_LIMIT: i64 = 100_000;
 
-/// Whether binding `sig` to this property and direction would project more than [`BIND_AT_ONCE_LIMIT`] statements at once.
+/// Whether binding a signature of `statements` live statements to this property and direction would project more than
+/// [`BIND_AT_ONCE_LIMIT`] statements at once. The number is the signature's whole size, not only what the aligner
+/// judges ([`JudgedSignature::statements`]): a binding projects every statement under the signature.
 /// A signature that already stands bound the same way projects nothing new, however many statements it has grown to,
 /// so judging it again the same way is always allowed.
 pub fn binds_too_many(
-    sig: &PhraseSignature,
+    statements: i64,
     standing: Option<&Binding>,
     relation_type_id: Uuid,
     direction: &str,
 ) -> bool {
-    sig.count > BIND_AT_ONCE_LIMIT
+    statements > BIND_AT_ONCE_LIMIT
         && !standing.is_some_and(|b| {
             b.status == "bound"
                 && b.relation_type_id == Some(relation_type_id)
@@ -583,6 +654,10 @@ mod delivery_tests;
 mod signatures_plan_tests;
 
 #[cfg(test)]
+#[path = "phrase_bindings_judged_plan_tests.rs"]
+mod judged_plan_tests;
+
+#[cfg(test)]
 mod tests {
     use super::normalize;
 
@@ -629,6 +704,7 @@ mod size_limit_tests {
             marks: None,
             marks_asked_at: None,
             left_for_size: false,
+            withdrawn: false,
         }
     }
 
@@ -640,13 +716,23 @@ mod size_limit_tests {
         let (property, other) = (Uuid::now_v7(), Uuid::now_v7());
         let at = signature(BIND_AT_ONCE_LIMIT);
         let over = signature(BIND_AT_ONCE_LIMIT + 1);
-        assert!(!binds_too_many(&at, None, property, "forward"));
-        assert!(binds_too_many(&over, None, property, "forward"));
+        assert!(!binds_too_many(at.count, None, property, "forward"));
+        assert!(binds_too_many(over.count, None, property, "forward"));
         let same = standing("bound", Some(property), Some("forward"));
-        assert!(!binds_too_many(&over, Some(&same), property, "forward"));
-        assert!(binds_too_many(&over, Some(&same), property, "reverse"));
-        assert!(binds_too_many(&over, Some(&same), other, "forward"));
+        assert!(!binds_too_many(
+            over.count,
+            Some(&same),
+            property,
+            "forward"
+        ));
+        assert!(binds_too_many(over.count, Some(&same), property, "reverse"));
+        assert!(binds_too_many(over.count, Some(&same), other, "forward"));
         let undecided = standing("undecided", None, None);
-        assert!(binds_too_many(&over, Some(&undecided), property, "forward"));
+        assert!(binds_too_many(
+            over.count,
+            Some(&undecided),
+            property,
+            "forward"
+        ));
     }
 }
