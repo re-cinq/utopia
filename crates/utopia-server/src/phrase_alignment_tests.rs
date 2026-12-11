@@ -321,11 +321,39 @@ impl Fx {
             .bind(self.org)
             .execute(&self.pool)
             .await?;
+        self.close()
+    }
+    /// Cleanup after a test that put `BIND_AT_ONCE_LIMIT` statements in the base. Deleting them runs the cascade of
+    /// `facts_from_statement_same_kb` once per statement. The test database has no statistics on facts, so the plan
+    /// of that cascade is a guess, and a bitmap plan over the knowledge base reads the whole base on each of the
+    /// 100,000 calls: minutes instead of a second. The delete runs on its own connection, whose cascade plans are
+    /// made with bitmap scans off, so they use `facts_from_statement_idx` as production does. Nothing persists.
+    async fn cleanup_large(self) -> anyhow::Result<()> {
+        use sqlx::Connection as _;
+        self.server.abort();
+        self.clear_jobs().await?;
+        let url = utopia_store::test_db::url().context("the test database went away")?;
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        sqlx::query("SET enable_bitmapscan = off")
+            .execute(&mut conn)
+            .await?;
+        sqlx::query("DELETE FROM organizations WHERE id=$1")
+            .bind(self.org)
+            .execute(&mut conn)
+            .await?;
+        conn.close().await?;
+        self.close()
+    }
+    fn close(self) -> anyhow::Result<()> {
         drop(self.state);
         self.dir.close()?;
         Ok(())
     }
 }
+
+/// The two tests that put `BIND_AT_ONCE_LIMIT` statements in the base run one after the other: together they double
+/// the base the planner guesses over, and each slows the other's insert and cleanup.
+static LARGE_BASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn vote(key: Option<&str>, dir: Option<&str>) -> Value {
     marked(key, dir, key.map(|_| "none"))
@@ -1627,6 +1655,7 @@ async fn a_base_with_no_properties_queues_propose_ontology_once_twenty_signature
 #[tokio::test]
 async fn a_signature_too_large_for_the_aligner_is_left_to_a_person_who_may_bind_it(
 ) -> anyhow::Result<()> {
+    let _one_at_a_time = LARGE_BASE.lock().await;
     let Some(f) = Fx::new().await? else {
         return Ok(());
     };
@@ -1693,7 +1722,7 @@ async fn a_signature_too_large_for_the_aligner_is_left_to_a_person_who_may_bind_
         anyhow::Ok(())
     }
     .await;
-    f.cleanup().await?;
+    f.cleanup_large().await?;
     run
 }
 
@@ -1831,6 +1860,7 @@ async fn a_statements_source_that_opted_in_is_judged() -> anyhow::Result<()> {
 /// signature too. The limit on one judgment counts them, although the model is shown only the judged ones.
 #[tokio::test]
 async fn the_size_limit_counts_the_statements_the_aligner_does_not_judge() -> anyhow::Result<()> {
+    let _one_at_a_time = LARGE_BASE.lock().await;
     let Some(f) = Fx::new().await? else {
         return Ok(());
     };
@@ -1894,7 +1924,7 @@ async fn the_size_limit_counts_the_statements_the_aligner_does_not_judge() -> an
         anyhow::Ok(())
     }
     .await;
-    f.cleanup().await?;
+    f.cleanup_large().await?;
     run
 }
 
