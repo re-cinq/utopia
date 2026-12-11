@@ -1803,11 +1803,7 @@ async fn a_statements_source_that_opted_in_is_judged() -> anyhow::Result<()> {
         )
         .await?;
         assert!(saved.phrases_are_judged());
-        // The change queued the walk over the source's documents; until it has run the aligner waits
-        f.run().await?;
-        assert!(f.requests().is_empty());
-        assert!(f.requeued().await?);
-        f.marks_ready().await?;
+        // The base has no structured source left, so the aligner reads every statement and needs no mark
         f.run().await?;
         assert!(!f.requests().is_empty());
         let b = f.binding().await?;
@@ -1913,6 +1909,49 @@ async fn the_aligner_waits_until_the_statements_it_judges_are_marked() -> anyhow
 
         f.marks_ready().await?;
         f.run().await?;
+        assert_eq!(f.binding().await?.status, "bound");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// RC-056: while a base still has another structured source, an opt-in queues the walk over the source's documents,
+/// and the aligner waits for it before it judges the source's statements.
+#[tokio::test]
+async fn an_opt_in_beside_another_structured_source_waits_for_its_walk() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let source = f.evidence_from("statements").await?;
+        // A second statements source, which stays structured
+        sqlx::query("INSERT INTO sources(id,kb_id,kind,name) VALUES ($1,$2,'statements','other')")
+            .bind(Uuid::now_v7())
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        f.script(bound());
+        f.run().await?;
+        assert!(f.requests().is_empty());
+
+        utopia_store::sources::update(
+            &f.pool,
+            source,
+            None,
+            Some(&json!({ "align_phrases": true })),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        f.run().await?;
+        assert!(f.requests().is_empty(), "judged before the walk");
+        assert!(f.requeued().await?);
+        f.marks_ready().await?;
+        f.run().await?;
+        assert!(!f.requests().is_empty());
         assert_eq!(f.binding().await?.status, "bound");
         anyhow::Ok(())
     }

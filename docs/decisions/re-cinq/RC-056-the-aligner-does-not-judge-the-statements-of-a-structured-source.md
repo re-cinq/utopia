@@ -37,6 +37,7 @@ without any evidence is not judged: nothing says it came from a document. Both p
 or a write token. Only the boolean `true` counts; any other value is unset. `Source::phrases_are_judged`,
 `judged_statements::STRUCTURED_SOURCE_SQL` and the trigger of migration 9030 decide the same thing and change together.
 ([validated by a_statements_source_that_opted_in_is_judged](crates/utopia-server/src/phrase_alignment_tests.rs#L1785),
+[and by an_opt_in_beside_another_structured_source_waits_for_its_walk](crates/utopia-server/src/phrase_alignment_tests.rs#L1923),
 [and by a_source_that_changes_its_switch_has_its_statements_marked_or_unmarked](crates/utopia-store/src/judged_statements_tests.rs#L288))
 
 **The ontology still binds a pushed phrase that names a declared relation (#1242), without a model.** That path reads
@@ -52,7 +53,7 @@ rows. When a relation is called the phrase again, the next push binds it again.
 **The limit on one judgment (RC-054) counts every statement under the signature.** A binding is by signature, so a
 signature that a document and a program share projects the program's statements too when it is bound. The model is shown
 the judged count and judged examples; the limit of 100,000 is checked against the whole signature.
-([validated by the_size_limit_counts_the_statements_the_aligner_does_not_judge](crates/utopia-server/src/phrase_alignment_tests.rs#L1829))
+([validated by the_size_limit_counts_the_statements_the_aligner_does_not_judge](crates/utopia-server/src/phrase_alignment_tests.rs#L1825))
 
 **Which statements the aligner judges is recorded when their evidence is written, not worked out when the
 signatures are read.** The first form of this decision worked it out as one set from the evidence when the signatures
@@ -81,7 +82,7 @@ written and changes only with a source's switch, so it is recorded then, as iden
   aligner judges nothing for it.** It queues itself half a minute later, as it does while category words are being
   aligned. Judging with incomplete marks would leave document statements out, and a vote of `none` on a signature
   would stand until its inputs changed.
-  ([validated by the_aligner_waits_until_the_statements_it_judges_are_marked](crates/utopia-server/src/phrase_alignment_tests.rs#L1888))
+  ([validated by the_aligner_waits_until_the_statements_it_judges_are_marked](crates/utopia-server/src/phrase_alignment_tests.rs#L1884))
 - A base without a structured source is read by the statement every other caller uses. It looks at no mark and never
   waits.
   ([validated by the_statement_for_a_base_without_a_structured_source_looks_at_no_mark](crates/utopia-store/src/phrase_bindings_judged_plan_tests.rs#L258),
@@ -109,7 +110,22 @@ structured source that pushes such a phrase gets no binding for it unless it opt
 Existing bindings are not changed. A binding the aligner made on a signature of structured sources stays as it is and
 is no longer judged again when its property changes; a person may withdraw it. A binding a person made stays, as always.
 
-The cost of the read and of the walk is measured in the pull request (utopia#214).
+The read costs more than the plain `signatures` read, but not by a pass over the evidence. Measured on 11 Dec 2026
+in a local Postgres 16 (Docker, default settings: `work_mem` 4 MB, no parallel workers) on the plan test's seed scaled
+to 7.9 million facts, with 6,341,138 live open statements, 15,047,619 evidence rows and 2,912,147 marks:
+
+| Read | First run | Second run |
+|---|---|---|
+| `signatures` (today) | 53 s | 45 s |
+| `signatures_to_judge` | 65 s | 55 s |
+
+The difference is the hash join on the marks (about 6 s) and a wider sort (about 7 s). No evidence row is read apart
+from the three examples of each group. The aligner reads its signatures twice in a run, at the start and at the end.
+It is not measured on the internal cluster.
+
+Marking the 2,912,147 statements of the seed's judged documents in one statement took 140 seconds there. The walk
+does the same in batches of 200 documents. The trigger adds one source lookup per document and one key insert per
+open statement to each evidence write; that is not measured.
 
 The category-word aligner still judges the category words a structured source pushes. The same check can be applied
 there.
