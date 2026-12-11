@@ -47,6 +47,21 @@ branch from upstream `dev`.
    migrations twice) on the PR and on every push to `re-dev`.
 3. Merge when it is green and reviewed.
 
+## Tests with a large base
+
+The test database has no statistics on `facts`, so Postgres guesses its plans there. A test that puts
+a very large number of statements in a base (`BIND_AT_ONCE_LIMIT`, 100,000) can meet a guessed plan
+that reads the whole base for every deleted statement: two such tests at once once stalled CI for an
+hour (#221). Such a test:
+
+- holds `utopia_store::test_db::LARGE_BASE` for its whole run, so these tests run one after the
+  other, and
+- cleans up with `utopia_store::test_db::delete_large_organization(org)` instead of its own
+  `DELETE FROM organizations`.
+
+The `test` job stops after 40 minutes (it takes about 10). When it does, the log names each test
+that ran for over 60 seconds: start there.
+
 ## Releases
 
 Tag `re-dev` as `v0.1.0-re.N` (annotated, the next free N: check `git ls-remote --tags origin`).
