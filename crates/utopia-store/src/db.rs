@@ -31,6 +31,30 @@ fn pool_options(max_connections: u32) -> PgPoolOptions {
 /// locks held on an idle connection outside a transaction are not affected.
 pub const IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// How long an export's transaction may sit idle between two pages while its client is not reading (RC-060). An export
+/// streams the whole base from one snapshot transaction, so it waits on its client, outside the database, with the
+/// transaction open: a client that pauses for longer than [`IDLE_IN_TRANSACTION_TIMEOUT`] would see its download cut
+/// off after the `200`. Two hours is as long as `UtopiaDatabaseLongTransaction` lets a transaction run before it reports.
+pub const STREAM_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Lets the current transaction sit idle for at least `budget` (`SET LOCAL`, so it ends with the transaction). Keeps a
+/// longer limit, and keeps no limit where the deployment turned the timeout off (`0`).
+pub async fn allow_idle_while_streaming(
+    connection: &mut sqlx::PgConnection,
+    budget: Duration,
+) -> sqlx::Result<()> {
+    let millis = budget.as_millis().min(i32::MAX as u128) as i64;
+    sqlx::query(
+        "SELECT set_config('idle_in_transaction_session_timeout', GREATEST(setting::bigint, $1)::text, true)
+           FROM pg_settings
+          WHERE name = 'idle_in_transaction_session_timeout' AND setting <> '0'",
+    )
+    .bind(millis)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 /// The `SET` each connection of both pools runs when it opens, with the timeout `UTOPIA_DB_IDLE_IN_TRANSACTION_SECS`
 /// names (seconds; `0` turns the timeout off), else [`IDLE_IN_TRANSACTION_TIMEOUT`].
 pub fn idle_in_transaction_sql(env: Option<&str>) -> String {

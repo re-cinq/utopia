@@ -43,7 +43,11 @@ lets Prometheus reach the exporter port 9187, and adds:
 ## Consequences
 
 - A transaction that waits on something outside the database while it holds the transaction open for more than
-  30 minutes is ended and fails. None is known; a model call or a network call inside a transaction would be the case.
+  30 minutes is ended and fails. A model call or a network call inside a transaction would be the case.
+- The RDF export is such a case: it streams the whole base from one snapshot transaction, and between two pages it
+  waits on its client. Its transaction sets a stream's budget of 2 hours for itself (`SET LOCAL`, a longer limit and a
+  timeout turned off are kept), so a client that pauses does not have its download cut off after the `200`.
+  ([validated by a_stream_waiting_on_its_client_outlives_the_idle_timeout](../../../crates/utopia-store/src/db_idle_tests.rs))
 - A lock held by a transaction that is busy, not idle, is not freed by this; the alerts report it.
 - No general `lock_timeout`: a short one would break waits that are meant to be long (a typed job waiting behind its
   base's recompute), and the right value differs per place. Places that should not wait long set their own, as the two
