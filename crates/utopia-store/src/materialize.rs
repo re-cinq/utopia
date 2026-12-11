@@ -520,10 +520,7 @@ async fn materialize_in_tx_within(
     // What the marks reach, for a marked run; a full run covers it all and forgets the same marks (RC-058)
     let mut reach = match run {
         Run::Marked => marked::reach(tx, kb_id).await?,
-        Run::Whole => marked::Reach {
-            upto: marked::reach_upto(tx, kb_id).await?,
-            ..Default::default()
-        },
+        Run::Whole => marked::read_all(tx, kb_id).await?,
         Run::Rest => marked::Reach::default(),
     };
     let retired = if run == Run::Marked {
@@ -786,7 +783,7 @@ async fn materialize_in_tx_within(
     if run == Run::Whole {
         marked::record_full_run(tx, kb_id).await?;
     }
-    marked::forget_marks(tx, kb_id, reach.upto).await?;
+    marked::forget_marks(tx, kb_id, &reach.read).await?;
     if more {
         // Queued last: enqueuing takes the lock that a person's decision on this base waits on, and everything above
         // can take minutes. Committed with the rows, so a stopped run always has its successor

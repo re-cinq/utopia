@@ -9,13 +9,14 @@
 -- What a source and a witness depend on changes in a few places, and each change can be recorded as it happens.
 -- `typed_recompute_marks` holds one row per change since the base's last recompute:
 --
---   kind 's'  an open statement whose `invalidated_at`, `attested_from` or `attested_by` changed, or which gained
---             or lost a mood (a source of it may no longer hold, and the witness of the rows that follow it may move);
+--   kind 's'  an open statement whose `invalidated_at`, `attested_from`, `attested_by`, subject or object changed
+--             (a merge moves its ends), or which gained or lost a mood, or whose mood's chunk or document went or came
+--             back (a source of it may no longer hold, and the witness of the rows that follow it may move);
 --   kind 'e'  an entity whose class (`type_id`) changed or which was merged (the statements it is the subject or
 --             object of may no longer match their binding's classes);
 --   kind 'r'  a relation type whose binding changed or went (rows of that predicate may no longer have a binding);
---   kind 't'  a typed row that lost a source outside a recompute (a statement purged with its document): it may
---             have no source left.
+--   kind 't'  a typed row that lost a source or a rule source outside a recompute (a statement purged with its
+--             document, a rule deleted with its class), or that came back to life: it may have no source left.
 --
 -- A typed row that comes back to life marks its source statements ('s'): a source of it may no longer hold.
 --
@@ -57,12 +58,14 @@ $$;
 
 DROP TRIGGER IF EXISTS facts_statement_change_marks_recompute ON public.facts;
 CREATE TRIGGER facts_statement_change_marks_recompute
-    AFTER UPDATE OF invalidated_at, attested_from, attested_by ON public.facts
+    AFTER UPDATE OF invalidated_at, attested_from, attested_by, subject_id, object_id ON public.facts
     FOR EACH ROW
     WHEN (OLD.layer = 'open'
           AND (OLD.invalidated_at IS DISTINCT FROM NEW.invalidated_at
                OR OLD.attested_from IS DISTINCT FROM NEW.attested_from
-               OR OLD.attested_by IS DISTINCT FROM NEW.attested_by))
+               OR OLD.attested_by IS DISTINCT FROM NEW.attested_by
+               OR OLD.subject_id IS DISTINCT FROM NEW.subject_id
+               OR OLD.object_id IS DISTINCT FROM NEW.object_id))
     EXECUTE FUNCTION public.mark_changed_statement();
 
 -- A typed row came back to life (a document restore, a merge retraction): mark its source statements.
@@ -73,7 +76,9 @@ BEGIN
         RETURN NULL;
     END IF;
     INSERT INTO public.typed_recompute_marks (kb_id, kind, id)
-    SELECT NEW.kb_id, 's', ts.statement_id FROM public.typed_fact_sources ts WHERE ts.fact_id = NEW.id;
+    SELECT NEW.kb_id, 's', ts.statement_id FROM public.typed_fact_sources ts WHERE ts.fact_id = NEW.id
+    UNION ALL
+    SELECT NEW.kb_id, 't', NEW.id;
     RETURN NULL;
 END;
 $$;
@@ -106,6 +111,59 @@ CREATE TRIGGER typed_fact_sources_gone_marks_recompute
     AFTER DELETE ON public.typed_fact_sources
     REFERENCING OLD TABLE AS old_rows
     FOR EACH STATEMENT EXECUTE FUNCTION public.mark_rows_that_lost_a_source();
+
+DROP TRIGGER IF EXISTS implied_fact_sources_gone_marks_recompute ON public.implied_fact_sources;
+CREATE TRIGGER implied_fact_sources_gone_marks_recompute
+    AFTER DELETE ON public.implied_fact_sources
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION public.mark_rows_that_lost_a_source();
+
+-- A mood speaks while its chunk and the chunk's document are live (0070): a chunk superseded or brought back, and a
+-- document deleted or restored, mark the statements whose mood sits on them. Row-level with a `WHEN` clause, so
+-- every other update of `chunks` and `documents` calls nothing; the moods are found through
+-- `statement_qualifiers_chunk_fk_idx`.
+CREATE OR REPLACE FUNCTION public.mark_moods_of_changed_chunk() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF current_setting('utopia.typed_recompute', true) = 'on' THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.typed_recompute_marks (kb_id, kind, id)
+    SELECT NEW.kb_id, 's', q.fact_id
+      FROM public.statement_qualifiers q
+     WHERE q.chunk_id = NEW.id AND q.role = 'mood';
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS chunks_mood_marks_recompute ON public.chunks;
+CREATE TRIGGER chunks_mood_marks_recompute
+    AFTER UPDATE OF superseded_at ON public.chunks
+    FOR EACH ROW
+    WHEN (OLD.superseded_at IS DISTINCT FROM NEW.superseded_at)
+    EXECUTE FUNCTION public.mark_moods_of_changed_chunk();
+
+CREATE OR REPLACE FUNCTION public.mark_moods_of_changed_document() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF current_setting('utopia.typed_recompute', true) = 'on' THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.typed_recompute_marks (kb_id, kind, id)
+    SELECT NEW.kb_id, 's', q.fact_id
+      FROM public.chunks c
+      JOIN public.statement_qualifiers q ON q.chunk_id = c.id AND q.role = 'mood'
+     WHERE c.document_id = NEW.id;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS documents_mood_marks_recompute ON public.documents;
+CREATE TRIGGER documents_mood_marks_recompute
+    AFTER UPDATE OF deleted_at ON public.documents
+    FOR EACH ROW
+    WHEN (OLD.deleted_at IS DISTINCT FROM NEW.deleted_at)
+    EXECUTE FUNCTION public.mark_moods_of_changed_document();
 
 -- A statement gained or lost a mood: a source with a mood does not hold. Statement-level with transition tables;
 -- each fact is looked up by its key in a LATERAL subquery with LIMIT, for the reason 9026 gives.

@@ -13,11 +13,12 @@ use uuid::Uuid;
 /// What a marked recompute reaches from the marks of its base, read once at its start.
 #[derive(Debug, Default)]
 pub(crate) struct Reach {
-    /// The highest mark the run read: the run deletes the base's marks up to here, and leaves the ones written since.
-    pub upto: Option<i64>,
+    /// The marks the run read, by `seq`: the run deletes exactly these. A mark another transaction committs after the
+    /// read is not among them, even with a lower `seq` (it was assigned at insert, not at commit), so it stays.
+    pub read: Vec<i64>,
     /// Open statements whose sources are checked again and whose followers' witnesses are synced.
     pub statements: Vec<Uuid>,
-    /// Typed rows that lost a source outside a recompute: retired here if none is left.
+    /// Typed rows that lost a source outside a recompute, or came back to life: retired here if none is left.
     pub rows: Vec<Uuid>,
 }
 
@@ -36,6 +37,32 @@ pub(crate) async fn had_full_run(
     )
 }
 
+/// The base's marks as they stand: `(seq, kind, id)`.
+async fn marks(
+    tx: &mut Transaction<'_, Postgres>,
+    kb_id: Uuid,
+) -> AppResult<Vec<(i64, String, Uuid)>> {
+    Ok(
+        sqlx::query_as("SELECT seq, kind::text, id FROM typed_recompute_marks WHERE kb_id = $1")
+            .persistent(false)
+            .bind(kb_id)
+            .fetch_all(&mut **tx)
+            .await?,
+    )
+}
+
+/// For a full run: the marks it covers, which it deletes. It reaches everything, so it needs nothing else.
+pub(crate) async fn read_all(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> AppResult<Reach> {
+    Ok(Reach {
+        read: marks(tx, kb_id)
+            .await?
+            .into_iter()
+            .map(|(seq, _, _)| seq)
+            .collect(),
+        ..Default::default()
+    })
+}
+
 /// The statements and rows the base's marks reach (RC-058):
 ///
 /// - a marked statement ('s') itself;
@@ -45,77 +72,60 @@ pub(crate) async fn had_full_run(
 ///   `facts_live_predicate_idx` and the key of `typed_fact_sources`;
 /// - a marked typed row ('t') as a row.
 pub(crate) async fn reach(tx: &mut Transaction<'_, Postgres>, kb_id: Uuid) -> AppResult<Reach> {
-    let Some(upto) = reach_upto(tx, kb_id).await? else {
-        return Ok(Reach::default());
+    let read = marks(tx, kb_id).await?;
+    let of = |kind: &str| -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = read
+            .iter()
+            .filter(|(_, k, _)| k == kind)
+            .map(|(_, _, id)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     };
-    let statements: Vec<Uuid> = sqlx::query_scalar(
-        "WITH marks AS MATERIALIZED (
-             SELECT DISTINCT kind, id FROM typed_recompute_marks
-              WHERE kb_id = $1 AND seq <= $2 AND kind IN ('s', 'e', 'r'))
-         SELECT id FROM marks WHERE kind = 's'
-         UNION
-         SELECT s.id
-           FROM marks m
-          CROSS JOIN LATERAL (
-                SELECT f.id FROM facts f
-                 WHERE f.kb_id = $1 AND f.subject_id = m.id AND f.invalidated_at IS NULL AND f.layer = 'open'
-                UNION ALL
-                SELECT f.id FROM facts f
-                 WHERE f.kb_id = $1 AND f.object_id = m.id AND f.invalidated_at IS NULL AND f.layer = 'open') s
-          WHERE m.kind = 'e'
-         UNION
-         SELECT ts.statement_id
-           FROM marks m
-           JOIN facts t ON t.kb_id = $1 AND t.predicate_id = m.id AND t.invalidated_at IS NULL
-           JOIN typed_fact_sources ts ON ts.fact_id = t.id
-          WHERE m.kind = 'r'",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .bind(upto)
-    .fetch_all(&mut **tx)
-    .await?;
-    let rows: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT id FROM typed_recompute_marks WHERE kb_id = $1 AND seq <= $2 AND kind = 't'",
-    )
-    .persistent(false)
-    .bind(kb_id)
-    .bind(upto)
-    .fetch_all(&mut **tx)
-    .await?;
+    let (marked, entities, relations, rows) = (of("s"), of("e"), of("r"), of("t"));
+    let mut statements: Vec<Uuid> = if entities.is_empty() && relations.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT f.id FROM facts f
+              WHERE f.kb_id = $1 AND f.subject_id = ANY($2) AND f.invalidated_at IS NULL AND f.layer = 'open'
+             UNION
+             SELECT f.id FROM facts f
+              WHERE f.kb_id = $1 AND f.object_id = ANY($2) AND f.invalidated_at IS NULL AND f.layer = 'open'
+             UNION
+             SELECT ts.statement_id
+               FROM facts t JOIN typed_fact_sources ts ON ts.fact_id = t.id
+              WHERE t.kb_id = $1 AND t.predicate_id = ANY($3) AND t.invalidated_at IS NULL",
+        )
+        .persistent(false)
+        .bind(kb_id)
+        .bind(&entities)
+        .bind(&relations)
+        .fetch_all(&mut **tx)
+        .await?
+    };
+    statements.extend(marked);
+    statements.sort_unstable();
+    statements.dedup();
     Ok(Reach {
-        upto: Some(upto),
+        read: read.into_iter().map(|(seq, _, _)| seq).collect(),
         statements,
         rows,
     })
 }
 
-/// The base's highest mark: a full run reaches everything up to it, and deletes those marks (RC-058).
-pub(crate) async fn reach_upto(
-    tx: &mut Transaction<'_, Postgres>,
-    kb_id: Uuid,
-) -> AppResult<Option<i64>> {
-    Ok(
-        sqlx::query_scalar("SELECT max(seq) FROM typed_recompute_marks WHERE kb_id = $1")
-            .persistent(false)
-            .bind(kb_id)
-            .fetch_one(&mut **tx)
-            .await?,
-    )
-}
-
-/// Deletes the base's marks up to `upto`, the ones the run read. A mark written meanwhile has a higher `seq` and
-/// stays for the next run.
+/// Deletes the marks the run read, by their `seq`.
 pub(crate) async fn forget_marks(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
-    upto: Option<i64>,
+    read: &[i64],
 ) -> AppResult<()> {
-    if let Some(upto) = upto {
-        sqlx::query("DELETE FROM typed_recompute_marks WHERE kb_id = $1 AND seq <= $2")
+    if !read.is_empty() {
+        sqlx::query("DELETE FROM typed_recompute_marks WHERE kb_id = $1 AND seq = ANY($2)")
             .persistent(false)
             .bind(kb_id)
-            .bind(upto)
+            .bind(read)
             .execute(&mut **tx)
             .await?;
     }
@@ -127,8 +137,11 @@ pub(crate) async fn record_full_run(
     tx: &mut Transaction<'_, Postgres>,
     kb_id: Uuid,
 ) -> AppResult<()> {
+    // Only while the base exists, holding its row until commit: a base deleted meanwhile has had its rows removed by
+    // the delete's trigger, and a row written after it would stay (no foreign key, as for the marks)
     sqlx::query(
-        "INSERT INTO typed_recompute_full (kb_id) VALUES ($1)
+        "INSERT INTO typed_recompute_full (kb_id)
+         SELECT kb.id FROM (SELECT id FROM knowledge_bases WHERE id = $1 FOR KEY SHARE) kb
          ON CONFLICT (kb_id) DO UPDATE SET completed_at = now()",
     )
     .persistent(false)

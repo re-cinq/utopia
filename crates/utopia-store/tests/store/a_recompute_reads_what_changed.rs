@@ -15,8 +15,6 @@ use utopia_store::materialize::{
 };
 use uuid::Uuid;
 
-const ORG: &str = "a-recompute-reads-what-changed";
-
 struct Base {
     pool: PgPool,
     org: Uuid,
@@ -29,29 +27,29 @@ struct Base {
 }
 
 impl Base {
-    async fn new(url: &str) -> anyhow::Result<Self> {
+    async fn new(url: &str, name: &str) -> anyhow::Result<Self> {
         let pool = PgPool::connect(url).await?;
         sqlx::query("DELETE FROM organizations WHERE name = $1")
-            .bind(ORG)
+            .bind(name)
             .execute(&pool)
             .await?;
         let [org, ws, kb, person, town, other_class, based_in, binding] =
             std::array::from_fn(|_| Uuid::now_v7());
         sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, $2)")
             .bind(org)
-            .bind(ORG)
+            .bind(name)
             .execute(&pool)
             .await?;
         sqlx::query("INSERT INTO workspaces (id, org_id, name) VALUES ($1, $2, $3)")
             .bind(ws)
             .bind(org)
-            .bind(ORG)
+            .bind(name)
             .execute(&pool)
             .await?;
         sqlx::query("INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($1, $2, $3)")
             .bind(kb)
             .bind(ws)
-            .bind(ORG)
+            .bind(name)
             .execute(&pool)
             .await?;
         for (id, key) in [(person, "person"), (town, "town"), (other_class, "thing")] {
@@ -195,7 +193,7 @@ async fn a_recompute_follows_each_recorded_change_and_the_full_run_the_rest() ->
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
-    let base = Base::new(&url).await?;
+    let base = Base::new(&url, "a-recompute-reads-what-changed").await?;
     let result = case(&base).await;
     base.cleanup().await?;
     result
@@ -362,4 +360,86 @@ fn the_nightly_run_waits_for_the_next_two_o_clock_utc() {
     assert_eq!(until_next_full_run(after).as_secs(), 12 * 3600);
     let at = Utc.with_ymd_and_hms(2026, 12, 11, 2, 0, 0).unwrap();
     assert_eq!(until_next_full_run(at).as_secs(), 24 * 3600);
+}
+
+/// Two changes that write no column of the statement's own validity: a merge moves the statement's subject to an
+/// entity of another class, and a chunk brought back makes the statement's mood speak again (0070). Both are marked.
+#[tokio::test]
+async fn a_moved_end_and_a_mood_that_speaks_again_are_followed() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let base = Base::new(&url, "a-recompute-follows-moved-ends-and-moods").await?;
+    let result = moved_and_moody(&base).await;
+    base.cleanup().await?;
+    result
+}
+
+async fn moved_and_moody(b: &Base) -> anyhow::Result<()> {
+    let port = b.entity(b.town, "Port Ellen").await?;
+    let (gus, hal, thing) = (
+        b.entity(b.person, "Gus").await?,
+        b.entity(b.person, "Hal").await?,
+        b.entity(b.other_class, "Gus Ltd").await?,
+    );
+    let moved = b.statement(gus, port, "2020-01-01").await?;
+    let moody = b.statement(hal, port, "2020-01-01").await?;
+    // Hal's statement carries a mood on a chunk that is superseded: the mood does not speak, so the statement holds
+    let (doc, chunk) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($1, $2, 'hal.txt', 'hal.txt')",
+    )
+    .bind(doc)
+    .bind(b.kb)
+    .execute(&b.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO chunks (id, kb_id, document_id, seq, text, superseded_at)
+         VALUES ($1, $2, $3, 0, 'Hal may be based in Port Ellen.', now())",
+    )
+    .bind(chunk)
+    .bind(b.kb)
+    .bind(doc)
+    .execute(&b.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO statement_qualifiers (fact_id, role, value, chunk_id)
+         VALUES ($1, 'mood', '\"possible\"'::jsonb, $2)",
+    )
+    .bind(moody)
+    .bind(chunk)
+    .execute(&b.pool)
+    .await?;
+    b.marked_run().await?;
+    let (moved_row, _) = b
+        .row_of(moved)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Gus's row"))?;
+    let (moody_row, _) = b
+        .row_of(moody)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Hal's row"))?;
+    anyhow::ensure!(b.marks().await? == 0, "the first run forgets its marks");
+
+    // A merge moves the statement's subject to an entity the binding's class does not cover
+    sqlx::query("UPDATE facts SET subject_id = $2 WHERE id = $1")
+        .bind(moved)
+        .bind(thing)
+        .execute(&b.pool)
+        .await?;
+    // The chunk comes back, and the mood on it speaks again
+    sqlx::query("UPDATE chunks SET superseded_at = NULL WHERE id = $1")
+        .bind(chunk)
+        .execute(&b.pool)
+        .await?;
+    b.marked_run().await?;
+    anyhow::ensure!(
+        !b.is_live(moved_row).await?,
+        "a row whose statement moved to another class is retired"
+    );
+    anyhow::ensure!(
+        !b.is_live(moody_row).await?,
+        "a row whose statement's mood speaks again is retired"
+    );
+    Ok(())
 }

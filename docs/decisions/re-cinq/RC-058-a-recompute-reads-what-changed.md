@@ -26,10 +26,13 @@ and can be recorded as they happen, as RC-045 does for the provenance copy.
 **What a source or a witness depends on is recorded as a mark when it changes (migration 9031,
 `typed_recompute_marks`).** Triggers write one mark per change, in the writer's transaction:
 
-- an open statement whose `invalidated_at`, `attested_from` or `attested_by` changes, or which gains or loses a mood;
+- an open statement whose `invalidated_at`, `attested_from`, `attested_by`, subject or object changes (a merge moves its
+  ends), which gains or loses a mood, or whose mood's chunk is superseded or brought back, or whose mood's document is
+  deleted or restored (a mood speaks while its chunk and document are live, 0070);
 - an entity whose class changes or which is merged;
 - the relation of a binding that stops binding it or binds it otherwise;
-- a typed row that loses a source outside a recompute, and the source statements of a typed row that comes back to life.
+- a typed row that loses a source or a rule source outside a recompute (a statement purged with its document, a rule
+  deleted with its class), and a typed row that comes back to life, with its source statements.
 
 A recompute's own writes record nothing: it sets the transaction-local flag `utopia.typed_recompute`, and the trigger
 functions return at once while it is on.
@@ -39,13 +42,14 @@ the statements they reach (the marked statements, the live statements of a marke
 live rows of a marked relation), checks the sources of those statements alone (through
 `typed_fact_sources_statement_idx`), retires the reached rows left without a source, and syncs the witness of the rows
 that follow those statements and of the rows it wrote. It then deletes the marks it read; a mark written meanwhile has a
-higher `seq` and stays. The due statements (step 3) and the sources of implied rows (step 1b, which reads the base's
-rules) are read as before. ([validated by a_recompute_follows_each_recorded_change_and_the_full_run_the_rest](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L193))
+`seq` it did not read and stays, even a lower one, since `seq` is assigned at insert and not at commit: the run deletes
+the marks it read by their `seq`, not every mark up to the highest. The due statements (step 3) and the sources of implied rows (step 1b, which reads the base's
+rules) are read as before. ([validated by a_recompute_follows_each_recorded_change_and_the_full_run_the_rest](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L191), [a_moved_end_and_a_mood_that_speaks_again_are_followed](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L368))
 
 **Once a night, at 02:00 UTC, every base with live typed rows gets a full recompute** (`materialize_typed` with
 `{"full": true}`), which runs every step over the whole base as before, including step 0, and deletes the marks it covered.
 It takes what no mark records. A base's first recompute after migration 9031 is a full one too, since marks exist only
-from then on (`typed_recompute_full`). ([validated by a_recompute_follows_each_recorded_change_and_the_full_run_the_rest](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L193), [the_nightly_run_waits_for_the_next_two_o_clock_utc](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L357))
+from then on (`typed_recompute_full`, written only while the base row exists, held `FOR KEY SHARE`). ([validated by a_recompute_follows_each_recorded_change_and_the_full_run_the_rest](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L191), [the_nightly_run_waits_for_the_next_two_o_clock_utc](crates/utopia-store/tests/store/a_recompute_reads_what_changed.rs#L355))
 
 ## Consequences
 
