@@ -24,6 +24,7 @@ pub mod governance;
 pub mod graph;
 pub mod implication_rules;
 pub mod jobs;
+pub mod judged_statements;
 pub mod kbs;
 pub mod mappings;
 pub mod materialize;

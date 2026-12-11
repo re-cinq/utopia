@@ -61,6 +61,13 @@ fn shape_of(sig: &PhraseSignature) -> Value {
     })
 }
 
+/// Whether an unbound shape is put to the agent: alignment judged it "none" or "undecided", and it is not a binding the
+/// ontology took back because the relation stopped declaring it. That one is of statements from structured sources, which
+/// no model is asked about (RC-056).
+fn shape_is_proposable(b: &phrase_bindings::Binding) -> bool {
+    matches!(b.status.as_str(), "none" | "undecided") && !b.withdrawn
+}
+
 /// Job entry point: only one run per KB at a time (same as both alignment kinds; running in parallel would hit the endpoint with 502s)
 #[cfg(test)]
 pub async fn propose(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
@@ -213,7 +220,9 @@ async fn propose_locked(
         }
     }
 
-    // Shapes that did not bind: those alignment judged "none" or "undecided". Those not yet judged wait for alignment and are not guessed at here
+    // Shapes that did not bind: those alignment judged "none" or "undecided". Those not yet judged wait for alignment and are not guessed at here.
+    // A binding the ontology took back because the relation stopped declaring it is "none" too, but it is of a structured source's statements,
+    // which no model is asked about (RC-056): it is not proposed here either
     let sigs = phrase_bindings::signatures(pool, kb_id).await?;
     let bindings: HashMap<_, _> = phrase_bindings::bindings(pool, kb_id)
         .await?
@@ -222,12 +231,7 @@ async fn propose_locked(
         .collect();
     let mut open: Vec<PhraseSignature> = sigs
         .into_iter()
-        .filter(|s| {
-            matches!(
-                bindings.get(&s.key()).map(|b| b.status.as_str()),
-                Some("none" | "undecided")
-            )
-        })
+        .filter(|s| bindings.get(&s.key()).is_some_and(shape_is_proposable))
         .filter(|s| {
             let key = shape_key(&shape_of(s));
             !proposed_shapes.contains(&key)
