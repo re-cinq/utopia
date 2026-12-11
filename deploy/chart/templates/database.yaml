@@ -25,6 +25,11 @@ spec:
       annotations:
         iam.gke.io/gcp-service-account: {{ . }}
   {{- end }}
+  {{- if .Values.alerts.enabled }}
+  # Scraped so the alerts below see waiting and long transactions (RC-060)
+  monitoring:
+    enablePodMonitor: true
+  {{- end }}
   bootstrap:
     {{- if .Values.database.restore.host }}
     pg_basebackup:

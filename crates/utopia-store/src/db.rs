@@ -22,6 +22,33 @@ fn pool_options(max_connections: u32) -> PgPoolOptions {
         .acquire_timeout(Duration::from_secs(10))
 }
 
+/// How long a connection may sit inside an open transaction doing nothing before Postgres ends it (RC-060).
+///
+/// A transaction that stopped without a commit or a rollback keeps every lock it took, and whoever waits on one of them
+/// waits for ever: Postgres sees no deadlock, because the holder waits on nobody. Ending the connection rolls the
+/// transaction back and frees its locks, transaction-level advisory locks included. A transaction that works never sits
+/// idle this long: its statements run one after the other, and a long statement is not idle. Session-level advisory
+/// locks held on an idle connection outside a transaction are not affected.
+pub const IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The `SET` each connection of both pools runs when it opens, with the timeout `UTOPIA_DB_IDLE_IN_TRANSACTION_SECS`
+/// names (seconds; `0` turns the timeout off), else [`IDLE_IN_TRANSACTION_TIMEOUT`].
+pub fn idle_in_transaction_sql(env: Option<&str>) -> String {
+    let millis = env
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(IDLE_IN_TRANSACTION_TIMEOUT.as_millis() as u64);
+    format!("SET idle_in_transaction_session_timeout = {millis}")
+}
+
+fn idle_in_transaction_from_env() -> String {
+    idle_in_transaction_sql(
+        std::env::var("UTOPIA_DB_IDLE_IN_TRANSACTION_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// A quarter of the main pool, never fewer than 2.
 pub fn interactive_pool_size(main_max_connections: u32) -> u32 {
     (main_max_connections / 4).max(2)
@@ -39,11 +66,14 @@ pub async fn connect_interactive(
     statement_timeout: Duration,
 ) -> anyhow::Result<PgPool> {
     let set_timeout = format!("SET statement_timeout = {}", statement_timeout.as_millis());
+    let set_idle = idle_in_transaction_from_env();
     let pool = pool_options(max_connections)
         .after_connect(move |connection, _meta| {
             let set_timeout = set_timeout.clone();
+            let set_idle = set_idle.clone();
             Box::pin(async move {
                 sqlx::query(&set_timeout).execute(&mut *connection).await?;
+                sqlx::query(&set_idle).execute(&mut *connection).await?;
                 sqlx::query("SET jit = off")
                     .execute(&mut *connection)
                     .await?;
@@ -57,7 +87,18 @@ pub async fn connect_interactive(
 
 pub async fn connect(database_url: &str, max_connections: Option<u32>) -> anyhow::Result<PgPool> {
     let max = max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS).max(2);
-    let pool = pool_options(max).connect(database_url).await?;
+    let set_idle = idle_in_transaction_from_env();
+    tracing::info!(statement = %set_idle, "a connection idle inside a transaction is ended after this long");
+    let pool = pool_options(max)
+        .after_connect(move |connection, _meta| {
+            let set_idle = set_idle.clone();
+            Box::pin(async move {
+                sqlx::query(&set_idle).execute(&mut *connection).await?;
+                Ok(())
+            })
+        })
+        .connect(database_url)
+        .await?;
     tracing::info!(
         max_connections = max,
         "database connection pool established"
@@ -73,3 +114,7 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
 #[cfg(test)]
 #[path = "db_interactive_tests.rs"]
 mod interactive_tests;
+
+#[cfg(test)]
+#[path = "db_idle_tests.rs"]
+mod idle_tests;

@@ -110,3 +110,13 @@ spec:
             matchLabels: { kubernetes.io/metadata.name: {{ .Values.network.cnpgOperatorNamespace }} }
           podSelector:
             matchLabels: { app.kubernetes.io/name: cloudnative-pg }
+    {{- if .Values.alerts.enabled }}
+    # Prometheus reads the database's metrics on the exporter port (RC-060)
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ .Values.network.prometheusNamespace }} }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: prometheus }
+      ports:
+        - { protocol: TCP, port: 9187 }
+    {{- end }}

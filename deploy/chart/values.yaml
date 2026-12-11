@@ -161,6 +161,8 @@ alerts:
 network:
   ingressControllerNamespace: traefik
   cnpgOperatorNamespace: cnpg-system
+  # Where Prometheus runs, so it may read the database's metrics when alerts are on
+  prometheusNamespace: monitoring
   # This cluster's Service range, fenced off from the app's egress with the
   # private ranges, so an endpoint typed into the admin page stays outside.
   clusterServicesCidr: 10.0.0.0/8
