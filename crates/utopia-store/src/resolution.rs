@@ -2344,6 +2344,8 @@ pub async fn merge_entities(
     .await?;
     let mut dup_ids = Vec::new();
     let mut dup_survivors = Vec::new();
+    let mut copied_edge_members: Vec<i64> = Vec::new();
+    let mut moved_edge_members = serde_json::json!([]);
     let (mut copied_to, mut copied_chunks) = (Vec::new(), Vec::new());
     for (ids,) in dups {
         // First attach the sources to the surviving row, otherwise the next materialization could void it; then rebuild from the original text, dropping a person's correction.
@@ -2382,21 +2384,30 @@ pub async fn merge_entities(
     if !dup_ids.is_empty() {
         // RC-055: an edge set's member row is what keeps its edge listed, so it follows the fact that survives.
         // Identical rows already on the survivor win; the unique index makes the copy skip them.
-        sqlx::query(
+        copied_edge_members = sqlx::query_scalar(
             "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines)
              SELECT m.source_id, m.set_key, pair.survivor, m.subject_lines, m.object_lines
                FROM unnest($1::uuid[], $2::uuid[]) AS pair(duplicate, survivor)
                JOIN edge_set_members m ON m.fact_id = pair.duplicate
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO NOTHING
+             RETURNING id",
         )
         .bind(&dup_ids)
         .bind(&dup_survivors)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM edge_set_members WHERE fact_id = ANY($1)")
-            .bind(&dup_ids)
-            .execute(&mut *tx)
-            .await?;
+        // Ranges travel as text: the revert casts them back to int4range.
+        moved_edge_members = sqlx::query_scalar(
+            "WITH gone AS (DELETE FROM edge_set_members WHERE fact_id = ANY($1) RETURNING *)
+             SELECT coalesce(jsonb_agg(jsonb_build_object(
+                        'source_id', source_id, 'set_key', set_key, 'fact_id', fact_id,
+                        'subject_lines', subject_lines::text, 'object_lines', object_lines::text)),
+                    '[]'::jsonb)
+               FROM gone",
+        )
+        .bind(&dup_ids)
+        .fetch_one(&mut *tx)
+        .await?;
         sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = ANY($1)")
             .bind(&dup_ids)
             .execute(&mut *tx)
@@ -2509,8 +2520,9 @@ pub async fn merge_entities(
         "INSERT INTO entity_merges (id, kb_id, source_id, target_id,
                 moved_subject_facts, moved_object_facts, invalidated_facts,
                 target_profile_before, target_profile_n_before, target_type_before,
-                merged_by, reason, copied_evidence_facts, copied_evidence_chunks)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                merged_by, reason, copied_evidence_facts, copied_evidence_chunks,
+                moved_edge_members, copied_edge_members)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(merge_id)
     .bind(kb_id)
@@ -2526,6 +2538,8 @@ pub async fn merge_entities(
     .bind(reason)
     .bind(&copied_to)
     .bind(&copied_chunks)
+    .bind(&moved_edge_members)
+    .bind(&copied_edge_members)
     .execute(&mut *tx)
     .await?;
 
@@ -2587,6 +2601,8 @@ struct MergeRow {
     invalidated_facts: Vec<Uuid>,
     copied_evidence_facts: Vec<Uuid>,
     copied_evidence_chunks: Vec<Uuid>,
+    moved_edge_members: serde_json::Value,
+    copied_edge_members: Vec<i64>,
     target_profile_before: Option<Vector>,
     target_profile_n_before: i32,
     target_type_before: Option<Uuid>,
@@ -2630,6 +2646,7 @@ pub async fn revert_merge(pool: &PgPool, kb_id: Uuid, merge_id: Uuid) -> AppResu
     let m: MergeRow = sqlx::query_as(
         "SELECT source_id, target_id, moved_subject_facts, moved_object_facts,
                 invalidated_facts, copied_evidence_facts, copied_evidence_chunks,
+                moved_edge_members, copied_edge_members,
                 target_profile_before, target_profile_n_before, target_type_before, reverted_at
          FROM entity_merges WHERE id = $1 AND kb_id = $2",
     )
@@ -2729,6 +2746,20 @@ pub async fn revert_merge(pool: &PgPool, kb_id: Uuid, merge_id: Uuid) -> AppResu
         .bind(&m.invalidated_facts)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM edge_set_members WHERE id = ANY($1)")
+        .bind(&m.copied_edge_members)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines)
+         SELECT source_id, set_key, fact_id, subject_lines::int4range, object_lines::int4range
+           FROM jsonb_to_recordset($1) AS row(source_id uuid, set_key text, fact_id uuid,
+                                              subject_lines text, object_lines text)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&m.moved_edge_members)
+    .execute(&mut *tx)
+    .await?;
     crate::temporal::tidy_timelines_tx(&mut tx, kb_id, &timelines).await?;
 
     let source = entity_full(pool, kb_id, m.source_id).await?;

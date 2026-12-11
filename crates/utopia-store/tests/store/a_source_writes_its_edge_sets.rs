@@ -814,6 +814,64 @@ async fn a_merge_of_two_subjects_keeps_both_sets_edges_to_the_same_object() -> a
     .await
 }
 
+#[tokio::test]
+async fn undoing_a_merge_gives_each_set_its_own_edge_back() -> anyhow::Result<()> {
+    in_base(|base| async move {
+        let mut from_x = covers("o/r:x.ts", "o/r:z.ts", Some([3, 4]));
+        from_x.subject_lines = Some([1, 2]);
+        let mut from_y = covers("o/r:y.ts", "o/r:z.ts", Some([7, 8]));
+        from_y.subject_lines = Some([5, 6]);
+        base.write("a", "r", &[from_x]).await?;
+        base.write("b", "r", &[from_y]).await?;
+        let entity = |name: &'static str| {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = $2",
+            )
+            .bind(base.kb)
+            .bind(name)
+            .fetch_one(&base.pool)
+        };
+        let (x, y) = (entity("o/r:x.ts").await?, entity("o/r:y.ts").await?);
+        let merge =
+            utopia_store::resolution::merge_entities(&base.pool, base.kb, y, x, None, "test")
+                .await?;
+
+        utopia_store::resolution::revert_merge(&base.pool, base.kb, merge).await?;
+
+        let page =
+            edge_sets::read_by_name(&base.pool, base.kb, base.source.id, "o/r:z.ts", None, 1000)
+                .await?;
+        let seen: Vec<_> = page
+            .edges
+            .iter()
+            .map(|edge| {
+                (
+                    edge.set.as_str(),
+                    edge.subject.id,
+                    edge.subject_lines,
+                    edge.object_lines,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("a", x, Some([1, 2]), Some([3, 4])),
+                ("b", y, Some([5, 6]), Some([7, 8])),
+            ]
+        );
+        let held_facts: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT fact_id) FROM edge_set_members WHERE source_id = $1",
+        )
+        .bind(base.source.id)
+        .fetch_one(&base.pool)
+        .await?;
+        assert_eq!(held_facts, 2);
+        Ok(())
+    })
+    .await
+}
+
 /// The measurement RC-055 names: one set of 2,000 edges whose names the base already holds.
 #[tokio::test]
 async fn a_set_of_two_thousand_edges_with_known_names_is_one_short_write() -> anyhow::Result<()> {
