@@ -224,6 +224,11 @@ impl Rig {
             .await?;
         Ok(())
     }
+    /// Cleanup after a test that put `BIND_AT_ONCE_LIMIT` statements in the base (see `lifecycle_tests`)
+    async fn cleanup_large(self) -> anyhow::Result<()> {
+        self.clear_jobs().await?;
+        super::lifecycle_tests::delete_large_organization(self.org).await
+    }
 }
 
 #[tokio::test]
@@ -692,6 +697,7 @@ async fn a_signature_the_ontology_cannot_bind_is_not_undecided() -> anyhow::Resu
 /// (RC-054): such a signature gets no row from it, and the aligner records it for a person.
 #[tokio::test]
 async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyhow::Result<()> {
+    let _one_at_a_time = super::lifecycle_tests::LARGE_BASE.lock().await;
     let Some(rig) = Rig::new().await? else {
         return Ok(());
     };
@@ -744,6 +750,6 @@ async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyh
         anyhow::Ok(())
     }
     .await;
-    rig.cleanup().await?;
+    rig.cleanup_large().await?;
     run
 }
