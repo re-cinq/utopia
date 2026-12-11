@@ -142,7 +142,7 @@ async fn a_kept_lane_claim_passes_over_reattest_while_the_share_is_full() -> any
         let Some(pool) = isolated_queue(&rows).await? else {
             return Ok(());
         };
-        let claimed = claim_regular(&pool, 8, &running, true).await?.map(|c| {
+        let claimed = claim_regular(&pool, 8, &running, 0, true).await?.map(|c| {
             c.job.payload["label"]
                 .as_str()
                 .unwrap_or_default()
@@ -888,7 +888,7 @@ async fn a_regular_claim_takes_the_kept_lane_first() -> anyhow::Result<()> {
     let mut labels = Vec::new();
     // eight slots, lane 0 running six: lane 1, then lane 2 (lane 1 runs its one), then lane 2 again with lane 1 empty, then lane 0
     for running in [[6, 0, 0], [6, 1, 0], [6, 0, 0], [6, 0, 1]] {
-        let claimed = claim_regular(&pool, 8, &running, false)
+        let claimed = claim_regular(&pool, 8, &running, 0, false)
             .await?
             .map(|c| c.job.id);
         labels.push(match claimed {
@@ -902,5 +902,118 @@ async fn a_regular_claim_takes_the_kept_lane_first() -> anyhow::Result<()> {
         });
     }
     assert_eq!(labels, ["time", "model 1", "model 2", "intake 1"]);
+    Ok(())
+}
+
+/// RC-059: of the slots kept for lane 2, long tasks hold all but one; the last takes only quick tasks. With one kept slot nothing is split
+#[test]
+fn the_last_slot_kept_for_lane_two_is_for_quick_tasks() {
+    use super::lane_two_claim;
+    // five kept: four long tasks run, the fifth slot is for quick ones
+    assert_eq!(lane_two_claim(5, 4, 0), ClaimFrom::Quick);
+    assert_eq!(lane_two_claim(5, 5, 1), ClaimFrom::Quick);
+    // three long tasks: a fourth may still come
+    assert_eq!(lane_two_claim(5, 3, 0), ClaimFrom::Lane(2));
+    // four run, one of them quick: three long, the claim is open again
+    assert_eq!(lane_two_claim(5, 4, 1), ClaimFrom::Lane(2));
+    assert_eq!(lane_two_claim(2, 1, 0), ClaimFrom::Quick);
+    // one kept slot (8 to 15 slots): model work keeps it, as in RC-030
+    assert_eq!(lane_two_claim(1, 0, 0), ClaimFrom::Lane(2));
+    assert_eq!(lane_two_claim(0, 0, 0), ClaimFrom::Lane(2));
+}
+
+/// RC-059: while a lane-0 delivery fills the worker and long model work holds all but one slot kept for lane 2, the last kept slot takes a
+/// quick task queued after the model work; with no quick task due it is not given to model work but goes to lane 0, as a kept slot with nothing due does
+#[tokio::test]
+async fn the_last_kept_slot_of_lane_two_takes_a_quick_task_before_earlier_model_work(
+) -> anyhow::Result<()> {
+    let label = |c: Option<super::Claimed>| {
+        c.map(|c| {
+            c.job.payload["label"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    };
+    // 40 slots keep 5 for lane 2; 30 run in lane 0, none in lane 1, 4 long ones in lane 2
+    let rows = [
+        ("model", "govern", "-2 hours"),
+        ("intake", "process_document", "-1 hour"),
+        ("cleanup", "cleanup_missing", "-30 minutes"),
+        ("reattest", "reattest_facts", "-10 minutes"),
+    ];
+    let Some(pool) = isolated_queue(&rows).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 4], 0, false).await?).as_deref(),
+        Some("cleanup")
+    );
+    // the share of reattest is full: the quick claim still takes what it may
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 4], 0, true).await?).as_deref(),
+        Some("intake"),
+        "only reattest is left among the quick tasks, and its share is full"
+    );
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 4], 0, false).await?).as_deref(),
+        Some("reattest")
+    );
+    // no quick task due: the slot does not go to model work, it goes to lane 0 (nothing left there now either: in priority order)
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 4], 0, false).await?).as_deref(),
+        Some("model"),
+        "with lane 0 empty the plain priority order takes the model work"
+    );
+
+    // lane 2 already holds five long ones it took before the delivery came: the next free slot still goes to a quick task
+    let Some(pool) = isolated_queue(&rows).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 5], 0, false).await?).as_deref(),
+        Some("cleanup")
+    );
+    // once a quick task runs, the delivery comes first again
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 5], 1, false).await?).as_deref(),
+        Some("intake")
+    );
+
+    // lane 1 is short too (16 slots keep two each; memory allows one more task): its kept slot comes before the quick one
+    let Some(pool) = isolated_queue(&[
+        ("cleanup", "cleanup_missing", "-30 minutes"),
+        ("time", "resolve_time", "-10 minutes"),
+        ("intake", "process_document", "-1 hour"),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 16, &[1, 0, 1], 0, false).await?).as_deref(),
+        Some("time")
+    );
+    assert_eq!(
+        label(claim_regular(&pool, 16, &[1, 1, 1], 0, false).await?).as_deref(),
+        Some("cleanup")
+    );
+
+    // three long ones run: the fourth kept slot takes the earlier model work, as before
+    let Some(pool) = isolated_queue(&rows).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 3], 0, false).await?).as_deref(),
+        Some("model")
+    );
+    // four run but one is quick: three long, so model work may take the slot
+    let Some(pool) = isolated_queue(&rows).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 40, &[30, 0, 4], 1, false).await?).as_deref(),
+        Some("model")
+    );
     Ok(())
 }
