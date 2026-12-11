@@ -24,5 +24,8 @@ On the internal cluster on 2026-12-09 a cleanup of missing documents was deletin
 
 - A push waits on a deletion for the invalidation only, no longer for the narrowing.
 - A cleanup's or a push restore's recompute now takes two worker passes, the narrowing and then the recompute, so a fact can carry the date of evidence just deleted for one pass longer than under RC-010.
-- `narrow_reattest` is claimed in lane 2 with `reattest_facts`, but the limit of four recomputes at a time (RC-040) does not count it.
+- `narrow_reattest` is claimed in lane 2 with `reattest_facts`, and counts toward the same limit of four at a time (RC-040): a cleanup queues one narrowing per deleted document, and without the limit they could fill every regular slot while they wait on one another's timelines. ([validated by reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots](crates/utopia-store/tests/reattest_runs_a_few_at_a_time.rs#L13))
+- A push still waits on a narrowing when a second delete of the same source invalidates a fact the narrowing holds `FOR SHARE`: that delete holds the source row while it waits. It waited the same way before, for the whole narrowing inside the delete; now only when two deleted documents share a fact.
+- An image rolled back to a release before this one does not know `narrow_reattest`: the tasks still queued then fail after their attempts and their recompute is lost. Let the queue drain of `narrow_reattest` before such a rollback.
+- `delete` and `restore` may narrow twice when a worker claims the task between the commit and the caller's own narrowing. The recompute only writes values that differ, so this costs time, not correctness.
 - The waiting `reattest_facts` task a narrowing leaves its facts to (RC-027) is held until the narrowing's commit, where it was held until the push's. The test that held a push open to prove no worker claims it in between is removed; the narrowing has no step a test can hold open.

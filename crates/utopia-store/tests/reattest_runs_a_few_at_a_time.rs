@@ -1,5 +1,5 @@
 //! RC-040: a worker runs at most `REATTEST_AT_ONCE` `reattest_facts` tasks at the same time; other work still takes the free slots, and
-//! when one of them ends, whether it succeeds or fails, the next one starts.
+//! when one of them ends, whether it succeeds or fails, the next one starts. RC-050: a `narrow_reattest` task counts toward the same limit.
 //!
 //! Starts the real `run_worker`, which claims any queued task in the database, so it is its own binary (see
 //! `tests/store/main.rs`). The handler only accepts tasks carrying this test's marker; others' tasks all error out, so it does no one else's work.
@@ -33,8 +33,10 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
         .bind(count)
         .execute(&pool)
     };
-    // the reattest tasks are due first and are more than the cap; two other lane-2 tasks are due after them
-    queue("reattest_facts", 10, 101).await?;
+    // narrowings are due first, then reattest tasks, together more than the cap; two other lane-2 tasks are due after them. With the
+    // narrowings first, the cap is full of them, so a reattest task claimed beside them would show that they did not count
+    queue("narrow_reattest", 5, 102).await?;
+    queue("reattest_facts", 5, 101).await?;
     queue("align_phrases", 2, 100).await?;
 
     let (started, mut claimed) = tokio::sync::mpsc::unbounded_channel();
@@ -58,7 +60,7 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
                     "not this test's job"
                 );
                 started.send(job.kind.clone())?;
-                if job.kind == "reattest_facts" {
+                if job.kind == "reattest_facts" || job.kind == "narrow_reattest" {
                     gate.acquire().await?.forget();
                     anyhow::ensure!(
                         ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
@@ -78,19 +80,20 @@ async fn reattest_runs_a_few_at_a_time_and_other_work_takes_the_free_slots() -> 
             |kinds: &[String], kind: &str| kinds.iter().filter(|k| k.as_str() == kind).count();
         anyhow::ensure!(
             (
+                count(&first, "narrow_reattest"),
                 count(&first, "reattest_facts"),
                 count(&first, "align_phrases")
-            ) == (jobs::REATTEST_AT_ONCE, 2),
+            ) == (jobs::REATTEST_AT_ONCE, 0, 2),
             "claimed at first: {first:?}"
         );
-        // one reattest task ends: exactly one more starts in its place
+        // one narrowing ends: exactly one more starts in its place, the last narrowing
         release.add_permits(1);
         let next = take(&mut claimed).await;
         anyhow::ensure!(
-            next == ["reattest_facts"],
+            next == ["narrow_reattest"],
             "claimed after one ended: {next:?}"
         );
-        // one fails: its place is free too (the failed task waits for its retry, so it is not the one claimed)
+        // one fails: its place is free too (the failed task waits for its retry, so it is not the one claimed), and a reattest task takes it
         release.add_permits(1);
         let after_failure = take(&mut claimed).await;
         anyhow::ensure!(
