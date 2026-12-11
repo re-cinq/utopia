@@ -39,10 +39,18 @@ const WHOLE_LIST_LIMIT: usize = 60;
 /// One vote: which key this category word picked (None = no class matches).
 type Vote = Option<String>;
 
+/// Candidate classes per category word, and whether retrieval failed this round (the candidates are then the fallback).
+struct Candidates {
+    ids: Vec<Vec<Uuid>>,
+    retrieval_failed: bool,
+}
+
 /// Find candidate classes for a batch of category words: retrieve by embedding if available, otherwise the whole table (when there are few classes). Returns each signature's candidate id list.
 ///
 /// On a retrieval error, fall back to the whole table, same as for phrases: candidates are part of the judgment's fingerprint, and a word judged in an errored round
-/// has a mismatched fingerprint once recovered, so it is asked again next round. Without the fallback, while the embedding endpoint stayed broken, newly arrived words would never get a class
+/// has a mismatched fingerprint once recovered, so it is asked again next round. Without the fallback, while the embedding endpoint stayed broken, newly arrived words would never get a class.
+/// The fallback is reported (`retrieval_failed`), so the round judges only words that have no decision yet (RC-057): the fallback's candidates differ from the retrieved ones, and
+/// judging every decided word against them made one failed search re-judge a whole base twice (8,800 words, three and a half hours each, on 2026-12-11).
 ///
 /// The exception is an exhausted balance: do not fall back to the whole table; return this error as-is, so the round fails once and raises an alert, rather than continuing to ask and queue.
 async fn candidates_for(
@@ -50,11 +58,12 @@ async fn candidates_for(
     kb_id: Uuid,
     sigs: &[&KindWordSignature],
     classes: &[EntityType],
-) -> anyhow::Result<Vec<Vec<Uuid>>> {
+) -> anyhow::Result<Candidates> {
     let queries: Vec<String> = sigs
         .iter()
         .map(|s| format!("{}: {}", s.kind_word, s.examples.join(", ")))
         .collect();
+    let mut retrieval_failed = false;
     let nearest = match ontology_index::nearest_for_each(
         state,
         kb_id,
@@ -67,7 +76,8 @@ async fn candidates_for(
         Ok(nearest) => nearest,
         Err(e) if utopia_llm::out_of_credit(&e).is_some() => return Err(e),
         Err(e) => {
-            tracing::warn!(%kb_id, error = %e, "category word alignment candidate class search failed, falling back to the full table");
+            tracing::warn!(%kb_id, error = %e, kind_words = sigs.len(), "category word alignment candidate class search failed, falling back to the full table for words without a decision");
+            retrieval_failed = true;
             Vec::new()
         }
     };
@@ -85,7 +95,10 @@ async fn candidates_for(
             out.push(Vec::new());
         }
     }
-    Ok(out)
+    Ok(Candidates {
+        ids: out,
+        retrieval_failed,
+    })
 }
 
 /// Whether two votes agree: both pick the same key, or both say none.
@@ -199,25 +212,36 @@ async fn align_types_locked(
     // Candidates and fingerprints each live category word is shown to the model right now. Retrieval runs once per round: at the start it decides whom to judge,
     // and at the end the same candidates are used to recompute the fingerprint against freshly read classes, to see whether anything expired while it was running
     let all: Vec<&KindWordSignature> = sigs.iter().collect();
+    let Candidates {
+        ids,
+        retrieval_failed,
+    } = candidates_for(state, kb_id, &all, &classes).await?;
     let considered: HashMap<String, (Vec<Uuid>, String)> = sigs
         .iter()
-        .zip(candidates_for(state, kb_id, &all, &classes).await?)
+        .zip(ids)
         .map(|(s, c)| {
             let basis = snapshot.basis(&c);
             (s.kind_word.clone(), (c, basis))
         })
         .collect();
-    // Expired = the stored fingerprint differs from the current one (rows with no fingerprint were decided before this column existed; each is judged again). Human decisions are not re-judged
+    // Expired = the stored fingerprint differs from the current one (rows with no fingerprint were decided before this column existed; each is judged again). Human decisions are not re-judged.
+    // While retrieval fails, a decided word is not judged at all: its stored fingerprint names the retrieved candidates, the fallback's never match it, and the classes it was
+    // judged against are not known to have changed (RC-057). A word decided in such a round carries the fallback's fingerprint, so once retrieval works again only that word mismatches
     let todo: Vec<&KindWordSignature> = sigs
         .iter()
         .filter(|s| match existing.get(&s.kind_word) {
             None => true,
+            Some(_) if retrieval_failed => false,
             Some(b) => {
                 b.decided_by != "person"
                     && b.basis.as_deref() != Some(considered[&s.kind_word].1.as_str())
             }
         })
         .collect();
+    if retrieval_failed {
+        let kept = sigs.len() - todo.len();
+        tracing::warn!(%kb_id, judged = todo.len(), kept, "category word alignment: candidate search failed, only words without a decision are judged this round");
+    }
     let attempted: HashSet<String> = todo.iter().map(|s| s.kind_word.clone()).collect();
     // Written in this round, or already decided by a person and not overwritten by the agent. Asked but not concluded does not count; see the wrap-up
     let mut settled: HashSet<String> = HashSet::new();
@@ -445,9 +469,12 @@ async fn align_types_locked(
             .iter()
             .any(|s| match decided.get(&s.kind_word) {
                 None => !attempted.contains(&s.kind_word),
+                // A round whose retrieval failed checks only the words it decided: the others were left out on purpose, and comparing them with the
+                // fallback's candidates would find every one expired and queue the whole base again at once (RC-057)
                 Some(b) => {
                     b.decided_by != "person"
-                        && (settled.contains(&s.kind_word) || !attempted.contains(&s.kind_word))
+                        && (settled.contains(&s.kind_word)
+                            || (!retrieval_failed && !attempted.contains(&s.kind_word)))
                         && considered.get(&s.kind_word).is_some_and(|(candidates, _)| {
                             b.basis.as_deref() != Some(now.basis(candidates).as_str())
                         })
