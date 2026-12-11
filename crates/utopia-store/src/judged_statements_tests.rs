@@ -456,9 +456,6 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
         .bind(DOCUMENTS)
         .execute(&base.pool)
         .await?;
-        sqlx::query("ANALYZE sources, documents, chunks, facts, relation_types")
-            .execute(&base.pool)
-            .await?;
         // The first `documents` typed rows each get the evidence of one document, all in one statement, as the copy
         // writes them; `with_open` adds one piece of evidence for an open statement from the first document. Returns
         // the trigger's time in milliseconds and the marks written, and rolls back
@@ -467,6 +464,11 @@ async fn evidence_from_many_documents_on_typed_rows_costs_the_trigger_no_more_pe
             let kb = base.kb;
             async move {
                 let mut tx = pool.begin().await?;
+                // Inside the transaction, so the statistics go with the rollback: the plan tests beside this one read the same
+                // tables, and statistics left on them changed their plans (three of them failed in CI by turns)
+                sqlx::query("ANALYZE sources, documents, chunks, facts, relation_types")
+                    .execute(&mut *tx)
+                    .await?;
                 let plan: serde_json::Value = sqlx::query_scalar(
                     "EXPLAIN (ANALYZE, FORMAT JSON)
                      INSERT INTO fact_evidence(fact_id,chunk_id,document_id)
