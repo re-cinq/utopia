@@ -323,25 +323,11 @@ impl Fx {
             .await?;
         self.close()
     }
-    /// Cleanup after a test that put `BIND_AT_ONCE_LIMIT` statements in the base. Deleting them runs the cascade of
-    /// `facts_from_statement_same_kb` once per statement. The test database has no statistics on facts, so the plan
-    /// of that cascade is a guess, and a bitmap plan over the knowledge base reads the whole base on each of the
-    /// 100,000 calls: minutes instead of a second. The delete runs on its own connection, whose cascade plans are
-    /// made with bitmap scans off, so they use `facts_from_statement_idx` as production does. Nothing persists.
+    /// Cleanup after a test that put `BIND_AT_ONCE_LIMIT` statements in the base: see [`delete_large_organization`]
     async fn cleanup_large(self) -> anyhow::Result<()> {
-        use sqlx::Connection as _;
         self.server.abort();
         self.clear_jobs().await?;
-        let url = utopia_store::test_db::url().context("the test database went away")?;
-        let mut conn = sqlx::PgConnection::connect(&url).await?;
-        sqlx::query("SET enable_bitmapscan = off")
-            .execute(&mut conn)
-            .await?;
-        sqlx::query("DELETE FROM organizations WHERE id=$1")
-            .bind(self.org)
-            .execute(&mut conn)
-            .await?;
-        conn.close().await?;
+        delete_large_organization(self.org).await?;
         self.close()
     }
     fn close(self) -> anyhow::Result<()> {
@@ -351,9 +337,29 @@ impl Fx {
     }
 }
 
-/// The two tests that put `BIND_AT_ONCE_LIMIT` statements in the base run one after the other: together they double
-/// the base the planner guesses over, and each slows the other's insert and cleanup.
-static LARGE_BASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The tests that put `BIND_AT_ONCE_LIMIT` statements in a base (two here, one in `declared_tests`) run one after
+/// the other: together they multiply the base the planner guesses over, and each slows the others' insert and cleanup.
+pub(super) static LARGE_BASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Deletes an organization whose base holds `BIND_AT_ONCE_LIMIT` statements. Each deleted statement runs the cascade
+/// of `facts_from_statement_same_kb`. The test database has no statistics on facts, so the plan of that cascade is a
+/// guess, and a bitmap plan over the knowledge base reads the whole base on each of the 100,000 calls: minutes instead
+/// of a second. The delete runs on its own connection, whose cascade plans are made with bitmap scans off, so they use
+/// `facts_from_statement_idx` as production does. Nothing persists.
+pub(super) async fn delete_large_organization(org: Uuid) -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    let url = utopia_store::test_db::url().context("the test database went away")?;
+    let mut conn = sqlx::PgConnection::connect(&url).await?;
+    sqlx::query("SET enable_bitmapscan = off")
+        .execute(&mut conn)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id=$1")
+        .bind(org)
+        .execute(&mut conn)
+        .await?;
+    conn.close().await?;
+    Ok(())
+}
 
 fn vote(key: Option<&str>, dir: Option<&str>) -> Value {
     marked(key, dir, key.map(|_| "none"))
