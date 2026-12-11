@@ -980,6 +980,25 @@ async fn the_last_kept_slot_of_lane_two_takes_a_quick_task_before_earlier_model_
         Some("intake")
     );
 
+    // lane 1 is short too (16 slots keep two each; memory allows one more task): its kept slot comes before the quick one
+    let Some(pool) = isolated_queue(&[
+        ("cleanup", "cleanup_missing", "-30 minutes"),
+        ("time", "resolve_time", "-10 minutes"),
+        ("intake", "process_document", "-1 hour"),
+    ])
+    .await?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        label(claim_regular(&pool, 16, &[1, 0, 1], 0, false).await?).as_deref(),
+        Some("time")
+    );
+    assert_eq!(
+        label(claim_regular(&pool, 16, &[1, 1, 1], 0, false).await?).as_deref(),
+        Some("cleanup")
+    );
+
     // three long ones run: the fourth kept slot takes the earlier model work, as before
     let Some(pool) = isolated_queue(&rows).await? else {
         return Ok(());

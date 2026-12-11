@@ -35,7 +35,8 @@ RC-030, so a lane-0 delivery takes it.
 **A quick task does not wait for model work that lane 2 already runs beyond its kept slots.** Lane 2 can hold more
 than it keeps: tasks it took in priority order before a delivery came. While lane 0 runs something, no quick task
 runs and long tasks hold at least all but one of the kept slots, a regular claim tries quick tasks first, so the next
-free slot goes to one instead of to the delivery.
+free slot goes to one instead of to the delivery. Lane 1's kept slot still comes first: when lane 1 runs fewer
+tasks than it keeps, a due lane-1 task is claimed before the quick one, so the quick slot never takes lane 1's place.
 ([validated by the_last_kept_slot_of_lane_two_takes_a_quick_task_before_earlier_model_work](crates/utopia-store/src/jobs_claim_tests.rs#L928))
 
 **The quick claim reads only quick tasks.** It takes the earliest due task of each quick kind through

@@ -850,6 +850,12 @@ async fn claim_regular(
 ) -> AppResult<Option<Claimed>> {
     let kept = kept_for_later_lanes(cap);
     if quick_owed(kept, running, quick) {
+        // lane 1's kept slot first, as RC-030 keeps it: the quick slot takes its place ahead of lane 0, not ahead of lane 1
+        if running[1] < kept {
+            if let Some(claimed) = claim_one(pool, ClaimFrom::Lane(1), reattest_full).await? {
+                return Ok(Some(claimed));
+            }
+        }
         if let Some(claimed) = claim_one(pool, ClaimFrom::Quick, reattest_full).await? {
             return Ok(Some(claimed));
         }
