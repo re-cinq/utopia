@@ -2343,6 +2343,7 @@ pub async fn merge_entities(
     .fetch_all(&mut *tx)
     .await?;
     let mut dup_ids = Vec::new();
+    let mut dup_survivors = Vec::new();
     let (mut copied_to, mut copied_chunks) = (Vec::new(), Vec::new());
     for (ids,) in dups {
         // First attach the sources to the surviving row, otherwise the next materialization could void it; then rebuild from the original text, dropping a person's correction.
@@ -2376,8 +2377,26 @@ pub async fn merge_entities(
         copied_to.extend(std::iter::repeat_n(ids[0], copied.len()));
         copied_chunks.extend(copied);
         dup_ids.extend_from_slice(&ids[1..]);
+        dup_survivors.extend(std::iter::repeat_n(ids[0], ids.len() - 1));
     }
     if !dup_ids.is_empty() {
+        // RC-055: an edge set's member row is what keeps its edge listed, so it follows the fact that survives.
+        // Identical rows already on the survivor win; the unique index makes the copy skip them.
+        sqlx::query(
+            "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines)
+             SELECT m.source_id, m.set_key, pair.survivor, m.subject_lines, m.object_lines
+               FROM unnest($1::uuid[], $2::uuid[]) AS pair(duplicate, survivor)
+               JOIN edge_set_members m ON m.fact_id = pair.duplicate
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&dup_ids)
+        .bind(&dup_survivors)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM edge_set_members WHERE fact_id = ANY($1)")
+            .bind(&dup_ids)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE facts SET invalidated_at = now() WHERE id = ANY($1)")
             .bind(&dup_ids)
             .execute(&mut *tx)
