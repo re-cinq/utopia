@@ -182,7 +182,7 @@ jobs:
         run: |
           resources=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
             --show-only templates/deployment.yaml | grep -A6 '^          resources:')
-          expected=$'          resources:\n            limits:\n              cpu: "2"\n              memory: 8Gi\n            requests:\n              cpu: 1250m\n              memory: 8Gi'
+          expected=$'          resources:\n            limits:\n              cpu: "4"\n              memory: 8Gi\n            requests:\n              cpu: 1250m\n              memory: 8Gi'
           [ "$resources" = "$expected" ] || { echo "$resources"; exit 1; }
       - name: Health probes wait 5 s and liveness allows 6 misses
         run: |

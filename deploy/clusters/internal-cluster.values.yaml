@@ -41,9 +41,12 @@ podDisruptionBudget:
 # request is 4Gi"). The request now equals the limit: the scheduler places it on a node with 8 GiB free,
 # and the node never evicts it for memory below its limit.
 # Autopilot needs at least 1 vCPU per 6.5 GiB, so the CPU request rises with it.
+# On 2026-12-11 a delivery queued up to 27,000 statement extractions an hour and the pod finished about 15,000.
+# It used 1.86 of its 2 CPU and was throttled in 48% of its periods, while the database used 4.5 of 8 CPU
+# and the node 2.3 of 7.9. The limit of 4 lets the pod use that spare capacity; the request stays.
 resources:
   requests: { cpu: 1250m, memory: 8Gi }
-  limits: { cpu: "2", memory: 8Gi }
+  limits: { cpu: "4", memory: 8Gi }
 
 # A superseded chunk keeps its vector for a week (RC-007). Unset, nothing is cleared.
 env:
