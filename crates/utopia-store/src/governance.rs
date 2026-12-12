@@ -705,6 +705,24 @@ pub async fn cluster_of(
     assemble_reviews(pool, kb_id, rows).await
 }
 
+/// The reason on a review the governor kept without asking the model: one side holds an identity name (RC-066).
+pub const KEPT_IDENTITY_NAME: &str = "identity_name";
+
+/// Of these entities, the ones that hold a live identity name (RC-065): one probe per entity.
+pub async fn identity_entities(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> AppResult<std::collections::HashSet<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
+        "SELECT e.id FROM entities e WHERE e.id = ANY($1) AND {}",
+        crate::name_vectors::holds_identity_name("e")
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 pub struct NewDecision<'a> {
     pub run_id: Uuid,
     pub target_id: Uuid,
