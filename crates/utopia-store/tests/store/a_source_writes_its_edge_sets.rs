@@ -1274,8 +1274,26 @@ async fn a_first_set_written_while_a_machine_binds_the_relation_waits_and_is_ref
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(!first.is_finished(), "the set waits for the binding's lock");
+        // Wait until Postgres shows the set write waiting on an advisory lock: only then is the binding's lock
+        // what decides, not a write that has not reached its check yet
+        let waiting = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                )
+                .fetch_one(&base.pool)
+                .await?;
+                if n > 0 {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            matches!(waiting, Ok(Ok(()))),
+            "the set waits for the binding's lock"
+        );
         tx.commit().await?;
 
         let refused = first.await?.expect_err("the set must be refused");
