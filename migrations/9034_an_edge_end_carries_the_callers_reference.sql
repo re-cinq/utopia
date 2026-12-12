@@ -14,7 +14,17 @@
 ALTER TABLE edge_set_members ADD COLUMN IF NOT EXISTS subject_ref TEXT;
 ALTER TABLE edge_set_members ADD COLUMN IF NOT EXISTS object_ref TEXT;
 
-DROP INDEX IF EXISTS edge_set_members_edge;
-CREATE UNIQUE INDEX IF NOT EXISTS edge_set_members_edge_ref
-    ON edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines, subject_ref, object_ref)
-    NULLS NOT DISTINCT;
+-- The index keeps the name 9029 gave it, and is rebuilt only while it lacks the references: 9029 run again
+-- (an upstream sync re-applies files by name) finds it under its name and leaves it as it is.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_indexes
+         WHERE schemaname = current_schema() AND indexname = 'edge_set_members_edge'
+           AND indexdef LIKE '%subject_ref%') THEN
+        DROP INDEX IF EXISTS edge_set_members_edge;
+        CREATE UNIQUE INDEX edge_set_members_edge
+            ON edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines, subject_ref, object_ref)
+            NULLS NOT DISTINCT;
+    END IF;
+END $$;
