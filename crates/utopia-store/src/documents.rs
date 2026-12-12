@@ -1547,7 +1547,14 @@ type CarryingPiece = (Uuid, Option<Uuid>, Option<Uuid>);
 /// earliest witness among a typed row's source statements. A fact is recomputed when:
 ///
 /// - the delete voided it or the restore revived it (`always`): its timeline changes with it;
-/// - its witness is empty;
+/// - its witness is empty, and it is a typed row, or an open statement with an evidence row here that carries a date. A
+///   witness is a minimum, so taking evidence away never fills an empty one, and giving evidence back fills it only with a date
+///   that evidence carries (RC-062): an open statement's empty witness that nothing here can fill stays as it is. Only open
+///   statements are left out. They sit on no uniqueness timeline, which a recompute also tidies, and a typed row's copied
+///   evidence keeps no section date, so its own evidence does not show what its statements can give it. Before, every fact
+///   with an empty witness was recomputed, an open statement over all its evidence, each time one of its documents was deleted
+///   or restored: on lore-security 93 % of the live open statements have none (the documents of `test-coverage` carry no
+///   date), the open step ran 19,852 times in two days, 32 hours in all, and wrote no row (2026-12-11);
 /// - one of its evidence rows here is dated no later than its witness, each row read by the earliest date it could stand for (its
 ///   section's, its version's, its document's): taking it away or giving it back can move the minimum;
 /// - it is a typed row following a statement recomputed above whose witness, or evidence here, is no later than the row's;
@@ -1585,7 +1592,7 @@ async fn witnesses_that_can_move_tx(
     .await?
     .into_iter()
     .collect();
-    let mut moving: Vec<Uuid> = sqlx::query_scalar(
+    let narrowed: Vec<(Uuid, bool)> = sqlx::query_as(
         "WITH here AS MATERIALIZED (
              SELECT fe.fact_id, LEAST(fe.attested_at, v.doc_time, d.doc_time) AS at
                FROM fact_evidence fe
@@ -1601,9 +1608,11 @@ async fn witnesses_that_can_move_tx(
              SELECT f.id, f.attested_from FROM facts f
               WHERE f.kb_id = $1 AND f.id = ANY($3)
                 AND (f.id = ANY($4)
-                     OR f.attested_from IS NULL
+                     OR (f.attested_from IS NULL AND f.layer <> 'open')
                      OR EXISTS (SELECT 1 FROM earliest h
-                                 WHERE h.fact_id = f.id AND h.at <= f.attested_from))
+                                 WHERE h.fact_id = f.id
+                                   AND (h.at <= f.attested_from
+                                        OR (f.attested_from IS NULL AND h.at IS NOT NULL))))
          ),
          sources AS MATERIALIZED (
              SELECT ts.fact_id, ts.statement_id FROM typed_fact_sources ts
@@ -1611,17 +1620,25 @@ async fn witnesses_that_can_move_tx(
              UNION
              SELECT i.fact_id, i.statement_id FROM implied_fact_sources i
               WHERE i.statement_id IN (SELECT id FROM own)
+         ),
+         moving AS MATERIALIZED (
+             SELECT id FROM own
+             UNION
+             SELECT t.id FROM sources src
+               JOIN own s ON s.id = src.statement_id
+               JOIN facts t ON t.id = src.fact_id
+              WHERE t.kb_id = $1 AND t.id = ANY($3)
+                AND (s.attested_from IS NULL
+                     OR s.attested_from <= t.attested_from
+                     OR EXISTS (SELECT 1 FROM earliest h
+                                 WHERE h.fact_id = s.id AND h.at <= t.attested_from))
          )
-         SELECT id FROM own
-         UNION
-         SELECT t.id FROM sources src
-           JOIN own s ON s.id = src.statement_id
-           JOIN facts t ON t.id = src.fact_id
-          WHERE t.kb_id = $1 AND t.id = ANY($3)
-            AND (s.attested_from IS NULL
-                 OR s.attested_from <= t.attested_from
-                 OR EXISTS (SELECT 1 FROM earliest h
-                             WHERE h.fact_id = s.id AND h.at <= t.attested_from))",
+         SELECT id, false FROM moving
+         UNION ALL
+         -- an open statement's empty witness that nothing here can fill stays empty
+         SELECT f.id, true FROM facts f
+          WHERE f.kb_id = $1 AND f.id = ANY($3) AND f.attested_from IS NULL AND f.layer = 'open'
+            AND NOT EXISTS (SELECT 1 FROM moving m WHERE m.id = f.id)",
     )
     .bind(kb_id)
     .bind(document_id)
@@ -1629,12 +1646,21 @@ async fn witnesses_that_can_move_tx(
     .bind(always)
     .fetch_all(&mut **tx)
     .await?;
+    let mut moving: Vec<Uuid> = Vec::new();
+    let mut empty: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for (id, stays_empty) in narrowed {
+        if stays_empty {
+            empty.insert(id);
+        } else {
+            moving.push(id);
+        }
+    }
     moving.extend_from_slice(always);
     moving.extend(cited.iter().filter(|id| !held.contains(id)));
     let already: std::collections::HashSet<Uuid> = moving.iter().copied().collect();
     let rest: Vec<Uuid> = cited
         .iter()
-        .filter(|id| !already.contains(id))
+        .filter(|id| !already.contains(id) && !empty.contains(id))
         .copied()
         .collect();
     if !rest.is_empty() {

@@ -6,6 +6,9 @@
 //! - After any delete or restore of any one document, recomputing every fact of the base moves nothing: the facts that were left out had nothing to move;
 //! - A fact is left out only while a live piece elsewhere carries its witness: a witness an earlier pass left too early, a row whose dated documents
 //!   are all gone, and a fact whose carrying document another transaction is changing right now are recomputed.
+//! - An open statement whose witness is empty is recomputed only when the document carries a date that could fill it (RC-062): deleting or
+//!   restoring an undated document leaves it out, and restoring a dated document fills it. A typed row with an empty witness is recomputed
+//!   as before.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
 
@@ -338,6 +341,230 @@ async fn a_witness_older_than_the_document_is_not_recomputed() -> anyhow::Result
         delete_left && restore_left,
         "recomputing everything afterwards moves nothing"
     );
+    Ok(())
+}
+
+/// RC-062: an empty witness is a minimum over no date. Taking an undated document away or giving it back cannot fill it, so the open
+/// statements that cite it are not recomputed; a document that carries a date still fills it when it comes back. The typed row with an
+/// empty witness is recomputed as before.
+#[tokio::test]
+async fn an_empty_witness_is_recomputed_only_when_the_document_can_fill_it() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, names) = world(&pool, "an-empty-witness-stays-empty-test").await?;
+    let [watch, market, _] = names;
+
+    let run = async {
+        let source = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'folder', 'mirror')",
+        )
+        .bind(source)
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+        // Three documents that carry no date, and one from May
+        let (undated, undated_chunk) = document(&pool, kb, None).await?;
+        let (_second, second_chunk) = document(&pool, kb, None).await?;
+        let (_third, third_chunk) = document(&pool, kb, None).await?;
+        let (dated, dated_chunk) = document(&pool, kb, Some(day(2026, 5, 1))).await?;
+        sqlx::query(
+            "UPDATE documents SET source_id = $2, missing_since = now() WHERE id = ANY($1)",
+        )
+        .bind(vec![undated, dated])
+        .bind(source)
+        .execute(&pool)
+        .await?;
+        // No document of this fact carries a date: its witness is empty, and so is that of the row that follows it
+        let never_dated = statement(
+            &pool,
+            kb,
+            watch,
+            market,
+            "is sold in",
+            &[
+                (undated_chunk, None),
+                (second_chunk, None),
+                (third_chunk, None),
+            ],
+        )
+        .await?;
+        let follows_never_dated = typed(&pool, kb, names, &[never_dated]).await?;
+        // Only the May document dates this one
+        let dated_in_may = statement(
+            &pool,
+            kb,
+            watch,
+            market,
+            "ships to",
+            &[(undated_chunk, None), (dated_chunk, None)],
+        )
+        .await?;
+        recompute_everything(&pool, kb).await?;
+        let before = witnesses(&pool, kb).await?;
+
+        let mut queued = Vec::new();
+        let mut left = Vec::new();
+        // the undated document goes and comes back, then the dated one
+        for document in [undated, dated] {
+            utopia_store::documents::delete_marked_missing(&pool, kb, source, document, None)
+                .await?;
+            for restore in [false, true] {
+                if restore {
+                    utopia_store::documents::restore_queueing_reattest(&pool, kb, document, true)
+                        .await?;
+                }
+                crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
+                let ids = queued_fact_ids(&pool, kb).await?;
+                utopia_store::documents::reattest_facts(&pool, kb, &ids).await?;
+                sqlx::query(
+                    "DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1",
+                )
+                .bind(kb.to_string())
+                .execute(&pool)
+                .await?;
+                let after = witnesses(&pool, kb).await?;
+                recompute_everything(&pool, kb).await?;
+                left.push(witnesses(&pool, kb).await? == after);
+                queued.push(ids);
+            }
+        }
+        let filled_again = witnesses(&pool, kb).await? == before;
+        anyhow::Ok((
+            before,
+            queued,
+            left,
+            filled_again,
+            [never_dated, follows_never_dated, dated_in_may],
+        ))
+    }
+    .await;
+
+    tear_down(&pool, org, kb).await?;
+    pool.close().await;
+    let (before, queued, left, filled_again, [never_dated, follows_never_dated, dated_in_may]) =
+        run?;
+    let witness_of = |fact: Uuid| before.iter().find(|(id, ..)| *id == fact).map(|w| w.1);
+    assert_eq!(witness_of(never_dated), Some(None));
+    assert_eq!(witness_of(follows_never_dated), Some(None));
+    assert_eq!(witness_of(dated_in_may), Some(Some(day(2026, 5, 1))));
+    assert_eq!(
+        queued[0],
+        vec![follows_never_dated],
+        "deleting an undated document recomputes no open statement"
+    );
+    assert_eq!(
+        queued[1],
+        vec![follows_never_dated],
+        "restoring an undated document recomputes no open statement"
+    );
+    assert_eq!(
+        queued[2],
+        vec![dated_in_may],
+        "deleting the document that dates a fact recomputes it"
+    );
+    assert_eq!(
+        queued[3],
+        vec![dated_in_may],
+        "restoring a dated document recomputes the fact whose empty witness it fills"
+    );
+    assert!(
+        left.iter().all(|same| *same),
+        "recomputing everything afterwards moves nothing: {left:?}"
+    );
+    assert!(filled_again, "the May document dates its fact again");
+    Ok(())
+}
+
+/// RC-062: a typed row's copied evidence keeps no section date, so its own evidence on an undated document shows no date. When the
+/// statement it follows comes back with its section's date, the row's empty witness is filled all the same.
+#[tokio::test]
+async fn a_typed_row_with_an_empty_witness_follows_its_restored_statement() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, names) = world(&pool, "an-empty-typed-witness-is-filled-test").await?;
+    let [watch, market, _] = names;
+
+    let run = async {
+        let source = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'folder', 'mirror')",
+        )
+        .bind(source)
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+        // Neither document carries a date; one section of the first states June
+        let (sectioned, sectioned_chunk) = document(&pool, kb, None).await?;
+        let (_other, other_chunk) = document(&pool, kb, None).await?;
+        sqlx::query("UPDATE documents SET source_id = $2, missing_since = now() WHERE id = $1")
+            .bind(sectioned)
+            .bind(source)
+            .execute(&pool)
+            .await?;
+        let june = day(2026, 6, 1);
+        let dated_by_section = statement(
+            &pool,
+            kb,
+            watch,
+            market,
+            "is sold in",
+            &[(sectioned_chunk, Some((june, "report")))],
+        )
+        .await?;
+        let never_dated =
+            statement(&pool, kb, watch, market, "ships to", &[(other_chunk, None)]).await?;
+        // the row follows both, so it stays live when the first document goes
+        let row = typed(&pool, kb, names, &[dated_by_section, never_dated]).await?;
+        recompute_everything(&pool, kb).await?;
+        let before = witnesses(&pool, kb).await?;
+
+        utopia_store::documents::delete_marked_missing(&pool, kb, source, sectioned, None).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
+        let ids = queued_fact_ids(&pool, kb).await?;
+        utopia_store::documents::reattest_facts(&pool, kb, &ids).await?;
+        sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
+            .bind(kb.to_string())
+            .execute(&pool)
+            .await?;
+        let without = witnesses(&pool, kb).await?;
+
+        utopia_store::documents::restore_queueing_reattest(&pool, kb, sectioned, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
+        let on_restore = queued_fact_ids(&pool, kb).await?;
+        utopia_store::documents::reattest_facts(&pool, kb, &on_restore).await?;
+        let after = witnesses(&pool, kb).await?;
+        recompute_everything(&pool, kb).await?;
+        let left = witnesses(&pool, kb).await? == after;
+        anyhow::Ok((before, without, after, on_restore, left, row, june))
+    }
+    .await;
+
+    tear_down(&pool, org, kb).await?;
+    pool.close().await;
+    let (before, without, after, on_restore, left, row, june) = run?;
+    let witness_of =
+        |all: &Witnesses, fact: Uuid| all.iter().find(|(id, ..)| *id == fact).map(|w| w.1);
+    assert_eq!(witness_of(&before, row), Some(Some(june)));
+    assert_eq!(
+        witness_of(&without, row),
+        Some(None),
+        "without the dated section the row has no witness"
+    );
+    assert!(
+        on_restore.contains(&row),
+        "the restore recomputes the row whose statement comes back"
+    );
+    assert_eq!(
+        witness_of(&after, row),
+        Some(Some(june)),
+        "the row is dated by its statement's section again"
+    );
+    assert!(left, "recomputing everything afterwards moves nothing");
     Ok(())
 }
 
