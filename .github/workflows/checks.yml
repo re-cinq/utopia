@@ -234,6 +234,25 @@ jobs:
               exit 1
             fi
           done
+      - name: A restored database names utopia as its main database and no secret, so monitoring reads it (RC-060)
+        run: |
+          got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \
+            --show-only templates/database.yaml | ruby -ryaml -e 'b = YAML.safe_load(STDIN.read).dig("spec", "bootstrap", "pg_basebackup"); puts [b["database"].inspect, b.key?("owner"), b.key?("secret")].join(" ")')
+          if [ "$got" != '"utopia" false false' ]; then
+            echo "Expected pg_basebackup to name database utopia and neither owner nor secret; got: ${got:-<missing>}"
+            exit 1
+          fi
+      - name: With alerts on, a missing database metric is an alert of its own (RC-060)
+        run: |
+          got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml | ruby -ryaml -e '
+            docs = YAML.load_stream(STDIN.read).compact
+            rule = docs.find { |d| d["kind"] == "PrometheusRule" && d.dig("metadata", "name") == "utopia-database-waits" }
+            r = rule && rule.dig("spec", "groups", 0, "rules").find { |x| x["alert"] == "UtopiaDatabaseMetricsMissing" }
+            puts r ? [r["for"], %w[cnpg_utopia_lock_waits_oldest_seconds cnpg_backends_max_tx_duration_seconds].all? { |m| r["expr"].include?("absent(#{m}{") }].join(" ") : "missing"')
+          if [ "$got" != "15m true" ]; then
+            echo "Expected UtopiaDatabaseMetricsMissing for 15m over absent() of both metrics; got: ${got:-<missing>}"
+            exit 1
+          fi
       - name: The internal cluster's database gets 7 CPU up to 8 and 16Gi with 4GB of shared buffers
         run: |
           got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \

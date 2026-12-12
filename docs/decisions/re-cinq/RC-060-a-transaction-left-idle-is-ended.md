@@ -48,8 +48,9 @@ twelve log lines a minute). The alerts stayed `inactive`, which reads the same a
 the database `utopia` in the `pg_basebackup` branch; the operator fills in the owner as the same name. It names no
 secret, so the operator does not take over the owner's password, which the running server reads only at start. On the
 running cluster the operator creates nothing either: its spec named owner and database `app` all along, and neither
-exists. A third alert,
-`UtopiaDatabaseMetricsMissing`, fires when either metric has been absent for 15 minutes.
+exists. ([validated by a restored database names utopia as its main database and no secret](../../../.github/workflows/checks.yml#L237))
+A third alert, `UtopiaDatabaseMetricsMissing`, fires when either metric has been absent for 15 minutes.
+([validated by with alerts on, a missing database metric is an alert of its own](../../../.github/workflows/checks.yml#L245))
 
 ## Consequences
 
