@@ -547,7 +547,35 @@ async fn decide_with_delivery_budget(
     Ok(Some(id))
 }
 
+/// The reason a binding the ontology or the aligner proposed was written as `none` instead (RC-063).
+pub const RELATION_WRITTEN_AS_EDGES: &str = "relation_written_as_edges";
+
+/// Whether an edge set of the base holds a fact of this relation (RC-055): its edges and a statement must not
+/// share it, so nothing but a person binds a phrase to it.
+async fn written_as_edges(
+    connection: &mut sqlx::PgConnection,
+    kb_id: Uuid,
+    relation_type_id: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM edge_set_members m
+               JOIN sources s ON s.id = m.source_id
+               JOIN facts f ON f.id = m.fact_id
+              WHERE s.kb_id = $1 AND f.predicate_id = $2)",
+    )
+    .bind(kb_id)
+    .bind(relation_type_id)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
 /// Write on the caller's transaction connection, so related durable work shares its commit.
+///
+/// **The ontology and the aligner do not bind a phrase to a relation an edge set holds** (RC-063). Such a
+/// binding would project statements into the relation the set writes, and the next write of the set would be
+/// refused (`predicate_phrase_bound`). The judgment is written as `none` with the reason, and with the basis it
+/// came with, so it is not asked again. A person may still bind it.
 pub async fn decide_on(
     connection: &mut sqlx::PgConnection,
     kb_id: Uuid,
@@ -555,6 +583,29 @@ pub async fn decide_on(
     d: Decision<'_>,
 ) -> AppResult<bool> {
     let phrase = validate_decision(sig, &d)?;
+    let kept_off;
+    let d = match d.relation_type_id {
+        Some(relation)
+            if d.decided_by != "person"
+                && written_as_edges(&mut *connection, kb_id, relation).await? =>
+        {
+            kept_off = serde_json::json!({
+                "reason": RELATION_WRITTEN_AS_EDGES,
+                "relation_type_id": relation,
+                "proposed": d.votes,
+            });
+            Decision {
+                relation_type_id: None,
+                direction: None,
+                status: "none",
+                votes: &kept_off,
+                marks: None,
+                marks_asked: false,
+                ..d
+            }
+        }
+        _ => d,
+    };
     let res = sqlx::query(
         "INSERT INTO phrase_bindings
              (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,

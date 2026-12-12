@@ -1100,3 +1100,140 @@ async fn a_set_of_two_thousand_edges_with_known_names_is_one_short_write() -> an
     })
     .await
 }
+
+/// A signature of the phrase `covers` between two classes, as the aligner and an ontology import judge it.
+fn covers_signature(subject: Uuid, object: Uuid) -> utopia_store::phrase_bindings::PhraseSignature {
+    utopia_store::phrase_bindings::PhraseSignature {
+        phrase: "covers".into(),
+        subject_type_id: Some(subject),
+        subject_type_key: None,
+        object_type_id: Some(object),
+        object_type_key: None,
+        object_is_value: false,
+        count: 1,
+        examples: Vec::new(),
+        quotes: Vec::new(),
+        example_statement_ids: Vec::new(),
+    }
+}
+
+/// `(status, relation, decided_by, reason)` of the signature's binding.
+async fn binding_of(
+    base: &Base,
+    subject: Uuid,
+    object: Uuid,
+) -> anyhow::Result<(String, Option<Uuid>, String, Option<String>)> {
+    Ok(sqlx::query_as(
+        "SELECT status, relation_type_id, decided_by, votes->>'reason' FROM phrase_bindings
+          WHERE kb_id = $1 AND phrase = 'covers' AND subject_type_id = $2 AND object_type_id = $3",
+    )
+    .bind(base.kb)
+    .bind(subject)
+    .bind(object)
+    .fetch_one(&base.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn neither_the_ontology_nor_the_aligner_binds_a_phrase_to_a_relation_a_set_holds(
+) -> anyhow::Result<()> {
+    use utopia_store::phrase_bindings::{decide, Decision};
+    in_base(|base| async move {
+        // A second class: a signature between it and SourceFile is one the base has not judged yet, as a
+        // widened domain in a new ontology version brings
+        let spec = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'spec', 'Spec')",
+        )
+        .bind(spec)
+        .bind(base.kb)
+        .execute(&base.pool)
+        .await?;
+        let bind = |decided_by: &'static str, subject: Uuid| {
+            let sig = covers_signature(subject, base.class);
+            let pool = base.pool.clone();
+            let (kb, covers) = (base.kb, base.covers);
+            async move {
+                decide(
+                    &pool,
+                    kb,
+                    &sig,
+                    Decision {
+                        relation_type_id: Some(covers),
+                        direction: Some("forward"),
+                        status: "bound",
+                        votes: &json!({ "reason": "declared_relation" }),
+                        decided_by,
+                        basis: None,
+                        marks: None,
+                        marks_asked: false,
+                    },
+                )
+                .await
+            }
+        };
+
+        // Before any set holds `covers`, the ontology binds as it always did
+        bind("ontology", base.class).await?;
+        let before = binding_of(&base, base.class, base.class).await?;
+        assert_eq!((before.0.as_str(), before.1), ("bound", Some(base.covers)));
+        // A person takes the phrase off the relation, as the switch-over to edges does, and a set is written
+        decide(
+            &base.pool,
+            base.kb,
+            &covers_signature(base.class, base.class),
+            Decision {
+                relation_type_id: None,
+                direction: None,
+                status: "none",
+                votes: &json!({}),
+                decided_by: "person",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await?;
+        base.write(
+            "test:a>add",
+            "r",
+            &[covers("o/r:a.test.ts", "o/r:add.ts", None)],
+        )
+        .await?;
+
+        // A new signature of the same phrase: the ontology and the aligner leave it unbound, with the reason
+        bind("ontology", spec).await?;
+        assert_eq!(
+            binding_of(&base, spec, base.class).await?,
+            (
+                "none".to_string(),
+                None,
+                "ontology".to_string(),
+                Some("relation_written_as_edges".to_string())
+            )
+        );
+        bind("agent", spec).await?;
+        assert_eq!(
+            binding_of(&base, spec, base.class).await?.0,
+            "none".to_string()
+        );
+        // The set still writes: no bound phrase points at `covers`
+        base.write(
+            "test:b>add",
+            "r",
+            &[covers("o/r:b.test.ts", "o/r:add.ts", None)],
+        )
+        .await?;
+
+        // A person may still bind it on purpose; the relation rule then refuses the next write
+        bind("person", spec).await?;
+        assert_eq!(binding_of(&base, spec, base.class).await?.0, "bound");
+        assert_eq!(
+            base.refused(&[covers("o/r:c.test.ts", "o/r:add.ts", None)])
+                .await,
+            "predicate_phrase_bound"
+        );
+        Ok(())
+    })
+    .await
+}
