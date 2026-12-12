@@ -45,8 +45,10 @@ For a day after the alerts shipped both were blind. CloudNativePG runs every mon
 of the cluster's bootstrap method. The internal cluster was copied from another one (`pg_basebackup`) and named none, so
 the operator took `app`, a database that does not exist, and every query failed ("Error collecting user query", about
 twelve log lines a minute). The alerts stayed `inactive`, which reads the same as healthy. The chart now names
-`utopia`, its owner and the owner's secret in the `pg_basebackup` branch, as the `initdb` branch does; on a running
-cluster these describe what is there and the operator creates and changes nothing. A third alert,
+the database `utopia` in the `pg_basebackup` branch; the operator fills in the owner as the same name. It names no
+secret, so the operator does not take over the owner's password, which the running server reads only at start. On the
+running cluster the operator creates nothing either: its spec named owner and database `app` all along, and neither
+exists. A third alert,
 `UtopiaDatabaseMetricsMissing`, fires when either metric has been absent for 15 minutes.
 
 ## Consequences
