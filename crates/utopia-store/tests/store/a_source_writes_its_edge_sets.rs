@@ -1100,3 +1100,231 @@ async fn a_set_of_two_thousand_edges_with_known_names_is_one_short_write() -> an
     })
     .await
 }
+
+/// A signature of the phrase `covers` between two classes, as the aligner and an ontology import judge it.
+fn covers_signature(subject: Uuid, object: Uuid) -> utopia_store::phrase_bindings::PhraseSignature {
+    utopia_store::phrase_bindings::PhraseSignature {
+        phrase: "covers".into(),
+        subject_type_id: Some(subject),
+        subject_type_key: None,
+        object_type_id: Some(object),
+        object_type_key: None,
+        object_is_value: false,
+        count: 1,
+        examples: Vec::new(),
+        quotes: Vec::new(),
+        example_statement_ids: Vec::new(),
+    }
+}
+
+/// `(status, relation, decided_by, reason)` of the signature's binding.
+async fn binding_of(
+    base: &Base,
+    subject: Uuid,
+    object: Uuid,
+) -> anyhow::Result<(String, Option<Uuid>, String, Option<String>)> {
+    Ok(sqlx::query_as(
+        "SELECT status, relation_type_id, decided_by, votes->>'reason' FROM phrase_bindings
+          WHERE kb_id = $1 AND phrase = 'covers' AND subject_type_id = $2 AND object_type_id = $3",
+    )
+    .bind(base.kb)
+    .bind(subject)
+    .bind(object)
+    .fetch_one(&base.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn neither_the_ontology_nor_the_aligner_binds_a_phrase_to_a_relation_a_set_holds(
+) -> anyhow::Result<()> {
+    use utopia_store::phrase_bindings::{decide, Decision};
+    in_base(|base| async move {
+        // A second class: a signature between it and SourceFile is one the base has not judged yet, as a
+        // widened domain in a new ontology version brings
+        let spec = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'spec', 'Spec')",
+        )
+        .bind(spec)
+        .bind(base.kb)
+        .execute(&base.pool)
+        .await?;
+        let bind = |decided_by: &'static str, subject: Uuid| {
+            let sig = covers_signature(subject, base.class);
+            let pool = base.pool.clone();
+            let (kb, covers) = (base.kb, base.covers);
+            async move {
+                decide(
+                    &pool,
+                    kb,
+                    &sig,
+                    Decision {
+                        relation_type_id: Some(covers),
+                        direction: Some("forward"),
+                        status: "bound",
+                        votes: &json!({ "reason": "declared_relation" }),
+                        decided_by,
+                        basis: None,
+                        marks: None,
+                        marks_asked: false,
+                    },
+                )
+                .await
+            }
+        };
+
+        // Before any set holds `covers`, the ontology binds as it always did
+        bind("ontology", base.class).await?;
+        let before = binding_of(&base, base.class, base.class).await?;
+        assert_eq!((before.0.as_str(), before.1), ("bound", Some(base.covers)));
+        // A person takes the phrase off the relation, as the switch-over to edges does, and a set is written
+        decide(
+            &base.pool,
+            base.kb,
+            &covers_signature(base.class, base.class),
+            Decision {
+                relation_type_id: None,
+                direction: None,
+                status: "none",
+                votes: &json!({}),
+                decided_by: "person",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await?;
+        base.write(
+            "test:a>add",
+            "r",
+            &[covers("o/r:a.test.ts", "o/r:add.ts", None)],
+        )
+        .await?;
+
+        // A new signature of the same phrase: the ontology and the aligner leave it unbound, with the reason
+        bind("ontology", spec).await?;
+        assert_eq!(
+            binding_of(&base, spec, base.class).await?,
+            (
+                "none".to_string(),
+                None,
+                "ontology".to_string(),
+                Some("relation_written_as_edges".to_string())
+            )
+        );
+        bind("agent", spec).await?;
+        assert_eq!(
+            binding_of(&base, spec, base.class).await?.0,
+            "none".to_string()
+        );
+        // The set still writes: no bound phrase points at `covers`
+        base.write(
+            "test:b>add",
+            "r",
+            &[covers("o/r:b.test.ts", "o/r:add.ts", None)],
+        )
+        .await?;
+
+        // A person may still bind it on purpose; the relation rule then refuses the next write
+        bind("person", spec).await?;
+        assert_eq!(binding_of(&base, spec, base.class).await?.0, "bound");
+        assert_eq!(
+            base.refused(&[covers("o/r:c.test.ts", "o/r:add.ts", None)])
+                .await,
+            "predicate_phrase_bound"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// RC-063: a machine's binding and a relation's first set, at the same time, do not both win. The binding holds
+/// the relation's lock until it commits; the first set waits for it, sees the bound phrase and is refused.
+#[tokio::test]
+async fn a_first_set_written_while_a_machine_binds_the_relation_waits_and_is_refused(
+) -> anyhow::Result<()> {
+    use utopia_store::phrase_bindings::{decide_on, Decision};
+    in_base(|base| async move {
+        let mut tx = base.pool.begin().await?;
+        decide_on(
+            &mut tx,
+            base.kb,
+            &covers_signature(base.class, base.class),
+            Decision {
+                relation_type_id: Some(base.covers),
+                direction: Some("forward"),
+                status: "bound",
+                votes: &json!({ "reason": "declared_relation" }),
+                decided_by: "ontology",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await?;
+        let pool = base.pool.clone();
+        let source = base.source.clone();
+        let first = tokio::spawn(async move {
+            edge_sets::write(
+                &pool,
+                &source,
+                "test:a>add",
+                "r",
+                &[covers("o/r:a.test.ts", "o/r:add.ts", None)],
+            )
+            .await
+        });
+        // Wait until Postgres shows the set write waiting on an advisory lock: only then is the binding's lock
+        // what decides, not a write that has not reached its check yet
+        let waiting = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                )
+                .fetch_one(&base.pool)
+                .await?;
+                if n > 0 {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            matches!(waiting, Ok(Ok(()))),
+            "the set waits for the binding's lock"
+        );
+        tx.commit().await?;
+
+        let refused = first.await?.expect_err("the set must be refused");
+        assert_eq!(code(refused), "predicate_phrase_bound");
+        assert_eq!(base.members("test:a>add").await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+/// RC-063: two writes of different sets of one relation do not wait for each other on the relation's lock.
+#[tokio::test]
+async fn writes_of_two_sets_of_one_relation_do_not_wait_for_each_other() -> anyhow::Result<()> {
+    in_base(|base| async move {
+        let mut first = base.pool.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared(hashtext('edge-relation:' || $1::text), hashtext($2::text))",
+        )
+        .bind(base.kb)
+        .bind(base.covers)
+        .execute(&mut *first)
+        .await?;
+        // A set write while another holds the relation's lock shared finishes at once
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            base.write("test:b>add", "r", &[covers("o/r:b.test.ts", "o/r:add.ts", None)]),
+        )
+        .await
+        .expect("a second set write does not wait for the first")?;
+        first.rollback().await?;
+        Ok(())
+    })
+    .await
+}

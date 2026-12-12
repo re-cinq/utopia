@@ -451,6 +451,40 @@ struct Member {
     object_lines: Option<[i32; 2]>,
 }
 
+/// The lock a machine's binding of a phrase to a relation takes, exclusive, to the end of the transaction
+/// (RC-063). A write of the relation's sets takes it shared ([`lock_relation_shared`]): writes of different sets do
+/// not wait for each other, and a binding and a first set do; whichever comes second sees what the first committed.
+pub async fn lock_relation(
+    connection: &mut sqlx::PgConnection,
+    kb_id: Uuid,
+    relation_type_id: Uuid,
+) -> AppResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('edge-relation:' || $1::text), hashtext($2::text))",
+    )
+    .bind(kb_id)
+    .bind(relation_type_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// [`lock_relation`], shared: what a set write takes.
+async fn lock_relation_shared(
+    connection: &mut sqlx::PgConnection,
+    kb_id: Uuid,
+    relation_type_id: Uuid,
+) -> AppResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtext('edge-relation:' || $1::text), hashtext($2::text))",
+    )
+    .bind(kb_id)
+    .bind(relation_type_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
 /// Two writers of one set queue: without this lock two pushes of one set can leave doubled member rows.
 async fn lock_set(tx: &mut Transaction<'_, Postgres>, source_id: Uuid, set: &str) -> AppResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('edge-set:' || $1::text), hashtext($2))")
@@ -685,6 +719,32 @@ pub async fn write(
     // 3. One bounded transaction replaces the set
     let mut tx = pool.begin().await?;
     lock_set(&mut tx, source.id, set).await?;
+    // The relation rule again, under each relation's lock (shared): a phrase a machine bound while this request was
+    // on its way is seen here, and one it is about to bind waits for this commit and then sees the set (RC-063). A
+    // write refused here has already resolved its names: the entities it created stay, and its next write uses them
+    // (the door's refusals come before any name, as RC-055 says)
+    let mut relation_ids: Vec<Uuid> = relations.values().copied().collect();
+    relation_ids.sort();
+    relation_ids.dedup();
+    for relation in &relation_ids {
+        lock_relation_shared(&mut tx, kb_id, *relation).await?;
+    }
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT r.key FROM relation_types r
+          WHERE r.id = ANY($1)
+            AND EXISTS (SELECT 1 FROM phrase_bindings b
+                         WHERE b.relation_type_id = r.id AND b.status = 'bound')
+          ORDER BY r.key LIMIT 1",
+    )
+    .bind(&relation_ids)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(key) = bound {
+        return Err(refuse(
+            "predicate_phrase_bound",
+            format!("a phrase is bound to {key}; its edges and its statements would share facts"),
+        ));
+    }
     let recorded: Option<(String, i32)> = sqlx::query_as(
         "SELECT revision, edge_count FROM edge_sets WHERE source_id = $1 AND set_key = $2",
     )

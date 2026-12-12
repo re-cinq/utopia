@@ -270,6 +270,11 @@ pub struct Binding {
     /// The ontology bound this signature and took the binding back once the relation stopped declaring it
     /// ([`NO_LONGER_DECLARED`], RC-056). Nobody is asked about it again: not the aligner, not the ontology agent
     pub withdrawn: bool,
+    /// The ontology or the aligner proposed a relation an edge set holds, and the judgment was written as `none`
+    /// instead ([`RELATION_WRITTEN_AS_EDGES`], RC-063)
+    pub kept_for_edges: bool,
+    /// The relation that judgment proposed (`votes.relation_type_id`); none on any other row
+    pub kept_off_relation: Option<Uuid>,
 }
 
 /// The reason (`votes.reason`) on a binding the ontology made and took back because the relation no longer declares
@@ -306,7 +311,10 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
                 marks_asked_at,
                 COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size,
-                COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn
+                COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn,
+                COALESCE(votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges,
+                CASE WHEN votes->>'reason' = 'relation_written_as_edges'
+                     THEN (votes->>'relation_type_id')::uuid END AS kept_off_relation
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -374,7 +382,10 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
                 b.marks, b.marks_asked_at,
                 COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size,
-                COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn
+                COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn,
+                COALESCE(b.votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges,
+                CASE WHEN b.votes->>'reason' = 'relation_written_as_edges'
+                     THEN (b.votes->>'relation_type_id')::uuid END AS kept_off_relation
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -547,7 +558,47 @@ async fn decide_with_delivery_budget(
     Ok(Some(id))
 }
 
+/// The reason a binding the ontology or the aligner proposed was written as `none` instead (RC-063).
+pub const RELATION_WRITTEN_AS_EDGES: &str = "relation_written_as_edges";
+
+/// [`written_as_edges`] under the relation's lock (`edge_sets::lock_relation`), held to the end of the caller's
+/// transaction: a first set of the relation written at the same time either commits before this reads, and is seen,
+/// or waits and then finds this binding and is refused. Without it both could pass their check and commit.
+async fn written_as_edges_locked(
+    connection: &mut sqlx::PgConnection,
+    kb_id: Uuid,
+    relation_type_id: Uuid,
+) -> AppResult<bool> {
+    crate::edge_sets::lock_relation(&mut *connection, kb_id, relation_type_id).await?;
+    written_as_edges(connection, kb_id, relation_type_id).await
+}
+
+/// Whether an edge set of the base holds a fact of this relation (RC-055): its edges and a statement must not
+/// share it, so nothing but a person binds a phrase to it.
+async fn written_as_edges(
+    connection: &mut sqlx::PgConnection,
+    kb_id: Uuid,
+    relation_type_id: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM edge_set_members m
+               JOIN sources s ON s.id = m.source_id
+               JOIN facts f ON f.id = m.fact_id
+              WHERE s.kb_id = $1 AND f.predicate_id = $2)",
+    )
+    .bind(kb_id)
+    .bind(relation_type_id)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
 /// Write on the caller's transaction connection, so related durable work shares its commit.
+///
+/// **The ontology and the aligner do not bind a phrase to a relation an edge set holds** (RC-063). Such a
+/// binding would project statements into the relation the set writes, and the next write of the set would be
+/// refused (`predicate_phrase_bound`). The judgment is written as `none` with the reason, and with the basis it
+/// came with, so it is not asked again. A person may still bind it.
 pub async fn decide_on(
     connection: &mut sqlx::PgConnection,
     kb_id: Uuid,
@@ -555,6 +606,29 @@ pub async fn decide_on(
     d: Decision<'_>,
 ) -> AppResult<bool> {
     let phrase = validate_decision(sig, &d)?;
+    let kept_off;
+    let d = match d.relation_type_id {
+        Some(relation)
+            if d.decided_by != "person"
+                && written_as_edges_locked(&mut *connection, kb_id, relation).await? =>
+        {
+            kept_off = serde_json::json!({
+                "reason": RELATION_WRITTEN_AS_EDGES,
+                "relation_type_id": relation,
+                "proposed": d.votes,
+            });
+            Decision {
+                relation_type_id: None,
+                direction: None,
+                status: "none",
+                votes: &kept_off,
+                marks: None,
+                marks_asked: false,
+                ..d
+            }
+        }
+        _ => d,
+    };
     let res = sqlx::query(
         "INSERT INTO phrase_bindings
              (id, kb_id, phrase, subject_type_id, object_type_id, object_is_value,
@@ -705,6 +779,8 @@ mod size_limit_tests {
             marks_asked_at: None,
             left_for_size: false,
             withdrawn: false,
+            kept_for_edges: false,
+            kept_off_relation: None,
         }
     }
 
