@@ -65,7 +65,9 @@ A third alert, `UtopiaDatabaseMetricsMissing`, fires when either metric has been
   base's recompute), and the right value differs per place. Places that should not wait long set their own, as the two
   above do.
 - With the waits measured, one shows on 12 Dec 2026: up to 16 statement pushes queue on their source's one row,
-  the longest for about 150 s, below the 10-minute alert. Each push ends with `finish_sync`, which rewrites that row.
-  RC-013 skips the rewrite only when nothing on the row changes, and each push reports its own count of new
-  statements, so almost every push still writes it. This is its own cause, apart from how many pushes Lore sends;
-  fewer pushes make it smaller but do not remove it. Not fixed here; tracked in re-cinq/lore-security#4692.
+  the longest for about 150 s, below the 10-minute alert. The waiting statement is the `UPDATE sources` in
+  `finish_sync`, which each push runs at its end. RC-013 lets it skip the write only while status, error and the
+  last count (1 for a new document, 0 otherwise) stay the same, and for at most 10 s; a mix of new and changed
+  documents writes the row again. Why one write keeps the row for minutes is not known yet. This is its own cause,
+  apart from how many pushes Lore sends; fewer pushes make it smaller but do not remove it. Not fixed here; tracked in
+  re-cinq/lore-security#4692.
