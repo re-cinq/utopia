@@ -123,9 +123,20 @@ pub struct Binding {
     /// The fingerprint of the input the agent judged with ([`ClassSnapshot::basis`]). Human judgments do not carry one — humans are not re-judged by fingerprint;
     /// agent judgments from before this column existed are also empty, and each of them is judged once more
     pub basis: Option<String>,
-    /// The fingerprint of what the model was shown ([`ClassSnapshot::basis`], RC-064). A decision that has it is compared by it;
-    /// `basis` is then only kept for a build from before this column
+    /// The fingerprint of what the model was shown ([`ClassSnapshot::basis`], RC-064), behind the `basis` it was written beside:
+    /// `<basis>/<fingerprint>`. Read it with [`Binding::shown_basis`]
     pub basis_content: Option<String>,
+}
+
+impl Binding {
+    /// The fingerprint of what the model was shown when this decision was made, if the decision has one.
+    ///
+    /// A build from before RC-064 writes `basis` and leaves `basis_content` as it finds it. So the stored value names the `basis` it
+    /// belongs to, and one that names another `basis` is a leftover of an earlier decision: it says nothing about this one.
+    pub fn shown_basis(&self) -> Option<&str> {
+        let (by_time, shown) = self.basis_content.as_deref()?.split_once('/')?;
+        (Some(by_time) == self.basis.as_deref()).then_some(shown)
+    }
 }
 
 /// All bindings in the KB, in word order.
@@ -241,9 +252,10 @@ fn fingerprint(text: &str) -> String {
     format!("{:016x}", fnv(text))
 }
 
-/// What the prompt shows of one class. The fields are joined with a separator none of them contains in practice, and each is
-/// length-prefixed so that moving text from one field to the next still changes the value.
+/// What the prompt shows of one class. Each field is trimmed, as the prompt trims it, so white space around a text is no change.
+/// The fields are length-prefixed so that moving text from one field to the next still changes the value.
 fn shown(key: &str, label: &str, description: &str) -> String {
+    let (key, label, description) = (key.trim(), label.trim(), description.trim());
     fingerprint(&format!(
         "{}:{key}\u{1f}{}:{label}\u{1f}{}:{description}",
         key.len(),
@@ -456,7 +468,7 @@ pub async fn decide_and_apply_if_current(
         votes,
         "agent",
         Some(&by_time),
-        Some(basis),
+        Some(&format!("{by_time}/{basis}")),
     )
     .await?;
     tx.commit().await?;
@@ -775,30 +787,34 @@ pub async fn propose(
     Ok(res.rows_affected())
 }
 
-/// Give a decision from before RC-064 the fingerprint of what the model was shown, without asking the model again.
+/// One decision to give the fingerprint of what the model was shown: its category word, the `basis` it carries, and the fingerprint.
+pub type Adoption<'a> = (&'a str, &'a str, &'a str);
+
+/// Give decisions from before RC-064 the fingerprint of what the model was shown, without asking the model again. One statement for all.
 ///
-/// The caller has found that the decision's fingerprint by time (`by_time`) is still the current one, so the classes it was made against
-/// have not been written since, and what they show now is what the model saw. The row is changed only if it is still that decision:
-/// an agent's, without a fingerprint by content, and carrying the same fingerprint by time. Returns whether it was.
-pub async fn adopt_basis(
-    pool: &PgPool,
-    kb_id: Uuid,
-    kind_word: &str,
-    by_time: &str,
-    basis: &str,
-) -> AppResult<bool> {
+/// The caller has found that each decision's `basis` is still the current fingerprint by time, so the classes it was made against
+/// have not been written since, and what they show now is what the model saw. A row is changed only if it is still that decision:
+/// an agent's, carrying the same `basis`. Returns how many were.
+pub async fn adopt_basis(pool: &PgPool, kb_id: Uuid, adoptions: &[Adoption<'_>]) -> AppResult<u64> {
+    if adoptions.is_empty() {
+        return Ok(0);
+    }
+    let kind_words: Vec<String> = adoptions.iter().map(|a| normalize(a.0)).collect();
+    let by_time: Vec<&str> = adoptions.iter().map(|a| a.1).collect();
+    let shown: Vec<&str> = adoptions.iter().map(|a| a.2).collect();
     let res = sqlx::query(
-        "UPDATE type_bindings SET basis_content = $4
-         WHERE kb_id = $1 AND kind_word = $2 AND decided_by = 'agent'
-           AND basis_content IS NULL AND basis = $3",
+        "UPDATE type_bindings b SET basis_content = u.by_time || '/' || u.shown
+         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(kind_word, by_time, shown)
+         WHERE b.kb_id = $1 AND b.kind_word = u.kind_word AND b.decided_by = 'agent'
+           AND b.basis = u.by_time",
     )
     .bind(kb_id)
-    .bind(normalize(kind_word))
-    .bind(by_time)
-    .bind(basis)
+    .bind(&kind_words)
+    .bind(&by_time)
+    .bind(&shown)
     .execute(pool)
     .await?;
-    Ok(res.rows_affected() > 0)
+    Ok(res.rows_affected())
 }
 
 #[cfg(test)]
@@ -900,6 +916,18 @@ mod tests {
     fn text_moved_from_one_field_to_the_next_is_a_change() {
         assert_ne!(shown("a", "bc", ""), shown("ab", "c", ""));
         assert_ne!(shown("a", "", "b"), shown("a", "b", ""));
+    }
+
+    #[test]
+    fn white_space_around_a_text_is_no_change() {
+        assert_eq!(
+            shown("a", "B", "what it is"),
+            shown(" a", "B ", "what it is\n")
+        );
+        assert_ne!(
+            shown("a", "B", "what it is"),
+            shown("a", "B", "what it  is")
+        );
     }
 
     #[test]

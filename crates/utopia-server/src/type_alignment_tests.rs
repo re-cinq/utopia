@@ -1347,6 +1347,7 @@ async fn a_decision_from_before_gets_the_new_fingerprint_without_the_model() -> 
         "the model is not asked about a decision whose classes were not written since"
     );
     assert_eq!(adopted.basis_content, written.basis_content);
+    assert!(adopted.shown_basis().is_some());
     assert_eq!(
         adopted.decided_at, written.decided_at,
         "the decision itself is not rewritten"
@@ -1378,5 +1379,32 @@ async fn a_decision_from_before_whose_class_changed_is_judged_again() -> anyhow:
     f.cleanup().await?;
     assert_eq!(asked, 4, "both votes are asked again");
     assert!(again.basis_content.is_some());
+    Ok(())
+}
+
+/// RC-064: a build from before writes `basis` and leaves the fingerprint of what the model was shown as it finds it. That leftover
+/// belongs to an earlier decision and is not taken for this one's.
+#[tokio::test]
+async fn a_decision_a_build_from_before_rewrote_is_not_read_by_a_leftover_fingerprint(
+) -> anyhow::Result<()> {
+    let votes = || vote(Some("organization"));
+    let Some(f) = Fx::new(vec![votes(), votes(), votes(), votes()]).await? else {
+        return Ok(());
+    };
+    f.run().await?;
+    sqlx::query(
+        "UPDATE type_bindings SET basis = 'written by a build from before' WHERE kb_id = $1",
+    )
+    .bind(f.kb)
+    .execute(&f.pool)
+    .await?;
+    let leftover = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.run().await?;
+    let asked = f.requests().len();
+    let again = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.cleanup().await?;
+    assert!(leftover.basis_content.is_some() && leftover.shown_basis().is_none());
+    assert_eq!(asked, 4, "both votes are asked again");
+    assert!(again.shown_basis().is_some());
     Ok(())
 }

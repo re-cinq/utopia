@@ -590,7 +590,11 @@ async fn an_agent_decision_is_accepted_only_for_the_inputs_it_read() -> anyhow::
             type_bindings::Acceptance::Written
         );
         let b = type_bindings::bindings(&pool, kb).await?.remove(0);
-        assert_eq!(b.basis.as_deref(), Some(current.as_str()));
+        assert_eq!(b.shown_basis(), Some(current.as_str()));
+        let by_time = type_bindings::class_snapshot(&pool, kb)
+            .await?
+            .basis_by_time(&shown);
+        assert_eq!(b.basis.as_deref(), Some(by_time.as_str()));
         assert_eq!(typed(&pool, acme).await?.type_id, Some(class));
 
         // Judged by a person: no fingerprint; its phrase-alignment job is committed together with the judgment

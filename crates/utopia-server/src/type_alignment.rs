@@ -238,7 +238,7 @@ async fn align_types_locked(
     // judged against are not known to have changed (RC-057). A word decided in such a round carries the fallback's fingerprint, so once retrieval works again only that word mismatches
     // A decision from before RC-064 has only the fingerprint by time. Where that one still matches, the classes have not been written since it was made, so
     // it gets the fingerprint of what the model was shown and is not judged (RC-064): the change of fingerprint does not make a base due by itself
-    let mut adopt: Vec<(&str, String, &str)> = Vec::new();
+    let mut adopt: Vec<type_bindings::Adoption> = Vec::new();
     let todo: Vec<&KindWordSignature> = sigs
         .iter()
         .filter(|s| match existing.get(&s.kind_word) {
@@ -247,10 +247,10 @@ async fn align_types_locked(
             Some(b) if b.decided_by == "person" => false,
             Some(b) => {
                 let (candidates, basis) = &considered[&s.kind_word];
-                match (&b.basis_content, &b.basis) {
+                match (b.shown_basis(), &b.basis) {
                     (Some(stored), _) => stored != basis,
                     (None, Some(stored)) if *stored == snapshot.basis_by_time(candidates) => {
-                        adopt.push((&s.kind_word, stored.clone(), basis));
+                        adopt.push((&s.kind_word, stored, basis));
                         false
                     }
                     (None, _) => true,
@@ -258,12 +258,7 @@ async fn align_types_locked(
             }
         })
         .collect();
-    let mut adopted = 0usize;
-    for (kind_word, by_time, basis) in &adopt {
-        if type_bindings::adopt_basis(pool, kb_id, kind_word, by_time, basis).await? {
-            adopted += 1;
-        }
-    }
+    let adopted = type_bindings::adopt_basis(pool, kb_id, &adopt).await?;
     if adopted > 0 {
         tracing::info!(%kb_id, adopted, "category word alignment: decisions from before RC-064 got the fingerprint of what the model was shown, none was judged");
     }
@@ -522,8 +517,8 @@ async fn align_types_locked(
                         && (settled.contains(&s.kind_word)
                             || (!retrieval_failed && !attempted.contains(&s.kind_word)))
                         && considered.get(&s.kind_word).is_some_and(|(candidates, _)| {
-                            match (&b.basis_content, &b.basis) {
-                                (Some(stored), _) => *stored != now.basis(candidates),
+                            match (b.shown_basis(), &b.basis) {
+                                (Some(stored), _) => stored != now.basis(candidates),
                                 (None, stored) => {
                                     stored.as_deref()
                                         != Some(now.basis_by_time(candidates).as_str())

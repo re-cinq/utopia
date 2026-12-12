@@ -50,18 +50,26 @@ a colour edit for one, still made the decisions against the class due.
 key, label and description, and its ancestors (`ClassSnapshot::basis`). The time is no longer part of it.
 ([validated by a_class_edit_the_model_is_not_shown_asks_about_no_word_again](crates/utopia-server/src/type_alignment_tests.rs#L1285))
 
+Each text is trimmed as the prompt trims it, so white space around a description is no change.
+
 **It is stored beside the old one.** `type_bindings.basis_content` (migration 9035) holds the new fingerprint.
-`type_bindings.basis` keeps the fingerprint by time and is still written with every decision, so a build from before
-this change finds what it expects and a way back judges no base again.
+`type_bindings.basis` keeps the fingerprint by time and is still written with every decision, so a build that reads
+only `basis` finds what it expects and judges no base again.
+
+**The new fingerprint names the `basis` it was written beside** (`<basis>/<fingerprint>`). A build that reads only
+`basis` writes `basis` and leaves `basis_content` as it finds it. One that names another `basis` is the leftover of an
+earlier decision and is not read as this one's (`Binding::shown_basis`).
+([validated by a_decision_a_build_from_before_rewrote_is_not_read_by_a_leftover_fingerprint](crates/utopia-server/src/type_alignment_tests.rs#L1388))
 
 **A decision from before is not judged because the fingerprint changed.** It has only the fingerprint by time. A round
 that finds that one still current knows the classes were not written since the decision, so what they show now is what
-the model saw: the decision gets the new fingerprint and the model is not asked. Its `decided_at` stays.
+the model saw: the decision gets the new fingerprint and the model is not asked. Its `decided_at` stays. All decisions of a round are
+adopted with one statement.
 ([validated by a_decision_from_before_gets_the_new_fingerprint_without_the_model](crates/utopia-server/src/type_alignment_tests.rs#L1325))
 
 **A decision from before whose class was written since is judged once.** The fingerprint by time cannot say whether
 that write changed the text.
-([validated by a_decision_from_before_whose_class_changed_is_judged_again](crates/utopia-server/src/type_alignment_tests.rs#L1359))
+([validated by a_decision_from_before_whose_class_changed_is_judged_again](crates/utopia-server/src/type_alignment_tests.rs#L1360))
 
 A round in which the candidate search failed adopts nothing: its candidates are the fallback's (RC-057).
 
@@ -73,6 +81,10 @@ A round in which the candidate search failed adopts nothing: its candidates are 
   at once.
 - Phrase decisions (`phrase_bindings`) still use `relation_types.updated_at`. The import does not write a relation it
   finds unchanged, so the event of 12 Dec does not reach them; moving them to the text is a separate change.
-- `basis` can be dropped once no build from before this change is to be gone back to.
+- The way back is a build that keeps migration 9035 and reads `basis` again; it judges nothing anew. The image from
+  before the migration does not start against a migrated database (RE-CINQ.md, Migrations), as with every migration.
+- `basis` can be dropped once no such build is to be gone back to.
+- The round reads the key, label and description of every class of the base once at its start and once per decision it
+  writes. With tens of classes that is nothing; a base with thousands of classes would want only the candidates read.
 - A round that does have a whole base to judge still runs for hours and holds the base's lock (see RC-057). Nothing
   here stops it or asks a person first.
