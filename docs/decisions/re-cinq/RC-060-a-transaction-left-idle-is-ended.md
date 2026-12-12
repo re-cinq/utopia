@@ -64,3 +64,8 @@ A third alert, `UtopiaDatabaseMetricsMissing`, fires when either metric has been
 - No general `lock_timeout`: a short one would break waits that are meant to be long (a typed job waiting behind its
   base's recompute), and the right value differs per place. Places that should not wait long set their own, as the two
   above do.
+- With the waits measured, one shows on 12 Dec 2026: up to 16 statement pushes queue on their source's one row,
+  the longest for about 150 s, below the 10-minute alert. Each push ends with `finish_sync`, which rewrites that row.
+  RC-013 skips the rewrite only when nothing on the row changes, and each push reports its own count of new
+  statements, so almost every push still writes it. This is its own cause, apart from how many pushes Lore sends;
+  fewer pushes make it smaller but do not remove it. Not fixed here; tracked in re-cinq/lore-security#4692.
