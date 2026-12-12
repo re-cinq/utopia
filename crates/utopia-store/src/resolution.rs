@@ -2384,8 +2384,10 @@ pub async fn merge_entities(
         // RC-055: an edge set's member row is what keeps its edge listed, so it follows the fact that survives.
         // Identical rows already on the survivor win; the unique index makes the copy skip them.
         copied_edge_members = sqlx::query_scalar(
-            "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines)
-             SELECT m.source_id, m.set_key, pair.survivor, m.subject_lines, m.object_lines
+            "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines,
+                                           subject_ref, object_ref)
+             SELECT m.source_id, m.set_key, pair.survivor, m.subject_lines, m.object_lines,
+                    m.subject_ref, m.object_ref
                FROM unnest($1::uuid[], $2::uuid[]) AS pair(duplicate, survivor)
                JOIN edge_set_members m ON m.fact_id = pair.duplicate
              ON CONFLICT DO NOTHING
@@ -2407,7 +2409,8 @@ pub async fn merge_entities(
         "WITH gone AS (DELETE FROM edge_set_members WHERE fact_id = ANY($1) RETURNING *)
          SELECT coalesce(jsonb_agg(jsonb_build_object(
                     'source_id', source_id, 'set_key', set_key, 'fact_id', fact_id,
-                    'subject_lines', subject_lines::text, 'object_lines', object_lines::text)),
+                    'subject_lines', subject_lines::text, 'object_lines', object_lines::text,
+                    'subject_ref', subject_ref, 'object_ref', object_ref)),
                 '[]'::jsonb)
            FROM gone",
     )
@@ -2751,10 +2754,13 @@ pub async fn revert_merge(pool: &PgPool, kb_id: Uuid, merge_id: Uuid) -> AppResu
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines)
-         SELECT source_id, set_key, fact_id, subject_lines::int4range, object_lines::int4range
+        "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines,
+                                       subject_ref, object_ref)
+         SELECT source_id, set_key, fact_id, subject_lines::int4range, object_lines::int4range,
+                subject_ref, object_ref
            FROM jsonb_to_recordset($1) AS row(source_id uuid, set_key text, fact_id uuid,
-                                              subject_lines text, object_lines text)
+                                              subject_lines text, object_lines text,
+                                              subject_ref text, object_ref text)
          ON CONFLICT DO NOTHING",
     )
     .bind(&m.moved_edge_members)

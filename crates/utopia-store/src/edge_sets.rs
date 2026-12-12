@@ -36,6 +36,8 @@ pub const MAX_SET_KEY_BYTES: usize = 1_024;
 pub const MAX_REVISION_BYTES: usize = 256;
 /// An entity name. Longer than any path or symbol name seen; it only keeps a name from being a payload.
 pub const MAX_NAME_BYTES: usize = 2_048;
+/// A caller's reference on one end of an edge: kept and returned, never read (RC-055 amendment).
+pub const MAX_REF_BYTES: usize = 512;
 /// The last line a range may name: `int4range` stores the end as `end + 1`.
 pub const MAX_LINE: i32 = i32::MAX - 1;
 /// At most this many edges on one page of the read by name.
@@ -78,6 +80,13 @@ pub struct Edge {
     pub subject_lines: Option<[i32; 2]>,
     #[serde(default)]
     pub object_lines: Option<[i32; 2]>,
+    /// The caller's own reference for the subject end: kept and returned with the edge, never read. Two
+    /// edges that differ only here are two edges (RC-055 amendment).
+    #[serde(default)]
+    pub subject_ref: Option<String>,
+    /// The same for the object end.
+    #[serde(default)]
+    pub object_ref: Option<String>,
 }
 
 /// What a write did to the set.
@@ -177,6 +186,11 @@ pub fn validate(set: &str, revision: &str, edges: &[Edge]) -> AppResult<()> {
         }
         check_lines(at, "subject", edge.subject_lines)?;
         check_lines(at, "object", edge.object_lines)?;
+        for (end, reference) in [("subject", &edge.subject_ref), ("object", &edge.object_ref)] {
+            if let Some(reference) = reference {
+                check_text(format!("edges[{at}].{end}_ref"), reference, MAX_REF_BYTES)?;
+            }
+        }
     }
     Ok(())
 }
@@ -443,12 +457,14 @@ async fn check_signatures(
     Ok(())
 }
 
-/// One member row to write: the triple and the ranges at each end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// One member row to write: the triple, the ranges and the caller's references at each end.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Member {
     triple: (Uuid, Uuid, Uuid),
     subject_lines: Option<[i32; 2]>,
     object_lines: Option<[i32; 2]>,
+    subject_ref: Option<String>,
+    object_ref: Option<String>,
 }
 
 /// Two writers of one set queue: without this lock two pushes of one set can leave doubled member rows.
@@ -661,7 +677,7 @@ pub async fn write(
     let (entities, names_created) = resolve_names(pool, kb_id, &wanted).await?;
     mark_identity_names(pool, source, &entities).await?;
 
-    // One member row per distinct edge: the same triple at the same lines is the same edge
+    // One member row per distinct edge: the same triple at the same lines with the same references is the same edge
     let members: BTreeSet<Member> = edges
         .iter()
         .map(|e| Member {
@@ -672,6 +688,8 @@ pub async fn write(
             ),
             subject_lines: e.subject_lines,
             object_lines: e.object_lines,
+            subject_ref: e.subject_ref.clone(),
+            object_ref: e.object_ref.clone(),
         })
         .collect();
     let edge_count = members.len();
@@ -754,11 +772,16 @@ pub async fn write(
     let line = |pick: fn(&Member) -> Option<[i32; 2]>, at: usize| -> Vec<Option<i32>> {
         members.iter().map(|m| pick(m).map(|l| l[at])).collect()
     };
+    let reference = |pick: fn(&Member) -> &Option<String>| -> Vec<Option<String>> {
+        members.iter().map(|m| pick(m).clone()).collect()
+    };
     sqlx::query(
-        "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines)
-         SELECT $1, $2, t.fact_id, int4range(t.s_from, t.s_to, '[]'), int4range(t.o_from, t.o_to, '[]')
-           FROM unnest($3::uuid[], $4::int4[], $5::int4[], $6::int4[], $7::int4[])
-                AS t(fact_id, s_from, s_to, o_from, o_to)",
+        "INSERT INTO edge_set_members (source_id, set_key, fact_id, subject_lines, object_lines,
+                                       subject_ref, object_ref)
+         SELECT $1, $2, t.fact_id, int4range(t.s_from, t.s_to, '[]'), int4range(t.o_from, t.o_to, '[]'),
+                t.s_ref, t.o_ref
+           FROM unnest($3::uuid[], $4::int4[], $5::int4[], $6::int4[], $7::int4[], $8::text[], $9::text[])
+                AS t(fact_id, s_from, s_to, o_from, o_to, s_ref, o_ref)",
     )
     .bind(source.id)
     .bind(set)
@@ -767,6 +790,8 @@ pub async fn write(
     .bind(line(|m| m.subject_lines, 1))
     .bind(line(|m| m.object_lines, 0))
     .bind(line(|m| m.object_lines, 1))
+    .bind(reference(|m| &m.subject_ref))
+    .bind(reference(|m| &m.object_ref))
     .execute(&mut *tx)
     .await?;
 
@@ -875,6 +900,11 @@ pub struct ReadEdge {
     pub object: ReadNode,
     pub subject_lines: Option<[i32; 2]>,
     pub object_lines: Option<[i32; 2]>,
+    /// The caller's references as written; absent when the write gave none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_ref: Option<String>,
 }
 
 /// One page of the read by name.
@@ -901,6 +931,8 @@ struct ReadRow {
     s_to: Option<i32>,
     o_from: Option<i32>,
     o_to: Option<i32>,
+    subject_ref: Option<String>,
+    object_ref: Option<String>,
 }
 
 /// Every live edge of the source that touches the entity named `name` at either end (RC-055): "all links of
@@ -943,7 +975,8 @@ pub async fn read_by_name(
                 se.id AS subject_id, se.canonical_name AS subject_name, st.key AS subject_kind,
                 oe.id AS object_id, oe.canonical_name AS object_name, ot.key AS object_kind,
                 lower(m.subject_lines) AS s_from, upper(m.subject_lines) - 1 AS s_to,
-                lower(m.object_lines) AS o_from, upper(m.object_lines) - 1 AS o_to
+                lower(m.object_lines) AS o_from, upper(m.object_lines) - 1 AS o_to,
+                m.subject_ref, m.object_ref
            FROM touching t
            JOIN edge_set_members m ON m.fact_id = t.id AND m.source_id = $2
            JOIN relation_types r ON r.id = t.predicate_id
@@ -982,6 +1015,8 @@ pub async fn read_by_name(
             },
             subject_lines: row.s_from.zip(row.s_to).map(|(a, b)| [a, b]),
             object_lines: row.o_from.zip(row.o_to).map(|(a, b)| [a, b]),
+            subject_ref: row.subject_ref,
+            object_ref: row.object_ref,
         });
     }
     Ok(EdgePage {
