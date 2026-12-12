@@ -1547,14 +1547,14 @@ type CarryingPiece = (Uuid, Option<Uuid>, Option<Uuid>);
 /// earliest witness among a typed row's source statements. A fact is recomputed when:
 ///
 /// - the delete voided it or the restore revived it (`always`): its timeline changes with it;
-/// - its witness is empty and one of its evidence rows here carries a date: a witness is a minimum, so taking evidence away never
-///   fills an empty one, and giving evidence back fills it only with a date that evidence carries (RC-062). An empty witness that
-///   nothing here can fill stays as it is, and so does the typed row that follows only such statements; a typed row with an empty
-///   witness that follows a statement recomputed here is recomputed, because the copy of a statement's evidence onto its typed
-///   row leaves the section date behind, so the row's own evidence here shows no date. Before, every fact with
-///   an empty witness was recomputed over all its evidence each time one of its documents was deleted or restored: on
-///   lore-security 93 % of the live open statements have none (the documents of `test-coverage` carry no date), the open step
-///   ran 19,852 times in two days, 32 hours in all, and wrote no row (2026-12-11);
+/// - its witness is empty, and it is a typed row, or an open statement with an evidence row here that carries a date. A
+///   witness is a minimum, so taking evidence away never fills an empty one, and giving evidence back fills it only with a date
+///   that evidence carries (RC-062): an open statement's empty witness that nothing here can fill stays as it is. Only open
+///   statements are left out. They sit on no uniqueness timeline, which a recompute also tidies, and a typed row's copied
+///   evidence keeps no section date, so its own evidence does not show what its statements can give it. Before, every fact
+///   with an empty witness was recomputed, an open statement over all its evidence, each time one of its documents was deleted
+///   or restored: on lore-security 93 % of the live open statements have none (the documents of `test-coverage` carry no
+///   date), the open step ran 19,852 times in two days, 32 hours in all, and wrote no row (2026-12-11);
 /// - one of its evidence rows here is dated no later than its witness, each row read by the earliest date it could stand for (its
 ///   section's, its version's, its document's): taking it away or giving it back can move the minimum;
 /// - it is a typed row following a statement recomputed above whose witness, or evidence here, is no later than the row's;
@@ -1608,6 +1608,7 @@ async fn witnesses_that_can_move_tx(
              SELECT f.id, f.attested_from FROM facts f
               WHERE f.kb_id = $1 AND f.id = ANY($3)
                 AND (f.id = ANY($4)
+                     OR (f.attested_from IS NULL AND f.layer <> 'open')
                      OR EXISTS (SELECT 1 FROM earliest h
                                  WHERE h.fact_id = f.id
                                    AND (h.at <= f.attested_from
@@ -1628,16 +1629,15 @@ async fn witnesses_that_can_move_tx(
                JOIN facts t ON t.id = src.fact_id
               WHERE t.kb_id = $1 AND t.id = ANY($3)
                 AND (s.attested_from IS NULL
-                     OR t.attested_from IS NULL
                      OR s.attested_from <= t.attested_from
                      OR EXISTS (SELECT 1 FROM earliest h
                                  WHERE h.fact_id = s.id AND h.at <= t.attested_from))
          )
          SELECT id, false FROM moving
          UNION ALL
-         -- an empty witness that nothing here can fill, and that follows no statement recomputed here, stays empty
+         -- an open statement's empty witness that nothing here can fill stays empty
          SELECT f.id, true FROM facts f
-          WHERE f.kb_id = $1 AND f.id = ANY($3) AND f.attested_from IS NULL
+          WHERE f.kb_id = $1 AND f.id = ANY($3) AND f.attested_from IS NULL AND f.layer = 'open'
             AND NOT EXISTS (SELECT 1 FROM moving m WHERE m.id = f.id)",
     )
     .bind(kb_id)

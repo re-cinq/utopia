@@ -1,4 +1,4 @@
-# RC-062 · An empty witness is recomputed only when the document can fill it
+# RC-062 · An open statement's empty witness is recomputed only when the document can fill it
 
 > re:cinq fork only. Status: proposed 2026-12-12. Upstream: not yet proposed.
 
@@ -27,17 +27,25 @@ An empty witness is the minimum over no date.
 
 ## Decision
 
-**A fact whose witness is empty is recomputed only when one of its evidence rows on this document carries a date**
-(its section's, its version's or its document's, the same reading the narrowing uses for a dated witness), or when the
-change voided or revived it (`always`), or when it follows a statement recomputed here.
+**An open statement whose witness is empty is recomputed only when one of its evidence rows on this document carries a
+date** (its section's, its version's or its document's, the same reading the narrowing uses for a dated witness), or
+when the change voided or revived it (`always`).
 
-- Taking a document away removes evidence. It cannot give a date to a fact that has none.
+- Taking a document away removes evidence. It cannot give a date to a statement that has none.
 - Giving a document back adds its evidence. It can fill an empty witness only with a date that evidence carries.
-- A fact with an empty witness that the document cannot fill is left out of the recompute, and is not looked for among
-  the facts whose witness needs a carrying piece: an empty witness has no piece to carry it.
-- A typed row with an empty witness that follows a statement recomputed here is recomputed whatever its own evidence
-  shows. The copy of a statement's evidence onto its typed row leaves the section date behind, so the row's evidence on
-  an undated document shows no date even when the statement that comes back is dated by its section.
+- An open statement with an empty witness that the document cannot fill is left out of the recompute, and is not looked
+  for among the facts whose witness needs a carrying piece: an empty witness has no piece to carry it.
+
+**Typed rows with an empty witness are recomputed as before.** Two things a recompute does for them do not follow from
+their own evidence here:
+
+- A typed row's copied evidence keeps no section date. Its evidence on an undated document shows no date even when the
+  statement it follows is dated by its section.
+- `reattest_facts` also tidies the uniqueness timelines of the facts it is given. A typed row can sit on one. An open
+  statement has no relation type and sits on none.
+
+The open step is where the work was: it reads all evidence of each statement, a typed row that follows statements is
+read from its sources.
 
 The other writers of a witness are unchanged. New dated evidence moves the witness when it is written
 (`attest_earlier`). A document that takes a new date recomputes the rows dated by their documents and queues the ones
@@ -47,9 +55,10 @@ with an empty witness itself (`queue_redated_tx`, RC-028); it leaves open statem
 
 - Deleting or restoring an undated document no longer reads all evidence of the statements it cites. On lore-security
   that is nearly all of the open step's work.
-- A `reattest_facts` task holds fewer facts, and a narrowing that leaves none queues no task.
-- An empty witness that is wrong, with dated live evidence on another document, was repaired before whenever one of the
-  fact's documents was deleted or restored. It is no longer repaired by an undated document. No such row was written in
+- A `reattest_facts` task holds fewer facts, and a narrowing that leaves none queues no task. The typed rows with an
+  empty witness are still in it.
+- An open statement's empty witness that is wrong, with dated live evidence on another document, was repaired before
+  whenever one of its documents was deleted or restored. It is no longer repaired by an undated document. No such row was written in
   19,852 runs, so none was repaired in that time either.
 - The test `an_empty_witness_is_recomputed_only_when_the_document_can_fill_it` deletes and restores an undated and a
   dated document, checks which facts are queued, and checks after each step that recomputing every fact moves nothing.

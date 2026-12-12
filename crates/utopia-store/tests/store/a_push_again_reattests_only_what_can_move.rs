@@ -6,8 +6,9 @@
 //! - After any delete or restore of any one document, recomputing every fact of the base moves nothing: the facts that were left out had nothing to move;
 //! - A fact is left out only while a live piece elsewhere carries its witness: a witness an earlier pass left too early, a row whose dated documents
 //!   are all gone, and a fact whose carrying document another transaction is changing right now are recomputed.
-//! - A fact whose witness is empty is recomputed only when the document carries a date that could fill it (RC-062): deleting or restoring
-//!   an undated document leaves it and the typed row that follows it out, and restoring a dated document fills it.
+//! - An open statement whose witness is empty is recomputed only when the document carries a date that could fill it (RC-062): deleting or
+//!   restoring an undated document leaves it out, and restoring a dated document fills it. A typed row with an empty witness is recomputed
+//!   as before.
 //!
 //! Without `UTOPIA_DATABASE_URL` it skips rather than fails. It sets up and tears down its own data and never touches an existing database.
 
@@ -343,8 +344,9 @@ async fn a_witness_older_than_the_document_is_not_recomputed() -> anyhow::Result
     Ok(())
 }
 
-/// RC-062: an empty witness is a minimum over no date. Taking an undated document away or giving it back cannot fill it, so the facts
-/// that cite it are not recomputed; a document that carries a date still fills it when it comes back.
+/// RC-062: an empty witness is a minimum over no date. Taking an undated document away or giving it back cannot fill it, so the open
+/// statements that cite it are not recomputed; a document that carries a date still fills it when it comes back. The typed row with an
+/// empty witness is recomputed as before.
 #[tokio::test]
 async fn an_empty_witness_is_recomputed_only_when_the_document_can_fill_it() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
@@ -450,13 +452,13 @@ async fn an_empty_witness_is_recomputed_only_when_the_document_can_fill_it() -> 
     assert_eq!(witness_of(dated_in_may), Some(Some(day(2026, 5, 1))));
     assert_eq!(
         queued[0],
-        Vec::<Uuid>::new(),
-        "deleting an undated document recomputes no fact"
+        vec![follows_never_dated],
+        "deleting an undated document recomputes no open statement"
     );
     assert_eq!(
         queued[1],
-        Vec::<Uuid>::new(),
-        "restoring an undated document recomputes no fact"
+        vec![follows_never_dated],
+        "restoring an undated document recomputes no open statement"
     );
     assert_eq!(
         queued[2],
