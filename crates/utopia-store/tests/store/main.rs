@@ -172,6 +172,7 @@ mod an_exploration_says_what_it_covered;
 mod an_export_carries_the_whole_ledger;
 mod an_extraction_is_queued_once_per_document;
 mod an_identity_name_attaches_by_its_exact_name;
+mod an_identity_name_is_no_duplicate_candidate;
 mod an_identity_name_skips_what_it_must_not_hold;
 mod an_implied_row_reads_the_role_words_of_the_statement_that_implied_it;
 mod an_inference_run_reads_only_what_it_can_use;

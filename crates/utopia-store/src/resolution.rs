@@ -334,7 +334,11 @@ pub async fn resolve_mention(
 ) -> AppResult<Resolution> {
     let mut r = resolve_by_name(pool, kb_id, type_id, raw_name, context, text, exclude).await?;
     if let Some(query) = name_vector {
-        propose_by_name_vector(pool, kb_id, type_id, raw_name, query, exclude, &mut r).await?;
+        // A mention that attached to an entity an identity source names asks for no neighbours:
+        // that entity is no duplicate candidate (RC-065)
+        if r.created || !crate::name_vectors::is_identity_entity(pool, r.entity_id).await? {
+            propose_by_name_vector(pool, kb_id, type_id, raw_name, query, exclude, &mut r).await?;
+        }
     }
     // Pairs already judged "not the same" are not queued again. A newly created entity has no past, so there is nothing to queue and nothing to ask
     if !r.created && !r.reviews.is_empty() {
@@ -968,8 +972,10 @@ async fn containment_reviews(
            AND e.kb_id = $1 AND e.merged_into IS NULL
            AND e.id <> $2
            AND lower(e.canonical_name) <> $3
+           AND NOT {identity}
          ORDER BY char_length(e.canonical_name)
          LIMIT $5",
+        identity = crate::name_vectors::holds_identity_name("e"),
         name_edges = crate::names::word_edges_sql("lower(nf.object_value->>'value')"),
     ))
     .bind(kb_id)
@@ -1305,8 +1311,11 @@ async fn resolve_type_drift(
         }
     }
     reviews.truncate(MAX_DRIFT_REVIEWS);
-    // The drift path also creates an entity in this case; containment is checked as usual
-    reviews.extend(containment_reviews(pool, kb_id, type_id, name, id, context).await?);
+    // The drift path also creates an entity in this case; containment is checked as usual. An identity name
+    // (`may_attach` false) is not: its source says the name is one thing, so it is no short form of another (RC-065)
+    if may_attach {
+        reviews.extend(containment_reviews(pool, kb_id, type_id, name, id, context).await?);
+    }
     Ok(Resolution {
         entity_id: id,
         created: true,
