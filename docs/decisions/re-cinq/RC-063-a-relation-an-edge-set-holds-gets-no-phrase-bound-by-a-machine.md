@@ -63,3 +63,8 @@ answer; once another relation is declared for it, it is judged again.
 - Showing these rows in the review queue. The queue lists no `none` row today, so a person finds them only through the
   binding itself.
 - The cost of the check on a base with many edge rows: for a relation no set holds it reads the base's member rows.
+- A merge that turns a relation's last edge into a self-loop removes its member row, a machine may then bind the
+  phrase, and the undo gives the edge back without the lock or the check; the next set write is then refused.
+- Over `BIND_AT_ONCE_LIMIT`, the ontology and the aligner write `undecided` with no relation before this check sees
+  the relation, so such a signature goes to a person instead of being kept off.
+- A judgment kept off still makes `decide` answer `true`, so the aligner counts it as bound in its tally and log.
