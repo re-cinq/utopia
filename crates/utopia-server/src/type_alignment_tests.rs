@@ -1278,3 +1278,144 @@ async fn saving_a_class_unchanged_asks_the_model_about_no_word_again() -> anyhow
     );
     Ok(())
 }
+
+/// RC-064: a write to a class that changes nothing the model is shown leaves the judgments made against it standing.
+/// A colour is not in the prompt; the edit still moves the class's `updated_at`.
+#[tokio::test]
+async fn a_class_edit_the_model_is_not_shown_asks_about_no_word_again() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![vote(Some("organization")), vote(Some("organization"))]).await?
+    else {
+        return Ok(());
+    };
+    f.run().await?;
+    let version = "SELECT updated_at FROM entity_types WHERE id = $1";
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(version)
+        .bind(f.class)
+        .fetch_one(&f.pool)
+        .await?;
+    utopia_store::ontology::update_entity_type(
+        &f.pool,
+        f.kb,
+        f.class,
+        "Organization",
+        Some("#123456"),
+        "circle",
+        &[],
+        "OLD definition",
+    )
+    .await?;
+    let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(version)
+        .bind(f.class)
+        .fetch_one(&f.pool)
+        .await?;
+    let decided = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.run().await?;
+    let asked = f.requests().len();
+    let kept = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.cleanup().await?;
+    assert_eq!(
+        kept.decided_at, decided.decided_at,
+        "the decision is not rewritten"
+    );
+    assert_eq!(kept.shown_basis(), decided.shown_basis());
+    assert_ne!(
+        kept.basis, decided.basis,
+        "the fingerprint by time follows the class's time"
+    );
+    assert!(after > before, "the edit moved the class's time");
+    assert_eq!(
+        asked, 2,
+        "the round after an edit the model is not shown asks nothing"
+    );
+    Ok(())
+}
+
+/// RC-064, the way in: a decision from before has only the fingerprint by time. Where that still matches, the decision gets the
+/// fingerprint of what the model was shown and the model is not asked. The fingerprint by time is still written beside it.
+#[tokio::test]
+async fn a_decision_from_before_gets_the_new_fingerprint_without_the_model() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![vote(Some("organization")), vote(Some("organization"))]).await?
+    else {
+        return Ok(());
+    };
+    f.run().await?;
+    let written = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    sqlx::query("UPDATE type_bindings SET basis_content = NULL WHERE kb_id = $1")
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    f.run().await?;
+    let asked = f.requests().len();
+    let adopted = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.cleanup().await?;
+    assert!(
+        written.basis.is_some(),
+        "the fingerprint by time is still written"
+    );
+    assert_ne!(written.basis, written.basis_content);
+    assert_eq!(
+        asked, 2,
+        "the model is not asked about a decision whose classes were not written since"
+    );
+    assert_eq!(adopted.basis_content, written.basis_content);
+    assert!(adopted.shown_basis().is_some());
+    assert_eq!(
+        adopted.decided_at, written.decided_at,
+        "the decision itself is not rewritten"
+    );
+    Ok(())
+}
+
+/// RC-064, the way in, the other half: a decision from before whose class was written since is judged again.
+#[tokio::test]
+async fn a_decision_from_before_whose_class_changed_is_judged_again() -> anyhow::Result<()> {
+    let votes = || vote(Some("organization"));
+    let Some(f) = Fx::new(vec![votes(), votes(), votes(), votes()]).await? else {
+        return Ok(());
+    };
+    f.run().await?;
+    sqlx::query("UPDATE type_bindings SET basis_content = NULL WHERE kb_id = $1")
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+    sqlx::query(
+        "UPDATE entity_types SET description = 'NEW definition', updated_at = now() WHERE id = $1",
+    )
+    .bind(f.class)
+    .execute(&f.pool)
+    .await?;
+    f.run().await?;
+    let asked = f.requests().len();
+    let again = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.cleanup().await?;
+    assert_eq!(asked, 4, "both votes are asked again");
+    assert!(again.basis_content.is_some());
+    Ok(())
+}
+
+/// RC-064: a build from before writes `basis` and leaves the fingerprint of what the model was shown as it finds it. That leftover
+/// belongs to an earlier decision and is not taken for this one's.
+#[tokio::test]
+async fn a_decision_a_build_from_before_rewrote_is_not_read_by_a_leftover_fingerprint(
+) -> anyhow::Result<()> {
+    let votes = || vote(Some("organization"));
+    let Some(f) = Fx::new(vec![votes(), votes(), votes(), votes()]).await? else {
+        return Ok(());
+    };
+    f.run().await?;
+    sqlx::query(
+        "UPDATE type_bindings SET basis = 'written by a build from before' WHERE kb_id = $1",
+    )
+    .bind(f.kb)
+    .execute(&f.pool)
+    .await?;
+    let leftover = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.run().await?;
+    let asked = f.requests().len();
+    let again = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    f.cleanup().await?;
+    assert!(leftover.basis_content.is_some() && leftover.shown_basis().is_none());
+    assert_eq!(asked, 4, "both votes are asked again");
+    assert!(again.shown_basis().is_some());
+    Ok(())
+}
