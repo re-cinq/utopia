@@ -38,7 +38,7 @@ Whichever comes second sees what the first committed: the binding is kept off, o
 
 **The ontology does not propose it again.** A signature the ontology was kept from binding counts as settled while the
 relation still declares it, so the next push does not count the base's signatures to reach the same answer.
-([validated by a_signature_kept_off_a_relation_an_edge_set_holds_is_not_proposed_again](../../../crates/utopia-server/src/phrase_alignment_declared_tests.rs))
+([validated by a_signature_kept_off_a_relation_an_edge_set_holds_is_not_proposed_again](../../../crates/utopia-server/src/phrase_alignment_declared_tests.rs)) The ontology agent does not propose a shape for it either: the signature has its relation.
 
 ## Consequences
 

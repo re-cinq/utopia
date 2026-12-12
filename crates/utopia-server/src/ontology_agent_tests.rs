@@ -1528,4 +1528,10 @@ fn a_binding_the_ontology_took_back_is_not_put_to_the_agent() {
     assert!(shape_is_proposable(&binding("undecided", false)));
     assert!(!shape_is_proposable(&binding("bound", false)));
     assert!(!shape_is_proposable(&binding("none", true)));
+    // RC-063: kept off a relation an edge set holds, it has its relation already
+    let kept = phrase_bindings::Binding {
+        kept_for_edges: true,
+        ..binding("none", false)
+    };
+    assert!(!shape_is_proposable(&kept));
 }
