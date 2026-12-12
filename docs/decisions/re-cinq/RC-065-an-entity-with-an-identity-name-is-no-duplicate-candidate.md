@@ -39,7 +39,8 @@ what containment matches (#1331, #1357) and did not exempt identity names.
 **An entity that holds a live identity name is not offered as a duplicate candidate, and is not searched for
 candidates when it is created.** The rule is stated for the entity, not for one channel:
 
-1. `resolve_identity_name` creates a missing identity name without running `containment_reviews`. The type-drift
+1. `resolve_identity_name` creates a missing identity name without running `containment_reviews`; where two or
+   more holders send it down the profile path, the containment pairs of the entity that path creates are dropped. The type-drift
    review of 0071 decision 3 (the same name under another class) stays.
 2. `containment_reviews` does not return an entity that holds an identity name, also when the name that matched is a
    prose alias of it.
@@ -59,6 +60,12 @@ merge any two entities on the review page.
   `src/range.ts`) is no longer proposed as its duplicate. Before, such a proposal reached a person in 0.7 % of the
   verdicts and was never applied by the machine.
 - Pairs already pending are not touched by this decision. They are closed by a later one.
+- A missing identity name no longer costs a containment scan. Read-only on lore-security the scan took about 0.5 s
+  per name, and it ran for every pushed name that was new.
+- The scan that stays (a new prose name) probes each matching entity once more: 0.46 s before and 0.77 s after for a
+  name that 3,155 name facts contain, 0.53 s and 0.57 s for one that 3 contain.
+- `nearest` filters identity entities after it took the `k * 4` nearest vectors. Should all of those be prose aliases
+  of identity entities, a prose neighbour behind them is missed.
 - A new recall channel has to apply the same rule. `name_vectors::holds_identity_name` is the one place that says what
   an identity entity is for recall.
 
@@ -73,6 +80,7 @@ merge any two entities on the review page.
 ## Tests
 
 - `a_new_identity_name_is_not_paired_with_the_prose_names_around_it` (1).
+- `an_identity_name_split_from_two_holders_is_not_paired_by_containment` (1, the path with two or more holders).
 - `a_prose_name_contained_in_an_identity_name_pairs_only_with_the_prose_name_that_contains_it` (2).
 - `an_identity_entity_is_not_contained_by_the_prose_alias_it_also_carries` (2).
 - `an_identity_entity_is_not_a_neighbour_by_the_vector_of_its_prose_alias` (3).

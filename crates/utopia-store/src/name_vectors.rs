@@ -261,6 +261,9 @@ pub(crate) async fn is_identity_entity(pool: &PgPool, entity_id: Uuid) -> AppRes
 /// The inner layer takes the `k * 4` nearest in a shape the index can serve, and the outer layer then filters on the state of the fact and entity — filtering
 /// inside would stop the index being used (0035); taking four times as many leaves headroom for the filter, and name-fact invalidation and entity merges
 /// are both uncommon, so usually not a single one gets filtered out
+///
+/// An entity that holds an identity name is filtered in the outer layer as well (RC-065). Only a prose alias of such an
+/// entity has a vector, which is uncommon too; should the nearest `k * 4` all be such aliases, a prose neighbour behind them is missed
 pub async fn nearest(pool: &PgPool, kb_id: Uuid, query: &[f32], k: usize) -> AppResult<Vec<Near>> {
     let dims = query.len();
     if dims == 0 || k == 0 {

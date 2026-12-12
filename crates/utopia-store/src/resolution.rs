@@ -427,7 +427,14 @@ pub async fn resolve_identity_name(
             let keys = recall_keys(&normalized);
             resolve_type_drift(pool, kb_id, type_id, name, &keys, context, exclude, false).await
         }
-        _ => resolve_by_name(pool, kb_id, type_id, raw_name, context, text, exclude).await,
+        _ => {
+            // Two or more holders: the profile path decides, and may create one more. That new entity is an
+            // identity entity too, so the containment pairs the path queued for it are dropped (RC-065)
+            let mut r =
+                resolve_by_name(pool, kb_id, type_id, raw_name, context, text, exclude).await?;
+            r.reviews.retain(|v| !v.reason.starts_with(CONTAINS));
+            Ok(r)
+        }
     }
 }
 
@@ -920,6 +927,9 @@ fn like_escaped(name: &str) -> String {
 /// One row of the containment scan: (id, bare name, type key, type id, profile). The type id is used to compare the ontology's declared disjointness
 type ContainRow = (Uuid, String, Option<String>, Option<Uuid>, Option<Vector>);
 
+/// The reason prefix of a pair the containment search queued.
+const CONTAINS: &str = "contains|";
+
 async fn containment_reviews(
     pool: &PgPool,
     kb_id: Uuid,
@@ -1012,7 +1022,7 @@ async fn containment_reviews(
             ReviewRequest {
                 other_id: id,
                 score,
-                reason: format!("contains|{other_name}"),
+                reason: format!("{CONTAINS}{other_name}"),
                 stage: ReviewStage::Adjudicating,
             }
         })

@@ -171,6 +171,34 @@ async fn a_new_identity_name_is_not_paired_with_the_prose_names_around_it() -> a
 }
 
 #[tokio::test]
+async fn an_identity_name_split_from_two_holders_is_not_paired_by_containment() -> anyhow::Result<()>
+{
+    in_kb(|pool, kb, test| async move {
+        let pushed = chunk(&pool, kb, true).await?;
+        let prose = chunk(&pool, kb, false).await?;
+        entity(&pool, kb, test, "acme lines item", pushed).await?;
+        entity(&pool, kb, test, "acme lines item", pushed).await?;
+        entity(&pool, kb, test, "notes on acme lines item", prose).await?;
+        let unlike_both = [0.0, 1.0, 0.0];
+
+        let third = resolve_identity_name(
+            &pool,
+            kb,
+            Some(test),
+            "acme lines item",
+            Some(&unlike_both),
+            None,
+            &[],
+        )
+        .await?;
+
+        assert_eq!((third.created, others(&third, "contains|")), (true, vec![]));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn an_identity_entity_is_not_contained_by_the_prose_alias_it_also_carries(
 ) -> anyhow::Result<()> {
     in_kb(|pool, kb, test| async move {
