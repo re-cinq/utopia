@@ -1164,3 +1164,117 @@ async fn an_empty_balance_fails_the_run_instead_of_queueing_another() -> anyhow:
     f.cleanup().await?;
     run
 }
+
+/// RC-064: an ontology import that changes nothing about a class leaves the judgments made against it standing.
+/// On 2026-12-12 an import of an ontology whose classes had not changed set every class's `updated_at`, the
+/// fingerprint of every category word no longer matched, and two bases of about 9,000 words each were judged again.
+#[tokio::test]
+async fn an_import_that_changes_no_class_asks_the_model_about_no_word_again() -> anyhow::Result<()>
+{
+    let Some(f) = Fx::new(vec![vote(Some("organization")), vote(Some("organization"))]).await?
+    else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE entity_types SET iri = 'https://example.org/onto#Organization' WHERE id = $1",
+    )
+    .bind(f.class)
+    .execute(&f.pool)
+    .await?;
+    f.run().await?;
+    let asked_first = f.requests().len();
+    // The control: a second round with nothing in between asks nothing
+    f.run().await?;
+    let asked_idle = f.requests().len();
+    // The import the second time round: the same label and description, by IRI
+    let again = utopia_store::ontology::update_type_from_import(
+        &f.pool,
+        f.kb,
+        "https://example.org/onto#Organization",
+        "Organization",
+        "OLD definition",
+        &json!({}),
+    )
+    .await?;
+    f.run().await?;
+    let asked = f.requests().len();
+    let binding = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
+    let class = f.class;
+    f.cleanup().await?;
+    assert_eq!(again, Some(class), "the import found the class by its IRI");
+    assert_eq!(asked_first, 2, "the first round asks both votes");
+    assert_eq!(asked_idle, 2, "a round with nothing changed asks nothing");
+    assert_eq!(
+        asked, 2,
+        "the round after an import that changed nothing asks nothing"
+    );
+    assert_eq!(binding.status, "bound");
+    Ok(())
+}
+
+/// RC-064, the other half: an import that does change what the model was shown makes the word due again.
+#[tokio::test]
+async fn an_import_that_changes_a_class_description_asks_about_its_words_again(
+) -> anyhow::Result<()> {
+    let votes = || vote(Some("organization"));
+    let Some(f) = Fx::new(vec![votes(), votes(), votes(), votes()]).await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE entity_types SET iri = 'https://example.org/onto#Organization' WHERE id = $1",
+    )
+    .bind(f.class)
+    .execute(&f.pool)
+    .await?;
+    f.run().await?;
+    utopia_store::ontology::update_type_from_import(
+        &f.pool,
+        f.kb,
+        "https://example.org/onto#Organization",
+        "Organization",
+        "NEW definition",
+        &json!({}),
+    )
+    .await?;
+    f.run().await?;
+    let asked = f.requests().len();
+    f.cleanup().await?;
+    assert_eq!(
+        asked, 4,
+        "both votes are asked again after the description changed"
+    );
+    Ok(())
+}
+
+/// RC-064: saving a class in the editor as it is leaves the judgments made against it standing.
+#[tokio::test]
+async fn saving_a_class_unchanged_asks_the_model_about_no_word_again() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![vote(Some("organization")), vote(Some("organization"))]).await?
+    else {
+        return Ok(());
+    };
+    f.run().await?;
+    let shape: String = sqlx::query_scalar("SELECT shape FROM entity_types WHERE id = $1")
+        .bind(f.class)
+        .fetch_one(&f.pool)
+        .await?;
+    utopia_store::ontology::update_entity_type(
+        &f.pool,
+        f.kb,
+        f.class,
+        "Organization",
+        None,
+        &shape,
+        &[],
+        "OLD definition",
+    )
+    .await?;
+    f.run().await?;
+    let asked = f.requests().len();
+    f.cleanup().await?;
+    assert_eq!(
+        asked, 2,
+        "the round after a save that changed nothing asks nothing"
+    );
+    Ok(())
+}
