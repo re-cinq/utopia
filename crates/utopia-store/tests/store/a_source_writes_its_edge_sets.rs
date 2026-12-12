@@ -1237,3 +1237,51 @@ async fn neither_the_ontology_nor_the_aligner_binds_a_phrase_to_a_relation_a_set
     })
     .await
 }
+
+/// RC-063: a machine's binding and a relation's first set, at the same time, do not both win. The binding holds
+/// the relation's lock until it commits; the first set waits for it, sees the bound phrase and is refused.
+#[tokio::test]
+async fn a_first_set_written_while_a_machine_binds_the_relation_waits_and_is_refused(
+) -> anyhow::Result<()> {
+    use utopia_store::phrase_bindings::{decide_on, Decision};
+    in_base(|base| async move {
+        let mut tx = base.pool.begin().await?;
+        decide_on(
+            &mut tx,
+            base.kb,
+            &covers_signature(base.class, base.class),
+            Decision {
+                relation_type_id: Some(base.covers),
+                direction: Some("forward"),
+                status: "bound",
+                votes: &json!({ "reason": "declared_relation" }),
+                decided_by: "ontology",
+                basis: None,
+                marks: None,
+                marks_asked: false,
+            },
+        )
+        .await?;
+        let pool = base.pool.clone();
+        let source = base.source.clone();
+        let first = tokio::spawn(async move {
+            edge_sets::write(
+                &pool,
+                &source,
+                "test:a>add",
+                "r",
+                &[covers("o/r:a.test.ts", "o/r:add.ts", None)],
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!first.is_finished(), "the set waits for the binding's lock");
+        tx.commit().await?;
+
+        let refused = first.await?.expect_err("the set must be refused");
+        assert_eq!(code(refused), "predicate_phrase_bound");
+        assert_eq!(base.members("test:a>add").await?, 0);
+        Ok(())
+    })
+    .await
+}

@@ -31,6 +31,15 @@ votes it came with, and with its basis, so the aligner does not ask again.
 **A person still may.** A person who binds such a signature does it on purpose; the next write of a set of that
 relation is then refused, as before.
 
+**A first set and a machine's binding do not both win.** Both take one lock per base and relation
+(`edge_sets::lock_relation`) to the end of their transaction, and the write checks the relation rule again under it.
+Whichever comes second sees what the first committed: the binding is kept off, or the set is refused.
+([validated by a_first_set_written_while_a_machine_binds_the_relation_waits_and_is_refused](../../../crates/utopia-store/tests/store/a_source_writes_its_edge_sets.rs))
+
+**The ontology does not propose it again.** A signature the ontology was kept from binding counts as settled while the
+relation still declares it, so the next push does not count the base's signatures to reach the same answer.
+([validated by a_signature_kept_off_a_relation_an_edge_set_holds_is_not_proposed_again](../../../crates/utopia-server/src/phrase_alignment_declared_tests.rs))
+
 ## Consequences
 
 - After a relation's first set, an ontology import or an alignment round leaves its phrase unbound, and the
@@ -39,11 +48,15 @@ relation is then refused, as before.
   proposes a relation.
 - Statements of that phrase stay untyped (`none`) while the relation is written as edges. That is the point:
   the edges are the relation's facts.
-- The review queue shows the signature as `none` with its reason, so a person sees why it was not bound.
+- The row carries its reason in `votes`, so anyone reading the binding sees why it was not bound.
 
 ## What this does not decide
 
 - How a caller unbinds a relation's existing signatures before its first set. Lore does it through
   `POST /kbs/{kb}/review/alignment/phrases/{binding_id}` as a person's judgment.
-- Whether a relation should stop being written as edges once its last set is deleted. The check reads live
-  member rows, so a relation with no set left is judged as before again.
+- What happens once a relation's last set is deleted. New signatures are judged as before again, since the check
+  reads live member rows; a signature kept off before stays `none` until a person or a change of the relation sends it
+  back to the aligner.
+- Showing these rows in the review queue. The queue lists no `none` row today, so a person finds them only through the
+  binding itself.
+- The cost of the check on a base with many edge rows: for a relation no set holds it reads the base's member rows.

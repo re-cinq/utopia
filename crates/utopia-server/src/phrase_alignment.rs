@@ -225,6 +225,9 @@ fn settled(
         // does not judge it either. A vote of "none" would take it out of the queue, and the next push would count
         // the base again to put it back
         || (b.decided_by == "ontology" && b.left_for_size && declared(sig, props, closure).is_some())
+        // Kept off a relation an edge set holds (RC-063): while the relation is still declared, the ontology does not
+        // propose it again on every push, which would count the base's signatures to reach the same answer
+        || (b.decided_by == "ontology" && b.kept_for_edges && declared(sig, props, closure).is_some())
 }
 
 /// Among these signatures, those the ontology can judge (`declared`), and that no one has judged yet nor judged against the relation currently declared (`settled`).

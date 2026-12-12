@@ -270,6 +270,9 @@ pub struct Binding {
     /// The ontology bound this signature and took the binding back once the relation stopped declaring it
     /// ([`NO_LONGER_DECLARED`], RC-056). Nobody is asked about it again: not the aligner, not the ontology agent
     pub withdrawn: bool,
+    /// The ontology or the aligner proposed a relation an edge set holds, and the judgment was written as `none`
+    /// instead ([`RELATION_WRITTEN_AS_EDGES`], RC-063)
+    pub kept_for_edges: bool,
 }
 
 /// The reason (`votes.reason`) on a binding the ontology made and took back because the relation no longer declares
@@ -306,7 +309,8 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
                 relation_type_id, direction, status, decided_at, decided_by, basis, marks,
                 marks_asked_at,
                 COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size,
-                COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn
+                COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn,
+                COALESCE(votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -374,7 +378,8 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
                 b.relation_type_id, b.direction, b.status, b.decided_at, b.decided_by, b.basis,
                 b.marks, b.marks_asked_at,
                 COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size,
-                COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn
+                COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn,
+                COALESCE(b.votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -550,6 +555,18 @@ async fn decide_with_delivery_budget(
 /// The reason a binding the ontology or the aligner proposed was written as `none` instead (RC-063).
 pub const RELATION_WRITTEN_AS_EDGES: &str = "relation_written_as_edges";
 
+/// [`written_as_edges`] under the relation's lock (`edge_sets::lock_relation`), held to the end of the caller's
+/// transaction: a first set of the relation written at the same time either commits before this reads, and is seen,
+/// or waits and then finds this binding and is refused. Without it both could pass their check and commit.
+async fn written_as_edges_locked(
+    connection: &mut sqlx::PgConnection,
+    kb_id: Uuid,
+    relation_type_id: Uuid,
+) -> AppResult<bool> {
+    crate::edge_sets::lock_relation(&mut *connection, kb_id, relation_type_id).await?;
+    written_as_edges(connection, kb_id, relation_type_id).await
+}
+
 /// Whether an edge set of the base holds a fact of this relation (RC-055): its edges and a statement must not
 /// share it, so nothing but a person binds a phrase to it.
 async fn written_as_edges(
@@ -587,7 +604,7 @@ pub async fn decide_on(
     let d = match d.relation_type_id {
         Some(relation)
             if d.decided_by != "person"
-                && written_as_edges(&mut *connection, kb_id, relation).await? =>
+                && written_as_edges_locked(&mut *connection, kb_id, relation).await? =>
         {
             kept_off = serde_json::json!({
                 "reason": RELATION_WRITTEN_AS_EDGES,
@@ -756,6 +773,7 @@ mod size_limit_tests {
             marks_asked_at: None,
             left_for_size: false,
             withdrawn: false,
+            kept_for_edges: false,
         }
     }
 
