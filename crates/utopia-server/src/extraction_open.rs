@@ -1240,6 +1240,8 @@ pub(crate) async fn run_open(
     let pool = &state.pool;
     let document_id = doc.id;
     let kb_id = kb.id;
+    // Where the task's time goes, step by step, logged at its end
+    let mut times = crate::step_times::StepTimes::start();
     // Tell this document's story from the start in this round; clear the old signals first (re-extraction counts automatically)
     let _ = utopia_store::extraction_drops::clear_for_document(pool, document_id).await;
     let attested_at = dated_at(doc);
@@ -1251,6 +1253,7 @@ pub(crate) async fn run_open(
         utopia_store::documents::opening_chunk(pool, document_id).await?
     };
     let mut pending_count = 0usize;
+    times.lap("setup");
 
     // Named things this document has already recognized, sorted by first appearance, sent into the prompts of later chunks;
     // statements point to them by name. Described things are not on this list: "a hospital" in the next chunk may not refer to the same one
@@ -1261,6 +1264,7 @@ pub(crate) async fn run_open(
     // entity only: when the model lists that name in `e` again it is taken back directly, without resolving; a name on two entities (split by a person) resolves as usual
     let mut doc_entities =
         utopia_store::resolution::named_entities_of_document(pool, kb_id, document_id).await?;
+    times.lap("named_entities");
     let mut known_by_name: HashMap<String, Uuid> = HashMap::new();
     let mut seeded: HashMap<String, Option<Uuid>> = HashMap::new();
     for (id, _, name) in &doc_entities {
@@ -1277,6 +1281,7 @@ pub(crate) async fn run_open(
         .collect();
     // Category words already bound to a class (0044 alignment, first slice): mentions go into resolution carrying their class, so same-name different-class ones can be told apart
     let bound_types = utopia_store::type_bindings::bound_map(pool, kb_id).await?;
+    times.lap("bound_map");
     // Described things are reused within this document by their description text: "the northern wing" said three times in one chunk is one thing.
     // A re-extraction too (#1534): the same description made in this document last time is taken back, and it stays out of the prompt list
     let mut described: HashMap<String, Uuid> = HashMap::new();
@@ -1285,6 +1290,7 @@ pub(crate) async fn run_open(
     {
         described.entry(name_key(&text)).or_insert(id);
     }
+    times.lap("described_entities");
     let mut handled_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
     let mut ambiguous_bare_cache: HashMap<String, Uuid> = HashMap::new();
     let mut touched_names: HashSet<String> = HashSet::new();
@@ -1302,6 +1308,7 @@ pub(crate) async fn run_open(
         Vec::new()
     };
     let mut carried_by_chunk: Vec<HashMap<usize, Uuid>> = Vec::new();
+    times.lap("earlier_facts");
 
     // The embedding client for name vectors (0041 decision 3, channel 2). If no embedding model is configured it is None: recall falls back to
     // literal equality, and extraction proceeds as usual
@@ -1344,6 +1351,7 @@ pub(crate) async fn run_open(
         } else {
             Default::default()
         };
+        times.lap("carried_entities");
         let parsed = match call_and_parse_one_chunk(
             state,
             settings,
@@ -1362,8 +1370,12 @@ pub(crate) async fn run_open(
         .await?
         {
             Some(p) => p,
-            None => continue,
+            None => {
+                times.lap("parse");
+                continue;
+            }
         };
+        times.lap("parse");
         // During the model's reply a rebuild may have deleted the entities in the cache (#1361); the old reply must not write facts or mark the chunk complete
         if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
             tracing::info!(%document_id, "extraction task was taken over by a newer round, exiting before persisting");
@@ -1412,6 +1424,7 @@ pub(crate) async fn run_open(
                 &PushedRaw::parse(&chunk.text).statements,
             )
             .await?;
+            times.lap("carry_over");
             carried_by_chunk.push(statements.clone());
             Carried {
                 statements,
@@ -1451,6 +1464,7 @@ pub(crate) async fn run_open(
             &mut touched_names,
         )
         .await?;
+        times.lap("apply");
         // The versions before the one just carried over are read by no re-push again: drop their memos (RC-016).
         // After the writes, so its lock never holds them back past a concurrent delete.
         // A failure costs nothing but disk, and the daily pass comes back for it
@@ -1458,6 +1472,7 @@ pub(crate) async fn run_open(
             if let Err(e) = utopia_store::pushed_memo::forget_older(pool, document_id).await {
                 tracing::warn!(%document_id, error = %e, "failed to forget the memos of older versions");
             }
+            times.lap("forget_older");
         }
     }
 
@@ -1465,6 +1480,7 @@ pub(crate) async fn run_open(
     for name in &touched_names {
         utopia_store::resolution::refresh_disambiguators(pool, kb_id, name).await?;
     }
+    times.lap("disambiguators");
     if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
         tracing::info!(%document_id, "extraction task was taken over by a newer round, exiting during wrap-up");
         return Ok(work);
@@ -1529,6 +1545,7 @@ pub(crate) async fn run_open(
         .await?;
         work.resolve_time_queued = true;
     }
+    times.lap("time");
     // Category words not yet bound when this extraction began, but bound midway: their class is applied to the entities built later in this document
     // (`bound_types` is a copy read at the start of extraction; the projection at the moment of writing cannot see entities built afterwards)
     let caught_up = if alignment_rounds_run(settings) {
@@ -1547,6 +1564,7 @@ pub(crate) async fn run_open(
         // Without a chat model no alignment round runs its base-wide pass, so the document still does it itself
         utopia_store::type_bindings::apply_bound(pool, kb_id).await?
     };
+    times.lap("apply_bound");
     if caught_up > 0 {
         tracing::info!(%document_id, entities = caught_up, "class bound during extraction was applied to entities created later");
     }
@@ -1557,11 +1575,13 @@ pub(crate) async fn run_open(
         serde_json::json!({ "kb_id": kb_id }),
     )
     .await?;
+    times.lap("queue_align_types");
     // Pushed documents (0054): when the phrase exactly matches the signature of a declared relation, the ontology judges it on the spot (#1242); queue another
     // materialization, since under a bound signature newly arriving statements become typed rows without waiting for the aligner to finish; in a library without a chat model the aligner
     // never finishes. If one is already queued it is not duplicated: pushing a hundred documents computes it only once
     if pushed {
         let bound = crate::phrase_alignment::bind_declared(pool, kb_id, document_id).await?;
+        times.lap("bind_declared");
         if bound > 0 {
             tracing::info!(%document_id, bound, "pushed phrase is bound by the declared relation");
         }
@@ -1571,6 +1591,7 @@ pub(crate) async fn run_open(
             serde_json::json!({ "kb_id": kb_id }),
         )
         .await?;
+        times.lap("queue_materialize");
         // The entry is the contract (RC-006): the new version has read every chunk, and facts it no longer states are closed here.
         // A re-push whose chunks carried over every fact its earlier versions remember dropped nothing, so it left nothing to close
         // (RC-048): the close reads the document's every evidence row to find that out, which is most of a re-push's extraction
@@ -1583,6 +1604,7 @@ pub(crate) async fn run_open(
             if closing.closed > 0 {
                 tracing::info!(%document_id, closed = closing.closed, "the new version of a pushed entry closes facts it no longer states");
             }
+            times.lap("close");
         }
     }
     // Only wake people when something was added to the queue: the Review count and the confirmation card in the conversation both depend on this signal
@@ -1595,6 +1617,7 @@ pub(crate) async fn run_open(
     // Identity source (0071 decision 5): a name vector written in prose earlier, which this document gives identity evidence for, is deleted
     if identity {
         utopia_store::name_vectors::drop_for_document(pool, document_id).await?;
+        times.lap("drop_name_vectors");
     }
     // Name vectors: the name facts this document newly wrote get their vectors filled in (0041 decision 3, channel 2). They are filled in a per-library
     // `embed_names` task that de-duplicates (#1296): finding names that still lack vectors means scanning the library's name facts, and during a push of hundreds of documents
@@ -1633,11 +1656,13 @@ pub(crate) async fn run_open(
     if needs_adjudication || human_reviews_found {
         state.emit_review(kb_id);
     }
+    times.lap("queue_rest");
     if let Some(msg) = incomplete {
         return Err(anyhow::anyhow!(msg));
     }
     tracing::info!(%document_id, statements = statement_count, statements_written = work.statements_written,
-        names_recorded = work.names_recorded, resolve_time = work.resolve_time_queued, close = work.close_ran, "open graph extraction complete");
+        names_recorded = work.names_recorded, resolve_time = work.resolve_time_queued, close = work.close_ran,
+        total_ms = times.total_ms(), steps = %times, "open graph extraction complete");
     Ok(work)
 }
 

@@ -47,6 +47,7 @@ mod rss_full_content;
 mod scenario_packs;
 mod search_recovery;
 mod state;
+mod step_times;
 mod telemetry;
 mod ticket;
 #[cfg(test)]
