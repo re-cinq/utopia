@@ -78,6 +78,18 @@ fn covers(subject: &str, object: &str, object_lines: Option<[i32; 2]>) -> Edge {
         object: file(object),
         subject_lines: None,
         object_lines,
+        subject_ref: None,
+        object_ref: None,
+    }
+}
+
+/// `covers` with the caller's references on both ends (RC-055 amendment)
+fn covers_ref(subject: &str, subject_ref: &str, object: &str, object_ref: &str) -> Edge {
+    Edge {
+        subject_lines: Some([4, 4]),
+        subject_ref: Some(subject_ref.into()),
+        object_ref: Some(object_ref.into()),
+        ..covers(subject, object, None)
     }
 }
 
@@ -1096,6 +1108,138 @@ async fn a_set_of_two_thousand_edges_with_known_names_is_one_short_write() -> an
         );
         // A bound against a write that grew with the base, not a benchmark: a shared CI machine is slow
         assert!(first_took.as_secs() < 20 && replace_took.as_secs() < 20, "{first_took:?} {replace_took:?}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_reference_on_each_end_is_kept_read_back_and_tells_two_edges_on_one_line_apart(
+) -> anyhow::Result<()> {
+    in_base(|base| async move {
+        // Two sentences on one line of a spec, each validated by the same test file: one triple, the same
+        // lines, two edges told apart by the reference only
+        let first = covers_ref("o/r:specs/a.md", "#s:fr1", "o/r:a.test.ts", "aaaa1111");
+        let second = covers_ref("o/r:specs/a.md", "#s:fr2", "o/r:a.test.ts", "bbbb2222");
+        let written = base
+            .write("doc:specs/a.md", "r1", &[first.clone(), second, first])
+            .await?;
+        assert_eq!((written.edges, written.facts_created), (2, 1));
+        assert_eq!(base.members("doc:specs/a.md").await?, 2);
+
+        let page = edge_sets::read_by_name(
+            &base.pool,
+            base.kb,
+            base.source.id,
+            "o/r:a.test.ts",
+            None,
+            1000,
+        )
+        .await?;
+        let mut seen: Vec<_> = page
+            .edges
+            .iter()
+            .map(|e| (e.subject_ref.clone(), e.object_ref.clone(), e.subject_lines))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                (Some("#s:fr1".into()), Some("aaaa1111".into()), Some([4, 4])),
+                (Some("#s:fr2".into()), Some("bbbb2222".into()), Some([4, 4])),
+            ]
+        );
+
+        // A set written without references reads them as absent
+        base.write(
+            "test:b>add",
+            "r",
+            &[covers("o/r:b.test.ts", "o/r:add.ts", None)],
+        )
+        .await?;
+        let plain = edge_sets::read_by_name(
+            &base.pool,
+            base.kb,
+            base.source.id,
+            "o/r:b.test.ts",
+            None,
+            10,
+        )
+        .await?;
+        assert_eq!(
+            (
+                plain.edges[0].subject_ref.clone(),
+                plain.edges[0].object_ref.clone()
+            ),
+            (None, None)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_merge_and_its_undo_keep_each_edges_references() -> anyhow::Result<()> {
+    in_base(|base| async move {
+        base.write(
+            "a",
+            "r",
+            &[covers_ref("o/r:x.ts", "x-ref", "o/r:z.ts", "z-from-x")],
+        )
+        .await?;
+        base.write(
+            "b",
+            "r",
+            &[covers_ref("o/r:y.ts", "y-ref", "o/r:z.ts", "z-from-y")],
+        )
+        .await?;
+        let entity = |name: &'static str| {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM entities WHERE kb_id = $1 AND canonical_name = $2",
+            )
+            .bind(base.kb)
+            .bind(name)
+            .fetch_one(&base.pool)
+        };
+        let (x, y) = (entity("o/r:x.ts").await?, entity("o/r:y.ts").await?);
+        let refs = || async {
+            let page = edge_sets::read_by_name(
+                &base.pool,
+                base.kb,
+                base.source.id,
+                "o/r:z.ts",
+                None,
+                1000,
+            )
+            .await?;
+            let mut seen: Vec<_> = page
+                .edges
+                .iter()
+                .map(|e| (e.set.clone(), e.subject_ref.clone(), e.object_ref.clone()))
+                .collect();
+            seen.sort();
+            anyhow::Ok(seen)
+        };
+        let expected = vec![
+            (
+                "a".to_string(),
+                Some("x-ref".to_string()),
+                Some("z-from-x".to_string()),
+            ),
+            (
+                "b".to_string(),
+                Some("y-ref".to_string()),
+                Some("z-from-y".to_string()),
+            ),
+        ];
+
+        let merge =
+            utopia_store::resolution::merge_entities(&base.pool, base.kb, y, x, None, "test")
+                .await?;
+        let merged = refs().await?;
+        utopia_store::resolution::revert_merge(&base.pool, base.kb, merge).await?;
+
+        assert_eq!((merged, refs().await?), (expected.clone(), expected));
         Ok(())
     })
     .await
