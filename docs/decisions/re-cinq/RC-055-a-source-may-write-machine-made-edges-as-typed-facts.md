@@ -130,6 +130,29 @@ The route is built as decided above: migration `9029`, `utopia_store::edge_sets`
 
 **Tests.** `crates/utopia-store/tests/store/a_source_writes_its_edge_sets.rs` (replace, unchanged, shrink, what holds a fact, a damaged set, the door and the relation rule, two writers of one set, two sets with one new triple, a fact handed from one set to another, never adopting a statement's row, the retire step, document deletion, the interval correction, source deletion, the read by name, the identity marks, the measurement) and `crates/utopia-server/src/api/edge_sets_routes_tests.rs` (the key, `404` for another source, the `422`s over HTTP, write, read and delete end to end, no run and no job).
 
+## Amendment 12 Dec 2026: an end carries the caller's reference
+
+**Context.** At the node level Lore agreed on, an edge joins two files and carries the lines of each end. Lines
+alone do not name the thing the caller meant:
+
+- two sentences on one line of a spec, each validated by the same test file, are one triple at the same lines,
+  so the set held them as one edge;
+- once a sentence is inserted above a statement, or a definition moves, the lines point at another place until
+  the caller writes the set again. Lore's statement items avoid this by naming statements and code links by a
+  stable name or hash and resolving it at read time.
+
+**Decision.** Each end of an edge may carry `subject_ref` / `object_ref`: text the caller chooses, at most
+`MAX_REF_BYTES` (512) bytes, not empty, no NUL (`422 field_too_long`, `missing_field`, `bad_field`). Utopia stores it on
+the member row, returns it with the edge in the read by name, and never reads or resolves it. It is part of the
+edge's identity: the same triple at the same lines with two references is two member rows (migration 9034
+rebuilds the unique index with both columns). A merge moves it with the row and its undo gives it back.
+([validated by a_reference_on_each_end_is_kept_read_back_and_tells_two_edges_on_one_line_apart](../../../crates/utopia-store/tests/store/a_source_writes_its_edge_sets.rs),
+[validated by a_merge_and_its_undo_keep_each_edges_references](../../../crates/utopia-store/tests/store/a_source_writes_its_edge_sets.rs),
+[validated by the_door_takes_a_reference_on_each_end_and_refuses_one_over_the_bound](../../../crates/utopia-server/src/api/edge_sets_routes_tests.rs))
+
+A caller that sends no reference gets what it got before. The revision stays the caller's hash: a caller that
+uses references puts them into it, or a write that only changed a reference answers `unchanged`.
+
 ## Consequences
 
 - A full coverage import is one bounded request per (test file, covered file) pair, a few hundred milliseconds each, with no job behind it.
