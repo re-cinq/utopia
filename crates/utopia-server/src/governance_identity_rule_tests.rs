@@ -14,7 +14,7 @@ struct Outcome {
 
 /// One pair waiting for a person, its left side named by a source that does or does not declare its
 /// names identities, governed once against a model that would say `different`.
-async fn govern_one_pair(identity: bool) -> anyhow::Result<Option<Outcome>> {
+async fn govern_one_pair(identity: bool, reason: &str) -> anyhow::Result<Option<Outcome>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
@@ -72,7 +72,7 @@ async fn govern_one_pair(identity: bool) -> anyhow::Result<Option<Outcome>> {
             left,
             right,
             0.4,
-            "contains|parses a range",
+            reason,
             utopia_store::resolution::ReviewStage::Human,
         )
         .await?;
@@ -131,7 +131,7 @@ async fn govern_one_pair(identity: bool) -> anyhow::Result<Option<Outcome>> {
 
 #[tokio::test]
 async fn a_pair_with_an_identity_side_is_kept_without_asking_the_model() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(true).await? else {
+    let Some(outcome) = govern_one_pair(true, "contains|parses a range").await? else {
         return Ok(());
     };
 
@@ -148,7 +148,7 @@ async fn a_pair_with_an_identity_side_is_kept_without_asking_the_model() -> anyh
 
 #[tokio::test]
 async fn a_pair_of_two_prose_names_is_still_put_to_the_model() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(false).await? else {
+    let Some(outcome) = govern_one_pair(false, "contains|parses a range").await? else {
         return Ok(());
     };
 
@@ -156,5 +156,19 @@ async fn a_pair_of_two_prose_names_is_still_put_to_the_model() -> anyhow::Result
         (outcome.review.0.as_str(), outcome.model_calls),
         ("kept", 1)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pair_held_for_a_person_or_queued_for_type_drift_is_not_kept_by_the_rule(
+) -> anyhow::Result<()> {
+    for reason in ["escalate_identity", "type_drift|project vs organization"] {
+        let Some(outcome) = govern_one_pair(true, reason).await? else {
+            return Ok(());
+        };
+
+        assert_eq!(outcome.model_calls, 1, "{reason}");
+        assert_ne!(outcome.review.1, "identity_name", "{reason}");
+    }
     Ok(())
 }

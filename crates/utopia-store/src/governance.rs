@@ -723,6 +723,57 @@ pub async fn identity_entities(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Whether the identity rule (RC-066) covers a pair with this reason: only the pairs the two recall channels queued
+/// that RC-065 closes. A pair held for a person (`escalate_…`, `proposed`), a type-drift review (0071 decision 3)
+/// and a same-name tie stay for whoever they were meant for.
+pub fn identity_rule_covers(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.starts_with("contains|"))
+        || utopia_core::review_reasons::similarity_proposed(reason)
+}
+
+/// Keeps one pending pair apart by the identity rule and writes its ledger decision, in one statement: the pair is
+/// closed only while it is still pending and one side still holds an identity name, and never without its decision.
+/// `None` = nothing was closed (a person ruled meanwhile, or the source no longer declares its names identities).
+pub async fn keep_identity_pair(
+    pool: &PgPool,
+    kb_id: Uuid,
+    d: NewDecision<'_>,
+) -> AppResult<Option<Uuid>> {
+    let id = Uuid::now_v7();
+    let written: Option<(Uuid,)> = sqlx::query_as(&format!(
+        "WITH closed AS (
+             UPDATE resolution_reviews rr
+                SET status = 'kept', reason = $14, decided_at = now()
+              WHERE rr.id = $4 AND rr.kb_id = $2 AND rr.status = 'pending'
+                AND EXISTS (SELECT 1 FROM entities e
+                             WHERE e.id IN (rr.left_id, rr.right_id) AND {identity})
+          RETURNING rr.id)
+         INSERT INTO agent_decisions
+            (id, kb_id, run_id, target_kind, target_id, action, confidence, reason,
+             precedents, status, merge_id, question, trace, calls)
+         SELECT $1, $2, $3, 'review', closed.id, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM closed
+         RETURNING id",
+        identity = crate::name_vectors::holds_identity_name("e"),
+    ))
+    .bind(id)
+    .bind(kb_id)
+    .bind(d.run_id)
+    .bind(d.target_id)
+    .bind(d.action)
+    .bind(d.confidence)
+    .bind(d.reason)
+    .bind(d.precedents)
+    .bind(d.status)
+    .bind(d.merge_id)
+    .bind(d.question)
+    .bind(d.trace)
+    .bind(d.calls)
+    .bind(KEPT_IDENTITY_NAME)
+    .fetch_optional(pool)
+    .await?;
+    Ok(written.map(|(id,)| id))
+}
+
 pub struct NewDecision<'a> {
     pub run_id: Uuid,
     pub target_id: Uuid,

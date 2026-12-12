@@ -260,6 +260,7 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                 )
                 .map(Look::from_people);
                 let ruled = people.is_none()
+                    && gov::identity_rule_covers(item.reason.as_deref())
                     && (identity.contains(&item.left.id) || identity.contains(&item.right.id));
                 looks.push(people.or_else(|| ruled.then(Look::from_identity_rule)));
                 by_rule.push(ruled);
@@ -669,36 +670,33 @@ async fn apply(ctx: &Ctx<'_>, item: &ReviewItem, p: &Precedents, look: Look) -> 
 }
 
 /// Closes a pair the identity rule kept (RC-066): no gate, no model call, a decision in the ledger with zero calls.
-/// A pair that is no longer pending (a person ruled meanwhile) is left as it is.
+/// A pair that is no longer pending, or whose sides no longer hold an identity name, is left as it is: it stays in
+/// the queue and the next round asks the model.
 async fn keep_by_rule(
     ctx: &Ctx<'_>,
     item: &ReviewItem,
     p: &Precedents,
     look: &Look,
 ) -> anyhow::Result<()> {
-    let pool = &ctx.state.pool;
-    let closed =
-        utopia_store::resolution::close_review_auto(pool, item.id, "kept", gov::KEPT_IDENTITY_NAME)
-            .await?;
-    if closed > 0 {
-        let id = gov::record(
-            pool,
-            ctx.kb_id,
-            NewDecision {
-                run_id: ctx.run_id,
-                target_id: item.id,
-                action: look.action(),
-                confidence: look.conf,
-                reason: look.why.as_deref(),
-                precedents: gov::precedents_json(p),
-                status: "applied",
-                merge_id: None,
-                question: None,
-                trace: Value::Array(Vec::new()),
-                calls: 0,
-            },
-        )
-        .await?;
+    let written = gov::keep_identity_pair(
+        &ctx.state.pool,
+        ctx.kb_id,
+        NewDecision {
+            run_id: ctx.run_id,
+            target_id: item.id,
+            action: look.action(),
+            confidence: look.conf,
+            reason: look.why.as_deref(),
+            precedents: gov::precedents_json(p),
+            status: "applied",
+            merge_id: None,
+            question: None,
+            trace: Value::Array(Vec::new()),
+            calls: 0,
+        },
+    )
+    .await?;
+    if let Some(id) = written {
         audit(ctx, "review.keep", item, look.conf, id).await;
     }
     Ok(())
