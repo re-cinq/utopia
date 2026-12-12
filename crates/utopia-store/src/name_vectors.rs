@@ -231,6 +231,29 @@ pub struct Near {
     pub similarity: f32,
 }
 
+/// SQL condition: the entity at alias `entity` holds a live name that an identity source gave it (0071).
+/// Such an entity is no duplicate candidate (RC-065): a prose alias it also carries does not make it one.
+/// Reads through `facts_live_subject_idx`, one probe per entity.
+pub(crate) fn holds_identity_name(entity: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM facts idf JOIN identity_names im ON im.fact_id = idf.id
+                  WHERE idf.kb_id = {entity}.kb_id AND idf.subject_id = {entity}.id
+                    AND idf.invalidated_at IS NULL)"
+    )
+}
+
+/// Whether this entity holds a live identity name (see [`holds_identity_name`]).
+pub(crate) async fn is_identity_entity(pool: &PgPool, entity_id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT {} FROM entities e WHERE e.id = $1",
+        holds_identity_name("e")
+    ))
+    .bind(entity_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}
+
 /// The `k` names in the same KB nearest to the query vector, in descending similarity. Only considers current name facts and entities not merged away.
 /// It does not filter on `description`: a described thing has no name fact (0044), and the JOIN to facts already
 /// excludes it; should a named thing later also carry a description, its name should still be recalled (#877 review).
@@ -238,6 +261,9 @@ pub struct Near {
 /// The inner layer takes the `k * 4` nearest in a shape the index can serve, and the outer layer then filters on the state of the fact and entity — filtering
 /// inside would stop the index being used (0035); taking four times as many leaves headroom for the filter, and name-fact invalidation and entity merges
 /// are both uncommon, so usually not a single one gets filtered out
+///
+/// An entity that holds an identity name is filtered in the outer layer as well (RC-065). Only a prose alias of such an
+/// entity has a vector, which is uncommon too; should the nearest `k * 4` all be such aliases, a prose neighbour behind them is missed
 pub async fn nearest(pool: &PgPool, kb_id: Uuid, query: &[f32], k: usize) -> AppResult<Vec<Near>> {
     let dims = query.len();
     if dims == 0 || k == 0 {
@@ -265,8 +291,10 @@ pub async fn nearest(pool: &PgPool, kb_id: Uuid, query: &[f32], k: usize) -> App
            JOIN facts f ON f.id = n.id AND f.invalidated_at IS NULL
            JOIN entities e ON e.id = n.entity_id AND e.merged_into IS NULL
            LEFT JOIN entity_types et ON et.id = e.type_id
+          WHERE NOT {identity}
           ORDER BY n.distance + 0, n.id
           LIMIT $4",
+        identity = holds_identity_name("e"),
     );
     // Rule 3: with the index in place, a small KB on a shared table will not fill up without iterative_scan turned on
     let mut tx = pool.begin().await?;
