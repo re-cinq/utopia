@@ -73,4 +73,15 @@ spec:
           annotations:
             summary: "A transaction in Utopia's database has been open for more than 2 hours"
             description: "Every lock it took is held until it ends. Look it up in pg_stat_activity by xact_start; if it is idle and not a migration, pg_terminate_backend(pid) rolls it back."
+        # The two alerts above are silent when their metric is missing, and from 11 to 12 Dec 2026 both were: the
+        # exporter connected to a database that does not exist. An alert that cannot see says so.
+        - alert: UtopiaDatabaseMetricsMissing
+          expr: |
+            absent(cnpg_utopia_lock_waits_oldest_seconds{namespace="{{ .Release.Namespace }}"})
+              or absent(cnpg_backends_max_tx_duration_seconds{namespace="{{ .Release.Namespace }}"})
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Utopia's database alerts cannot see: a metric they read is missing"
+            description: "The lock wait and long transaction alerts read these metrics and stay silent without them. Look in the database pod's log for \"Error collecting user query\" and at the Cluster's monitoring section."
 {{- end }}

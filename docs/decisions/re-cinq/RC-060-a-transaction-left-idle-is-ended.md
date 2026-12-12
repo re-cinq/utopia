@@ -40,6 +40,15 @@ lets Prometheus reach the exporter port 9187, and adds:
   (`cnpg_backends_max_tx_duration_seconds`). A full typed recompute takes about 35 minutes on the largest base, and the
   startup check gives migrations an hour.
 
+**The exporter reads the database the cluster names as its own, and a missing metric is an alert** (added 12 Dec 2026).
+For a day after the alerts shipped both were blind. CloudNativePG runs every monitoring query against the main database
+of the cluster's bootstrap method. The internal cluster was copied from another one (`pg_basebackup`) and named none, so
+the operator took `app`, a database that does not exist, and every query failed ("Error collecting user query", about
+twelve log lines a minute). The alerts stayed `inactive`, which reads the same as healthy. The chart now names
+`utopia`, its owner and the owner's secret in the `pg_basebackup` branch, as the `initdb` branch does; on a running
+cluster these describe what is there and the operator creates and changes nothing. A third alert,
+`UtopiaDatabaseMetricsMissing`, fires when either metric has been absent for 15 minutes.
+
 ## Consequences
 
 - A transaction that waits on something outside the database while it holds the transaction open for more than
