@@ -25,12 +25,14 @@ with confidence 1. It is not sent to the model, gets no second look, and is clos
 by the governor.
 
 - A person's ruling comes first: a pair a person decided before follows that ruling.
+- What stops the governor from acting by itself stops the rule (0025 decision 4): a reverted merge of either name,
+  or people who ruled both ways on the pair. Such a pair goes to the model and to a person as before.
 - The rule covers only the pairs the two recall channels queued that RC-065 closes: reason `contains|…` or
   `name_vector|…`. A pair held for a person (`escalate_identity`, `escalate_unsure`, `proposed`), a type-drift review
   (0071 decision 3) and a same-name tie are not covered, with or without a ledger entry.
 - Closing the pair and writing its decision are one statement, and the statement checks again that the pair is
-  pending and one side holds an identity name. A source that stopped declaring identities meanwhile leaves the pair
-  in the queue.
+  pending, still has a covered reason and one side holds an identity name. A source that stopped declaring
+  identities meanwhile leaves the pair in the queue.
 - The adjudicator (governance off, or stage `adjudicating`) is unchanged: it still asks the model and holds a `same`
   verdict on an identity entity for a person.
 
@@ -55,5 +57,6 @@ sides. The backlog drains at the pace of the governor's rounds, without model ca
 - `a_pair_with_an_identity_side_is_kept_without_asking_the_model`
 - `a_pair_of_two_prose_names_is_still_put_to_the_model`
 - `a_pair_held_for_a_person_or_queued_for_type_drift_is_not_kept_by_the_rule`
+- `a_pair_people_ruled_on_both_ways_is_not_kept_by_the_rule`
 - `a_same_verdict_on_an_identity_entity_waits_for_a_person` and `an_identity_source_still_allows_a_kept_verdict` now
   cover the adjudicator only; with governance on they failed against this rule, as intended.

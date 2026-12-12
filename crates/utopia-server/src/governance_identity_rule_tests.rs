@@ -14,7 +14,11 @@ struct Outcome {
 
 /// One pair waiting for a person, its left side named by a source that does or does not declare its
 /// names identities, governed once against a model that would say `different`.
-async fn govern_one_pair(identity: bool, reason: &str) -> anyhow::Result<Option<Outcome>> {
+async fn govern_one_pair(
+    identity: bool,
+    reason: &str,
+    people_ruled_both_ways: bool,
+) -> anyhow::Result<Option<Outcome>> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(None);
     };
@@ -88,6 +92,29 @@ async fn govern_one_pair(identity: bool, reason: &str) -> anyhow::Result<Option<
             None,
         )
         .await?;
+        if people_ruled_both_ways {
+            let person = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO users(id,org_id,email,password_hash,display_name) VALUES($1,$2,$3,'x','Editor')",
+            )
+            .bind(person)
+            .bind(org)
+            .bind(format!("{person}@example.test"))
+            .execute(&pool)
+            .await?;
+            for action in ["review.merge", "review.keep"] {
+                utopia_store::audit::record_opt(
+                    &pool,
+                    Some(kb),
+                    Some(person),
+                    action,
+                    "review",
+                    None,
+                    json!({"left": "billing/export parses a range", "right": "parses a range"}),
+                )
+                .await?;
+            }
+        }
         let dir = tempfile::tempdir()?;
         let cfg = utopia_core::config::AppConfig {
             data_dir: dir.path().to_string_lossy().into_owned(),
@@ -131,7 +158,7 @@ async fn govern_one_pair(identity: bool, reason: &str) -> anyhow::Result<Option<
 
 #[tokio::test]
 async fn a_pair_with_an_identity_side_is_kept_without_asking_the_model() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(true, "contains|parses a range").await? else {
+    let Some(outcome) = govern_one_pair(true, "contains|parses a range", false).await? else {
         return Ok(());
     };
 
@@ -148,7 +175,7 @@ async fn a_pair_with_an_identity_side_is_kept_without_asking_the_model() -> anyh
 
 #[tokio::test]
 async fn a_pair_of_two_prose_names_is_still_put_to_the_model() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(false, "contains|parses a range").await? else {
+    let Some(outcome) = govern_one_pair(false, "contains|parses a range", false).await? else {
         return Ok(());
     };
 
@@ -163,12 +190,25 @@ async fn a_pair_of_two_prose_names_is_still_put_to_the_model() -> anyhow::Result
 async fn a_pair_held_for_a_person_or_queued_for_type_drift_is_not_kept_by_the_rule(
 ) -> anyhow::Result<()> {
     for reason in ["escalate_identity", "type_drift|project vs organization"] {
-        let Some(outcome) = govern_one_pair(true, reason).await? else {
+        let Some(outcome) = govern_one_pair(true, reason, false).await? else {
             return Ok(());
         };
 
         assert_eq!(outcome.model_calls, 1, "{reason}");
         assert_ne!(outcome.review.1, "identity_name", "{reason}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pair_people_ruled_on_both_ways_is_not_kept_by_the_rule() -> anyhow::Result<()> {
+    let Some(outcome) = govern_one_pair(true, "contains|parses a range", true).await? else {
+        return Ok(());
+    };
+
+    assert_eq!(
+        (outcome.review.0.as_str(), outcome.decision.1.as_str()),
+        ("pending", "proposed")
+    );
     Ok(())
 }

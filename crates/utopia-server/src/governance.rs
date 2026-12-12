@@ -259,9 +259,18 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                     prior,
                 )
                 .map(Look::from_people);
+                // What blocks the governor from acting by itself blocks the rule too: a reverted merge of
+                // either name, or people who ruled both ways on this pair (0025 decision 4)
                 let ruled = people.is_none()
                     && gov::identity_rule_covers(item.reason.as_deref())
-                    && (identity.contains(&item.left.id) || identity.contains(&item.right.id));
+                    && (identity.contains(&item.left.id) || identity.contains(&item.right.id))
+                    && gov::gate(
+                        Some(false),
+                        1.0,
+                        false,
+                        gov::NameShape::Unrelated,
+                        &precedents[idx],
+                    ) == Gate::Apply;
                 looks.push(people.or_else(|| ruled.then(Look::from_identity_rule)));
                 by_rule.push(ruled);
             }

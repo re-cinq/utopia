@@ -732,7 +732,8 @@ pub fn identity_rule_covers(reason: Option<&str>) -> bool {
 }
 
 /// Keeps one pending pair apart by the identity rule and writes its ledger decision, in one statement: the pair is
-/// closed only while it is still pending and one side still holds an identity name, and never without its decision.
+/// closed only while it is still pending, still carries a reason the rule covers and one side still holds an
+/// identity name, and never without its decision.
 /// `None` = nothing was closed (a person ruled meanwhile, or the source no longer declares its names identities).
 pub async fn keep_identity_pair(
     pool: &PgPool,
@@ -745,6 +746,7 @@ pub async fn keep_identity_pair(
              UPDATE resolution_reviews rr
                 SET status = 'kept', reason = $14, decided_at = now()
               WHERE rr.id = $4 AND rr.kb_id = $2 AND rr.status = 'pending'
+                AND (rr.reason LIKE 'contains|%' OR rr.reason LIKE $15)
                 AND EXISTS (SELECT 1 FROM entities e
                              WHERE e.id IN (rr.left_id, rr.right_id) AND {identity})
           RETURNING rr.id)
@@ -769,6 +771,7 @@ pub async fn keep_identity_pair(
     .bind(d.trace)
     .bind(d.calls)
     .bind(KEPT_IDENTITY_NAME)
+    .bind(format!("{}%", utopia_core::review_reasons::NAME_VECTOR))
     .fetch_optional(pool)
     .await?;
     Ok(written.map(|(id,)| id))
