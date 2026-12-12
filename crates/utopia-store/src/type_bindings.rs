@@ -256,6 +256,8 @@ fn fingerprint(text: &str) -> String {
 /// The fields are length-prefixed so that moving text from one field to the next still changes the value.
 fn shown(key: &str, label: &str, description: &str) -> String {
     let (key, label, description) = (key.trim(), label.trim(), description.trim());
+    // The prompt leaves out a label that says the same as the key
+    let label = if label == key { "" } else { label };
     fingerprint(&format!(
         "{}:{key}\u{1f}{}:{label}\u{1f}{}:{description}",
         key.len(),
@@ -787,29 +789,43 @@ pub async fn propose(
     Ok(res.rows_affected())
 }
 
-/// One decision to give the fingerprint of what the model was shown: its category word, the `basis` it carries, and the fingerprint.
-pub type Adoption<'a> = (&'a str, &'a str, &'a str);
+/// One decision whose stored fingerprints are to be brought up to date without the model.
+pub struct Adoption {
+    pub kind_word: String,
+    /// The `basis` the decision carries now; the row is changed only while it still does
+    pub stored: String,
+    /// The fingerprint by time as it is now ([`ClassSnapshot::basis_by_time`])
+    pub by_time: String,
+    /// The fingerprint of what the model was shown ([`ClassSnapshot::basis`])
+    pub shown: String,
+}
 
-/// Give decisions from before RC-064 the fingerprint of what the model was shown, without asking the model again. One statement for all.
+/// Bring the stored fingerprints of decisions up to date without asking the model again (RC-064). One statement for all.
 ///
-/// The caller has found that each decision's `basis` is still the current fingerprint by time, so the classes it was made against
-/// have not been written since, and what they show now is what the model saw. A row is changed only if it is still that decision:
-/// an agent's, carrying the same `basis`. Returns how many were.
-pub async fn adopt_basis(pool: &PgPool, kb_id: Uuid, adoptions: &[Adoption<'_>]) -> AppResult<u64> {
+/// Two kinds of decision come here. One from before RC-064 has only `basis`, and the caller found it still current: the classes
+/// were not written since, so what they show now is what the model saw, and the decision gets that fingerprint. One that has the
+/// fingerprint of what the model was shown, still current, while a class's time moved (a colour edit): its `basis` is set to the
+/// time as it is now, so that a build reading only `basis` finds it current too.
+///
+/// A row is changed only if it is still that decision: an agent's, carrying the same `basis`. `decided_at` stays. Returns how many were.
+pub async fn adopt_basis(pool: &PgPool, kb_id: Uuid, adoptions: &[Adoption]) -> AppResult<u64> {
     if adoptions.is_empty() {
         return Ok(0);
     }
-    let kind_words: Vec<String> = adoptions.iter().map(|a| normalize(a.0)).collect();
-    let by_time: Vec<&str> = adoptions.iter().map(|a| a.1).collect();
-    let shown: Vec<&str> = adoptions.iter().map(|a| a.2).collect();
+    let kind_words: Vec<String> = adoptions.iter().map(|a| normalize(&a.kind_word)).collect();
+    let stored: Vec<&str> = adoptions.iter().map(|a| a.stored.as_str()).collect();
+    let by_time: Vec<&str> = adoptions.iter().map(|a| a.by_time.as_str()).collect();
+    let shown: Vec<&str> = adoptions.iter().map(|a| a.shown.as_str()).collect();
     let res = sqlx::query(
-        "UPDATE type_bindings b SET basis_content = u.by_time || '/' || u.shown
-         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(kind_word, by_time, shown)
+        "UPDATE type_bindings b SET basis = u.by_time, basis_content = u.by_time || '/' || u.shown
+         FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
+              AS u(kind_word, stored, by_time, shown)
          WHERE b.kb_id = $1 AND b.kind_word = u.kind_word AND b.decided_by = 'agent'
-           AND b.basis = u.by_time",
+           AND b.basis = u.stored",
     )
     .bind(kb_id)
     .bind(&kind_words)
+    .bind(&stored)
     .bind(&by_time)
     .bind(&shown)
     .execute(pool)
@@ -928,6 +944,7 @@ mod tests {
             shown("a", "B", "what it is"),
             shown("a", "B", "what it  is")
         );
+        assert_eq!(shown("a", "", "what it is"), shown("a", "a", "what it is"));
     }
 
     #[test]

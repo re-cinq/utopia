@@ -50,26 +50,31 @@ a colour edit for one, still made the decisions against the class due.
 key, label and description, and its ancestors (`ClassSnapshot::basis`). The time is no longer part of it.
 ([validated by a_class_edit_the_model_is_not_shown_asks_about_no_word_again](crates/utopia-server/src/type_alignment_tests.rs#L1285))
 
-Each text is trimmed as the prompt trims it, so white space around a description is no change.
+Each text is trimmed as the prompt trims it, and a label that says the same as the key counts as none, as the prompt
+leaves it out.
 
 **It is stored beside the old one.** `type_bindings.basis_content` (migration 9035) holds the new fingerprint.
 `type_bindings.basis` keeps the fingerprint by time and is still written with every decision, so a build that reads
 only `basis` finds what it expects and judges no base again.
 
+**The fingerprint by time follows a class's time.** When a class's time moved and what the model is shown did not, the
+round sets `basis` to the time as it is now, without asking the model, so the build that reads only `basis` finds
+these decisions current as well.
+
 **The new fingerprint names the `basis` it was written beside** (`<basis>/<fingerprint>`). A build that reads only
 `basis` writes `basis` and leaves `basis_content` as it finds it. One that names another `basis` is the leftover of an
 earlier decision and is not read as this one's (`Binding::shown_basis`).
-([validated by a_decision_a_build_from_before_rewrote_is_not_read_by_a_leftover_fingerprint](crates/utopia-server/src/type_alignment_tests.rs#L1388))
+([validated by a_decision_a_build_from_before_rewrote_is_not_read_by_a_leftover_fingerprint](crates/utopia-server/src/type_alignment_tests.rs#L1399))
 
 **A decision from before is not judged because the fingerprint changed.** It has only the fingerprint by time. A round
 that finds that one still current knows the classes were not written since the decision, so what they show now is what
 the model saw: the decision gets the new fingerprint and the model is not asked. Its `decided_at` stays. All decisions of a round are
 adopted with one statement.
-([validated by a_decision_from_before_gets_the_new_fingerprint_without_the_model](crates/utopia-server/src/type_alignment_tests.rs#L1325))
+([validated by a_decision_from_before_gets_the_new_fingerprint_without_the_model](crates/utopia-server/src/type_alignment_tests.rs#L1336))
 
 **A decision from before whose class was written since is judged once.** The fingerprint by time cannot say whether
 that write changed the text.
-([validated by a_decision_from_before_whose_class_changed_is_judged_again](crates/utopia-server/src/type_alignment_tests.rs#L1360))
+([validated by a_decision_from_before_whose_class_changed_is_judged_again](crates/utopia-server/src/type_alignment_tests.rs#L1371))
 
 A round in which the candidate search failed adopts nothing: its candidates are the fallback's (RC-057).
 

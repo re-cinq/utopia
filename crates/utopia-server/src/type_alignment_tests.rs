@@ -1308,9 +1308,20 @@ async fn a_class_edit_the_model_is_not_shown_asks_about_no_word_again() -> anyho
         .bind(f.class)
         .fetch_one(&f.pool)
         .await?;
+    let decided = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
     f.run().await?;
     let asked = f.requests().len();
+    let kept = type_bindings::bindings(&f.pool, f.kb).await?.remove(0);
     f.cleanup().await?;
+    assert_eq!(
+        kept.decided_at, decided.decided_at,
+        "the decision is not rewritten"
+    );
+    assert_eq!(kept.shown_basis(), decided.shown_basis());
+    assert_ne!(
+        kept.basis, decided.basis,
+        "the fingerprint by time follows the class's time"
+    );
     assert!(after > before, "the edit moved the class's time");
     assert_eq!(
         asked, 2,

@@ -247,10 +247,23 @@ async fn align_types_locked(
             Some(b) if b.decided_by == "person" => false,
             Some(b) => {
                 let (candidates, basis) = &considered[&s.kind_word];
+                let by_time = snapshot.basis_by_time(candidates);
+                let adoption = |stored: &String| type_bindings::Adoption {
+                    kind_word: s.kind_word.clone(),
+                    stored: stored.clone(),
+                    by_time: by_time.clone(),
+                    shown: basis.clone(),
+                };
                 match (b.shown_basis(), &b.basis) {
-                    (Some(stored), _) => stored != basis,
-                    (None, Some(stored)) if *stored == snapshot.basis_by_time(candidates) => {
-                        adopt.push((&s.kind_word, stored, basis));
+                    (Some(shown), _) if shown != basis => true,
+                    // Still what the model was shown, but a class's time moved: the fingerprint by time is kept current for a build that reads only that one
+                    (Some(_), Some(stored)) if *stored != by_time => {
+                        adopt.push(adoption(stored));
+                        false
+                    }
+                    (Some(_), _) => false,
+                    (None, Some(stored)) if *stored == by_time => {
+                        adopt.push(adoption(stored));
                         false
                     }
                     (None, _) => true,
@@ -260,7 +273,7 @@ async fn align_types_locked(
         .collect();
     let adopted = type_bindings::adopt_basis(pool, kb_id, &adopt).await?;
     if adopted > 0 {
-        tracing::info!(%kb_id, adopted, "category word alignment: decisions from before RC-064 got the fingerprint of what the model was shown, none was judged");
+        tracing::info!(%kb_id, adopted, "category word alignment: stored fingerprints brought up to date, the model was not asked about these words");
     }
     // The decided words left out still have to be checked once the search works: this round may be the only one an ontology edit queued. A later round is
     // queued after a pause, deduplicated, and while the search keeps failing each such round only fails the search again, without asking the model about them
