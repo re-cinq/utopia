@@ -41,16 +41,38 @@ label, the colour, the shape or the description differ. A change of parents alon
 the ancestors are part of the fingerprint on their own.
 ([validated by saving_a_class_unchanged_asks_the_model_about_no_word_again](crates/utopia-server/src/type_alignment_tests.rs#L1251))
 
+## Amendment: the fingerprint names what the model was shown
+
+The first part left the fingerprint hanging on `updated_at`. Any write that moves that time without changing the class,
+a colour edit for one, still made the decisions against the class due.
+
+**The fingerprint of a category-word decision is made of what the prompt shows.** For each candidate class: its id, its
+key, label and description, and its ancestors (`ClassSnapshot::basis`). The time is no longer part of it.
+([validated by a_class_edit_the_model_is_not_shown_asks_about_no_word_again](crates/utopia-server/src/type_alignment_tests.rs#L1285))
+
+**It is stored beside the old one.** `type_bindings.basis_content` (migration 9035) holds the new fingerprint.
+`type_bindings.basis` keeps the fingerprint by time and is still written with every decision, so a build from before
+this change finds what it expects and a way back judges no base again.
+
+**A decision from before is not judged because the fingerprint changed.** It has only the fingerprint by time. A round
+that finds that one still current knows the classes were not written since the decision, so what they show now is what
+the model saw: the decision gets the new fingerprint and the model is not asked. Its `decided_at` stays.
+([validated by a_decision_from_before_gets_the_new_fingerprint_without_the_model](crates/utopia-server/src/type_alignment_tests.rs#L1325))
+
+**A decision from before whose class was written since is judged once.** The fingerprint by time cannot say whether
+that write changed the text.
+([validated by a_decision_from_before_whose_class_changed_is_judged_again](crates/utopia-server/src/type_alignment_tests.rs#L1359))
+
+A round in which the candidate search failed adopts nothing: its candidates are the fallback's (RC-057).
+
 ## Consequences
 
 - Importing the same ontology twice, or a version that changes only relations, asks the model about no category word.
-- The fingerprint still hangs on a time, not on the text the model was shown. Anything else that sets
-  `entity_types.updated_at` without changing the class would expire the base again; today the one other writer is
-  `adopt_iri_onto_key`, which writes only when a class gets an IRI for the first time. Fingerprinting the label, the
-  description and the key the prompt shows, for category words and for phrases (`phrase_bindings`, which uses
-  `relation_types.updated_at` the same way), is a separate change. It needs a one-time rewrite of the stored
-  fingerprints so that it does not expire every base itself.
-- A change of colour or shape still moves the time and expires the decisions against that class, although the model is
-  shown neither. Left as it is until the fingerprint hangs on the text.
+- A decision is due again when a candidate's key, label, description or ancestors change, or when the search returns
+  other candidates for the word. A new class, or a new embedding model, can still move the candidates of many words
+  at once.
+- Phrase decisions (`phrase_bindings`) still use `relation_types.updated_at`. The import does not write a relation it
+  finds unchanged, so the event of 12 Dec does not reach them; moving them to the text is a separate change.
+- `basis` can be dropped once no build from before this change is to be gone back to.
 - A round that does have a whole base to judge still runs for hours and holds the base's lock (see RC-057). Nothing
   here stops it or asks a person first.

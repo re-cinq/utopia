@@ -5,7 +5,7 @@
 //! judged only once: example sentences, the relation phrases it takes part in, and the definitions of candidate classes go to the model together. A binding is made only when **both votes agree**; if they disagree,
 //! it is recorded as undecided for review (#725 queue 2); a word with no matching class is recorded as none and proposed as a new class by the old flow
 //! ("suggest adding a class", `proposed_type`, adopted from the ontology page). Bindings are stored in `type_bindings`, along with the fingerprint of the candidate classes
-//! shown to the model when it decided (`basis`: each one's `updated_at` and its ancestor closure, the category-word half of 0053).
+//! shown to the model when it decided (`basis`: what the prompt shows of each one and its ancestor closure, the category-word half of 0053; RC-064).
 //! Expired = the fingerprint recomputed from the current classes does not match, so when the ontology changes only the mismatched ones are re-judged. Previously this was judged by timestamp, which could not see
 //! two things: a definition changed while the model was answering (the decision is written after the answer, and the timestamp says the decision is newer, #795), and
 //! parent-edge additions and removals, which do not touch `updated_at`. A bound class is written to each entity's `type_id` under that category word (`type_source =
@@ -236,17 +236,37 @@ async fn align_types_locked(
     // Expired = the stored fingerprint differs from the current one (rows with no fingerprint were decided before this column existed; each is judged again). Human decisions are not re-judged.
     // While retrieval fails, a decided word is not judged at all: its stored fingerprint names the retrieved candidates, the fallback's never match it, and the classes it was
     // judged against are not known to have changed (RC-057). A word decided in such a round carries the fallback's fingerprint, so once retrieval works again only that word mismatches
+    // A decision from before RC-064 has only the fingerprint by time. Where that one still matches, the classes have not been written since it was made, so
+    // it gets the fingerprint of what the model was shown and is not judged (RC-064): the change of fingerprint does not make a base due by itself
+    let mut adopt: Vec<(&str, String, &str)> = Vec::new();
     let todo: Vec<&KindWordSignature> = sigs
         .iter()
         .filter(|s| match existing.get(&s.kind_word) {
             None => true,
             Some(_) if retrieval_failed => false,
+            Some(b) if b.decided_by == "person" => false,
             Some(b) => {
-                b.decided_by != "person"
-                    && b.basis.as_deref() != Some(considered[&s.kind_word].1.as_str())
+                let (candidates, basis) = &considered[&s.kind_word];
+                match (&b.basis_content, &b.basis) {
+                    (Some(stored), _) => stored != basis,
+                    (None, Some(stored)) if *stored == snapshot.basis_by_time(candidates) => {
+                        adopt.push((&s.kind_word, stored.clone(), basis));
+                        false
+                    }
+                    (None, _) => true,
+                }
             }
         })
         .collect();
+    let mut adopted = 0usize;
+    for (kind_word, by_time, basis) in &adopt {
+        if type_bindings::adopt_basis(pool, kb_id, kind_word, by_time, basis).await? {
+            adopted += 1;
+        }
+    }
+    if adopted > 0 {
+        tracing::info!(%kb_id, adopted, "category word alignment: decisions from before RC-064 got the fingerprint of what the model was shown, none was judged");
+    }
     // The decided words left out still have to be checked once the search works: this round may be the only one an ontology edit queued. A later round is
     // queued after a pause, deduplicated, and while the search keeps failing each such round only fails the search again, without asking the model about them
     let kept = if retrieval_failed {
@@ -502,7 +522,13 @@ async fn align_types_locked(
                         && (settled.contains(&s.kind_word)
                             || (!retrieval_failed && !attempted.contains(&s.kind_word)))
                         && considered.get(&s.kind_word).is_some_and(|(candidates, _)| {
-                            b.basis.as_deref() != Some(now.basis(candidates).as_str())
+                            match (&b.basis_content, &b.basis) {
+                                (Some(stored), _) => *stored != now.basis(candidates),
+                                (None, stored) => {
+                                    stored.as_deref()
+                                        != Some(now.basis_by_time(candidates).as_str())
+                                }
+                            }
                         })
                 }
             })

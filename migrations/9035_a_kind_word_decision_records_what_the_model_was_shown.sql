@@ -1,0 +1,13 @@
+-- re:cinq fork only (RE-CINQ.md: fork migrations are numbered from 9000 and idempotent). RC-064.
+--
+-- `type_bindings.basis` (0092) fingerprints the candidate classes a decision was made against by each
+-- class's id, `updated_at` and ancestors. `updated_at` moves on writes that change nothing the model is
+-- shown, and each such write made every decision against the class due again.
+--
+-- `basis_content` fingerprints what the prompt shows of each candidate (key, label, description) and its
+-- ancestors. A decision that has it is compared by it. A decision that has none yet is compared by
+-- `basis` once more and, where that still matches, gets `basis_content` without the model being asked.
+--
+-- `basis` is kept and still written, so that a build from before this migration finds the fingerprints
+-- it expects. Nothing is backfilled here: the fingerprint depends on the candidates a search returns.
+ALTER TABLE type_bindings ADD COLUMN IF NOT EXISTS basis_content TEXT;

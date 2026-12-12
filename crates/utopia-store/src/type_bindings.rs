@@ -11,7 +11,7 @@
 //! cannot be found by `apply`.
 //!
 //! An agent's judgment records the input it saw (`basis`, the category-word half of 0053, #795): for each candidate class shown to the model, its
-//! id, `updated_at`, and ancestor closure ([`ClassSnapshot::basis`]). Stale means the fingerprint recomputed from the current classes no longer matches; moments are not compared, since the judgment is written after the model answers,
+//! id, what the prompt shows of it (key, label, description; RC-064), and ancestor closure ([`ClassSnapshot::basis`]). Stale means the fingerprint recomputed from the current classes no longer matches; moments are not compared, since the judgment is written after the model answers,
 //! so a definition edited during that time is invisible to timestamps, and adding or removing a parent edge does not touch `updated_at`. When the judgment is written, the fingerprint is recomputed in the same transaction, and
 //! a reply whose fingerprint does not match is
 //! not accepted ([`decide_and_apply_if_current`]).
@@ -123,6 +123,9 @@ pub struct Binding {
     /// The fingerprint of the input the agent judged with ([`ClassSnapshot::basis`]). Human judgments do not carry one — humans are not re-judged by fingerprint;
     /// agent judgments from before this column existed are also empty, and each of them is judged once more
     pub basis: Option<String>,
+    /// The fingerprint of what the model was shown ([`ClassSnapshot::basis`], RC-064). A decision that has it is compared by it;
+    /// `basis` is then only kept for a build from before this column
+    pub basis_content: Option<String>,
 }
 
 /// All bindings in the KB, in word order.
@@ -131,7 +134,7 @@ pub async fn bindings<'e>(
     kb_id: Uuid,
 ) -> AppResult<Vec<Binding>> {
     Ok(sqlx::query_as(
-        "SELECT kind_word, type_id, status, decided_at, decided_by, basis
+        "SELECT kind_word, type_id, status, decided_at, decided_by, basis, basis_content
          FROM type_bindings WHERE kb_id = $1 ORDER BY kind_word",
     )
     .bind(kb_id)
@@ -145,41 +148,65 @@ pub async fn bindings<'e>(
 #[derive(Debug, Clone, Default)]
 pub struct ClassSnapshot {
     versions: HashMap<Uuid, DateTime<Utc>>,
+    /// What the prompt shows of a class: its key, label and description, as one fingerprint
+    shown: HashMap<Uuid, String>,
     parents: HashMap<Uuid, Vec<Uuid>>,
 }
+
+/// One class as [`class_snapshot`] reads it: id, `updated_at`, direct parents, then key, label and description.
+type ClassRow = (Uuid, DateTime<Utc>, Vec<Uuid>, String, String, String);
 
 /// Read a KB's [`ClassSnapshot`].
 pub async fn class_snapshot<'e>(
     pool: impl Executor<'e, Database = Postgres>,
     kb_id: Uuid,
 ) -> AppResult<ClassSnapshot> {
-    let rows: Vec<(Uuid, DateTime<Utc>, Vec<Uuid>)> = sqlx::query_as(
+    let rows: Vec<ClassRow> = sqlx::query_as(
         "SELECT t.id, t.updated_at,
-                ARRAY(SELECT p.parent_id FROM entity_type_parents p WHERE p.child_id = t.id)
+                ARRAY(SELECT p.parent_id FROM entity_type_parents p WHERE p.child_id = t.id),
+                t.key, t.label, t.description
          FROM entity_types t WHERE t.kb_id = $1",
     )
     .bind(kb_id)
     .fetch_all(pool)
     .await?;
     let mut snapshot = ClassSnapshot::default();
-    for (id, at, parents) in rows {
+    for (id, at, parents, key, label, description) in rows {
         snapshot.versions.insert(id, at);
+        snapshot.shown.insert(id, shown(&key, &label, &description));
         snapshot.parents.insert(id, parents);
     }
     Ok(snapshot)
 }
 
 impl ClassSnapshot {
-    /// A category word's judgment fingerprint: for each candidate class shown to the model, its id, `updated_at`, and ancestor closure.
+    /// A category word's judgment fingerprint (RC-064): for each candidate class shown to the model, its id, what the prompt shows of it
+    /// (key, label, description), and its ancestor closure. A write that changes none of these leaves it as it is.
     /// The order of candidates does not count (the second vote is given in reverse anyway); a candidate that no longer exists is recorded as gone, which also counts as changed.
-    /// Adding or removing a parent edge does not touch `updated_at`, so the closure is included separately.
     pub fn basis(&self, candidates: &[Uuid]) -> String {
+        self.fingerprint_of(candidates, |id| self.shown.get(&id).cloned())
+    }
+
+    /// The fingerprint from before RC-064, with each class's `updated_at` in place of what the prompt shows. Stored beside [`Self::basis`]:
+    /// a decision made before RC-064 has only this one, and a build from before RC-064 reads only this one.
+    pub fn basis_by_time(&self, candidates: &[Uuid]) -> String {
+        self.fingerprint_of(candidates, |id| {
+            self.versions.get(&id).map(DateTime::<Utc>::to_rfc3339)
+        })
+    }
+
+    /// Adding or removing a parent edge touches neither the class's text nor its `updated_at`, so the closure is included separately.
+    fn fingerprint_of(
+        &self,
+        candidates: &[Uuid],
+        version: impl Fn(Uuid) -> Option<String>,
+    ) -> String {
         let mut parts: Vec<String> = candidates
             .iter()
-            .map(|id| match self.versions.get(id) {
+            .map(|id| match version(*id) {
                 Some(at) => {
                     let up: Vec<String> = self.ancestors(*id).iter().map(Uuid::to_string).collect();
-                    format!("{id}@{}^{}", at.to_rfc3339(), up.join(","))
+                    format!("{id}@{at}^{}", up.join(","))
                 }
                 None => format!("{id}@gone"),
             })
@@ -211,12 +238,27 @@ impl ClassSnapshot {
 /// The same hash as `phrase_bindings::basis_of`: FNV-1a 64-bit. It is only the key for cache invalidation, not a security
 /// use, and not worth pulling in a hash dependency for; nor do we touch that side — if its value changes, all phrase judgments would need re-judging.
 fn fingerprint(text: &str) -> String {
+    format!("{:016x}", fnv(text))
+}
+
+/// What the prompt shows of one class. The fields are joined with a separator none of them contains in practice, and each is
+/// length-prefixed so that moving text from one field to the next still changes the value.
+fn shown(key: &str, label: &str, description: &str) -> String {
+    fingerprint(&format!(
+        "{}:{key}\u{1f}{}:{label}\u{1f}{}:{description}",
+        key.len(),
+        label.len(),
+        description.len()
+    ))
+}
+
+fn fnv(text: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in text.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("{h:016x}")
+    h
 }
 
 /// A binding no longer holds: the class it binds to was changed after the judgment; or, after a judgment of none / undecided, a class was
@@ -259,7 +301,7 @@ pub async fn decide<'e>(
     decided_by: &str,
 ) -> AppResult<bool> {
     decide_with_basis(
-        pool, kb_id, kind_word, words, type_id, status, votes, decided_by, None,
+        pool, kb_id, kind_word, words, type_id, status, votes, decided_by, None, None,
     )
     .await
 }
@@ -275,6 +317,7 @@ async fn decide_with_basis<'e>(
     votes: &serde_json::Value,
     decided_by: &str,
     basis: Option<&str>,
+    basis_content: Option<&str>,
 ) -> AppResult<bool> {
     if !matches!(status, "bound" | "none" | "undecided") {
         return Err(AppError::Validation(format!(
@@ -299,8 +342,8 @@ async fn decide_with_basis<'e>(
     }
     let res = sqlx::query(
         "INSERT INTO type_bindings
-             (id, kb_id, kind_word, words, type_id, status, votes, decided_at, decided_by, basis)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9)
+             (id, kb_id, kind_word, words, type_id, status, votes, decided_at, decided_by, basis, basis_content)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9, $10)
          ON CONFLICT (kb_id, kind_word) DO UPDATE
             SET words = CASE WHEN cardinality(EXCLUDED.words) = 0
                              THEN type_bindings.words ELSE EXCLUDED.words END,
@@ -309,7 +352,8 @@ async fn decide_with_basis<'e>(
                 votes = EXCLUDED.votes,
                 decided_at = now(),
                 decided_by = EXCLUDED.decided_by,
-                basis = EXCLUDED.basis
+                basis = EXCLUDED.basis,
+                basis_content = EXCLUDED.basis_content
           WHERE NOT (type_bindings.decided_by = 'person' AND EXCLUDED.decided_by = 'agent')",
     )
     .bind(Uuid::now_v7())
@@ -321,6 +365,7 @@ async fn decide_with_basis<'e>(
     .bind(votes)
     .bind(decided_by)
     .bind(basis)
+    .bind(basis_content)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
@@ -343,7 +388,7 @@ pub async fn decide_and_apply(
 ) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
     let written = write_decision_and_projection(
-        &mut tx, kb_id, kind_word, words, type_id, status, votes, decided_by, None,
+        &mut tx, kb_id, kind_word, words, type_id, status, votes, decided_by, None, None,
     )
     .await?;
     tx.commit().await?;
@@ -394,10 +439,13 @@ pub async fn decide_and_apply_if_current(
     .bind(candidates)
     .fetch_all(&mut *tx)
     .await?;
-    if class_snapshot(&mut *tx, kb_id).await?.basis(candidates) != basis {
+    let current = class_snapshot(&mut *tx, kb_id).await?;
+    if current.basis(candidates) != basis {
         tx.rollback().await?;
         return Ok(Acceptance::Moved);
     }
+    // Written beside it for a build from before RC-064, which compares by this one
+    let by_time = current.basis_by_time(candidates);
     let written = write_decision_and_projection(
         &mut tx,
         kb_id,
@@ -407,6 +455,7 @@ pub async fn decide_and_apply_if_current(
         status,
         votes,
         "agent",
+        Some(&by_time),
         Some(basis),
     )
     .await?;
@@ -490,6 +539,7 @@ pub async fn decide_and_apply_human_tx(
         votes,
         "person",
         None,
+        None,
     )
     .await
 }
@@ -521,6 +571,7 @@ async fn write_decision_and_projection(
     votes: &serde_json::Value,
     decided_by: &str,
     basis: Option<&str>,
+    basis_content: Option<&str>,
 ) -> AppResult<bool> {
     let written = decide_with_basis(
         &mut *connection,
@@ -532,6 +583,7 @@ async fn write_decision_and_projection(
         votes,
         decided_by,
         basis,
+        basis_content,
     )
     .await?;
     if written {
@@ -723,13 +775,39 @@ pub async fn propose(
     Ok(res.rows_affected())
 }
 
+/// Give a decision from before RC-064 the fingerprint of what the model was shown, without asking the model again.
+///
+/// The caller has found that the decision's fingerprint by time (`by_time`) is still the current one, so the classes it was made against
+/// have not been written since, and what they show now is what the model saw. The row is changed only if it is still that decision:
+/// an agent's, without a fingerprint by content, and carrying the same fingerprint by time. Returns whether it was.
+pub async fn adopt_basis(
+    pool: &PgPool,
+    kb_id: Uuid,
+    kind_word: &str,
+    by_time: &str,
+    basis: &str,
+) -> AppResult<bool> {
+    let res = sqlx::query(
+        "UPDATE type_bindings SET basis_content = $4
+         WHERE kb_id = $1 AND kind_word = $2 AND decided_by = 'agent'
+           AND basis_content IS NULL AND basis = $3",
+    )
+    .bind(kb_id)
+    .bind(normalize(kind_word))
+    .bind(by_time)
+    .bind(basis)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 #[cfg(test)]
 #[path = "type_bindings_catch_up_tests.rs"]
 mod catch_up_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize, ClassSnapshot};
+    use super::{normalize, shown, ClassSnapshot};
     use chrono::{DateTime, Utc};
     use uuid::Uuid;
 
@@ -755,6 +833,7 @@ mod tests {
         let mut s = ClassSnapshot::default();
         for id in ids {
             s.versions.insert(id, at("2026-09-26T00:00:00Z"));
+            s.shown.insert(id, shown("class", "Class", "what it is"));
             s.parents.insert(id, Vec::new());
         }
         s.parents.insert(org, vec![legal]);
@@ -775,8 +854,14 @@ mod tests {
         let before = s.basis(&[org]);
 
         let mut edited = s.clone();
-        edited.versions.insert(org, at("2026-09-26T00:00:01Z"));
-        assert_ne!(before, edited.basis(&[org]), "an edit moves updated_at");
+        edited
+            .shown
+            .insert(org, shown("class", "Class", "what it is now"));
+        assert_ne!(
+            before,
+            edited.basis(&[org]),
+            "an edit changes what is shown"
+        );
 
         // Adding or removing a parent edge does not touch updated_at: if org's grandparent changes, org's fingerprint must change too
         let mut rooted = s.clone();
@@ -788,6 +873,7 @@ mod tests {
         );
 
         let mut gone = s.clone();
+        gone.shown.remove(&org);
         gone.versions.remove(&org);
         gone.parents.remove(&org);
         assert_ne!(
@@ -795,6 +881,25 @@ mod tests {
             gone.basis(&[org]),
             "a deleted candidate is a change"
         );
+    }
+
+    /// RC-064: a write that changes nothing the model is shown leaves the fingerprint; the one from before does move.
+    #[test]
+    fn a_write_that_changes_nothing_shown_leaves_the_basis() {
+        let (s, [org, legal, _]) = snapshot();
+        let mut touched = s.clone();
+        touched.versions.insert(org, at("2026-12-12T13:36:00Z"));
+        assert_eq!(s.basis(&[org, legal]), touched.basis(&[org, legal]));
+        assert_ne!(
+            s.basis_by_time(&[org, legal]),
+            touched.basis_by_time(&[org, legal])
+        );
+    }
+
+    #[test]
+    fn text_moved_from_one_field_to_the_next_is_a_change() {
+        assert_ne!(shown("a", "bc", ""), shown("ab", "c", ""));
+        assert_ne!(shown("a", "", "b"), shown("a", "b", ""));
     }
 
     #[test]
