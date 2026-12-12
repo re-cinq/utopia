@@ -35,6 +35,9 @@ change voided or revived it (`always`), or when it follows a statement recompute
 - Giving a document back adds its evidence. It can fill an empty witness only with a date that evidence carries.
 - A fact with an empty witness that the document cannot fill is left out of the recompute, and is not looked for among
   the facts whose witness needs a carrying piece: an empty witness has no piece to carry it.
+- A typed row with an empty witness that follows a statement recomputed here is recomputed whatever its own evidence
+  shows. The copy of a statement's evidence onto its typed row leaves the section date behind, so the row's evidence on
+  an undated document shows no date even when the statement that comes back is dated by its section.
 
 The other writers of a witness are unchanged. New dated evidence moves the witness when it is written
 (`attest_earlier`). A document that takes a new date recomputes the rows dated by their documents and queues the ones
@@ -50,3 +53,5 @@ with an empty witness itself (`queue_redated_tx`, RC-028); it leaves open statem
   19,852 runs, so none was repaired in that time either.
 - The test `an_empty_witness_is_recomputed_only_when_the_document_can_fill_it` deletes and restores an undated and a
   dated document, checks which facts are queued, and checks after each step that recomputing every fact moves nothing.
+  `a_typed_row_with_an_empty_witness_follows_its_restored_statement` restores an undated document whose section dates
+  a statement, and checks that the typed row following it is dated again.

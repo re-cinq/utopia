@@ -1549,7 +1549,9 @@ type CarryingPiece = (Uuid, Option<Uuid>, Option<Uuid>);
 /// - the delete voided it or the restore revived it (`always`): its timeline changes with it;
 /// - its witness is empty and one of its evidence rows here carries a date: a witness is a minimum, so taking evidence away never
 ///   fills an empty one, and giving evidence back fills it only with a date that evidence carries (RC-062). An empty witness that
-///   nothing here can fill stays as it is, and so does the typed row that follows only such statements. Before, every fact with
+///   nothing here can fill stays as it is, and so does the typed row that follows only such statements; a typed row with an empty
+///   witness that follows a statement recomputed here is recomputed, because the copy of a statement's evidence onto its typed
+///   row leaves the section date behind, so the row's own evidence here shows no date. Before, every fact with
 ///   an empty witness was recomputed over all its evidence each time one of its documents was deleted or restored: on
 ///   lore-security 93 % of the live open statements have none (the documents of `test-coverage` carry no date), the open step
 ///   ran 19,852 times in two days, 32 hours in all, and wrote no row (2026-12-11);
@@ -1626,6 +1628,7 @@ async fn witnesses_that_can_move_tx(
                JOIN facts t ON t.id = src.fact_id
               WHERE t.kb_id = $1 AND t.id = ANY($3)
                 AND (s.attested_from IS NULL
+                     OR t.attested_from IS NULL
                      OR s.attested_from <= t.attested_from
                      OR EXISTS (SELECT 1 FROM earliest h
                                  WHERE h.fact_id = s.id AND h.at <= t.attested_from))

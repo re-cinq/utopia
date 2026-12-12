@@ -476,6 +476,96 @@ async fn an_empty_witness_is_recomputed_only_when_the_document_can_fill_it() -> 
     Ok(())
 }
 
+/// RC-062: a typed row's copied evidence keeps no section date, so its own evidence on an undated document shows no date. When the
+/// statement it follows comes back with its section's date, the row's empty witness is filled all the same.
+#[tokio::test]
+async fn a_typed_row_with_an_empty_witness_follows_its_restored_statement() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, names) = world(&pool, "an-empty-typed-witness-is-filled-test").await?;
+    let [watch, market, _] = names;
+
+    let run = async {
+        let source = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO sources (id, kb_id, kind, name) VALUES ($1, $2, 'folder', 'mirror')",
+        )
+        .bind(source)
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+        // Neither document carries a date; one section of the first states June
+        let (sectioned, sectioned_chunk) = document(&pool, kb, None).await?;
+        let (_other, other_chunk) = document(&pool, kb, None).await?;
+        sqlx::query("UPDATE documents SET source_id = $2, missing_since = now() WHERE id = $1")
+            .bind(sectioned)
+            .bind(source)
+            .execute(&pool)
+            .await?;
+        let june = day(2026, 6, 1);
+        let dated_by_section = statement(
+            &pool,
+            kb,
+            watch,
+            market,
+            "is sold in",
+            &[(sectioned_chunk, Some((june, "report")))],
+        )
+        .await?;
+        let never_dated =
+            statement(&pool, kb, watch, market, "ships to", &[(other_chunk, None)]).await?;
+        // the row follows both, so it stays live when the first document goes
+        let row = typed(&pool, kb, names, &[dated_by_section, never_dated]).await?;
+        recompute_everything(&pool, kb).await?;
+        let before = witnesses(&pool, kb).await?;
+
+        utopia_store::documents::delete_marked_missing(&pool, kb, source, sectioned, None).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
+        let ids = queued_fact_ids(&pool, kb).await?;
+        utopia_store::documents::reattest_facts(&pool, kb, &ids).await?;
+        sqlx::query("DELETE FROM jobs WHERE kind = 'reattest_facts' AND payload->>'kb_id' = $1")
+            .bind(kb.to_string())
+            .execute(&pool)
+            .await?;
+        let without = witnesses(&pool, kb).await?;
+
+        utopia_store::documents::restore_queueing_reattest(&pool, kb, sectioned, true).await?;
+        crate::a_delete_narrows_after_its_source::run_queued_narrowings(&pool, kb).await?;
+        let on_restore = queued_fact_ids(&pool, kb).await?;
+        utopia_store::documents::reattest_facts(&pool, kb, &on_restore).await?;
+        let after = witnesses(&pool, kb).await?;
+        recompute_everything(&pool, kb).await?;
+        let left = witnesses(&pool, kb).await? == after;
+        anyhow::Ok((before, without, after, on_restore, left, row, june))
+    }
+    .await;
+
+    tear_down(&pool, org, kb).await?;
+    pool.close().await;
+    let (before, without, after, on_restore, left, row, june) = run?;
+    let witness_of =
+        |all: &Witnesses, fact: Uuid| all.iter().find(|(id, ..)| *id == fact).map(|w| w.1);
+    assert_eq!(witness_of(&before, row), Some(Some(june)));
+    assert_eq!(
+        witness_of(&without, row),
+        Some(None),
+        "without the dated section the row has no witness"
+    );
+    assert!(
+        on_restore.contains(&row),
+        "the restore recomputes the row whose statement comes back"
+    );
+    assert_eq!(
+        witness_of(&after, row),
+        Some(Some(june)),
+        "the row is dated by its statement's section again"
+    );
+    assert!(left, "recomputing everything afterwards moves nothing");
+    Ok(())
+}
+
 /// A small deterministic generator, so the base is the same on every run
 struct Lcg(u64);
 
