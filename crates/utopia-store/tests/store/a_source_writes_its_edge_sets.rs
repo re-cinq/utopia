@@ -255,6 +255,63 @@ async fn a_set_is_created_left_unchanged_replaced_and_shrunk() -> anyhow::Result
     .await
 }
 
+/// RC-055: a push does no background work, whatever it creates, replaces or retracts.
+#[tokio::test]
+async fn writing_replacing_and_deleting_a_set_queues_no_job_and_leaves_no_mark(
+) -> anyhow::Result<()> {
+    in_base(|base| async move {
+        let last_job_id: i64 = sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM jobs")
+            .fetch_one(&base.pool)
+            .await?;
+
+        let first = [
+            covers("o/r:a.test.ts", "o/r:add.ts", Some([1, 5])),
+            covers("o/r:a.test.ts", "o/r:add.ts", Some([9, 12])),
+            covers("o/r:a.test.ts", "o/r:sub.ts", None),
+            covers("o/r:a.test.ts", "o/r:mul.ts", Some([20, 30])),
+        ];
+        base.write("test:a>src", "r1", &first).await?;
+        base.write("test:a>src", "r1", &first).await?;
+        let second = [
+            covers("o/r:a.test.ts", "o/r:add.ts", Some([1, 5])),
+            covers("o/r:a.test.ts", "o/r:div.ts", None),
+        ];
+        let replaced = base.write("test:a>src", "r2", &second).await?;
+        assert!(replaced.facts_retracted > 0, "the replace retracts facts");
+        edge_sets::delete(&base.pool, base.source.id, "test:a>src").await?;
+
+        let mut touched: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM entities WHERE kb_id = $1 UNION ALL SELECT id FROM facts WHERE kb_id = $1",
+        )
+        .bind(base.kb)
+        .fetch_all(&base.pool)
+        .await?;
+        touched.extend([base.kb, base.source.id]);
+        let patterns: Vec<String> = touched.iter().map(|id| format!("%{id}%")).collect();
+
+        let jobs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE id > $1 AND payload::text LIKE ANY($2::text[])",
+        )
+        .bind(last_job_id)
+        .bind(&patterns)
+        .fetch_one(&base.pool)
+        .await?;
+        let recompute_marks = base
+            .count("SELECT count(*) FROM typed_recompute_marks WHERE kb_id = $1")
+            .await?;
+        let provenance_marks = base
+            .count("SELECT count(*) FROM provenance_marks WHERE kb_id = $1")
+            .await?;
+        assert_eq!(
+            (jobs, recompute_marks, provenance_marks),
+            (0, 0, 0),
+            "no job queued, no recompute mark, no provenance mark"
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_fact_that_left_a_set_stays_while_something_else_holds_it() -> anyhow::Result<()> {
     in_base(|base| async move {
