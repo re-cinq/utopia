@@ -27,8 +27,11 @@ impl StepTimes {
 
     /// Adds the time since the last step ended to `step`.
     pub(crate) fn lap(&mut self, step: &'static str) {
-        let now = Instant::now();
-        self.add(step, now - self.last);
+        self.lap_at(step, Instant::now());
+    }
+
+    fn lap_at(&mut self, step: &'static str, now: Instant) {
+        self.add(step, now.saturating_duration_since(self.last));
         self.last = now;
     }
 
@@ -75,13 +78,10 @@ mod tests {
     #[test]
     fn a_lap_counts_the_time_since_the_last_one() {
         let mut times = StepTimes::start();
-        std::thread::sleep(Duration::from_millis(5));
-        times.lap("first");
-        times.lap("second");
-        let first = times.steps[0].1;
-        let second = times.steps[1].1;
-        assert!(first >= Duration::from_millis(5), "{first:?}");
-        assert!(second < first, "{second:?} after {first:?}");
-        assert!(times.total_ms() >= 5);
+        let begun = times.last;
+        times.lap_at("first", begun + Duration::from_millis(40));
+        times.lap_at("second", begun + Duration::from_millis(45));
+        times.lap_at("first", begun + Duration::from_millis(60));
+        assert_eq!(times.to_string(), "first=55 second=5");
     }
 }

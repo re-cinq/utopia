@@ -1236,12 +1236,12 @@ pub(crate) async fn run_open(
     pushed: bool,
     // 0071: the source's names are identities, so they get no name vectors
     identity: bool,
+    // The task's steps so far; the ones below are added and logged at the end
+    mut times: crate::step_times::StepTimes,
 ) -> anyhow::Result<OpenWork> {
     let pool = &state.pool;
     let document_id = doc.id;
     let kb_id = kb.id;
-    // Where the task's time goes, step by step, logged at its end
-    let mut times = crate::step_times::StepTimes::start();
     // Tell this document's story from the start in this round; clear the old signals first (re-extraction counts automatically)
     let _ = utopia_store::extraction_drops::clear_for_document(pool, document_id).await;
     let attested_at = dated_at(doc);
@@ -1345,13 +1345,16 @@ pub(crate) async fn run_open(
         } else {
             &[]
         };
+        times.lap("chunk_start");
         // On re-push, the named things the previous version recorded (only on the push path, and when not waiting for a person's nod)
         let carried_entities = if pushed && !await_nod {
-            utopia_store::pushed_memo::carried_entities(pool, document_id, chunk.id).await?
+            let carried =
+                utopia_store::pushed_memo::carried_entities(pool, document_id, chunk.id).await?;
+            times.lap("carried_entities");
+            carried
         } else {
             Default::default()
         };
-        times.lap("carried_entities");
         let parsed = match call_and_parse_one_chunk(
             state,
             settings,
