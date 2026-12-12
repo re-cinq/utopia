@@ -929,6 +929,8 @@ export const zh: Strings = {
     copied: "已复制",
   },
   graph: {
+    loadFailed: "无法加载图谱。",
+    retry: "重试",
     untyped: "未分类",
     legendMore: (n: number) => `全部 ${n} 个类`,
     nodeBudget: "画多少个实体",

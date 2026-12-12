@@ -4,6 +4,9 @@
 // previously it showed "2024-03-15 ~ 2024-03-15" (the write side folds from/to into the same moment,
 // and the UI still drew it as an interval); now it returns from alone.
 
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 // Same as classHierarchy.test.ts: Graph.tsx imports sigma at the top level, and sigma at startup
@@ -19,12 +22,15 @@ vi.hoisted(() => {
 });
 
 import {
+  canvasOverlay,
   fmtInterval,
+  GraphLoadFailure,
   proofIndentClass,
   PROOF_INDENT_CAP,
   walkProofSteps,
 } from "./Graph";
 import type { EntityFact, ProofStep } from "../api";
+import { S } from "../i18n";
 
 const base: EntityFact = {
   id: "f",
@@ -286,5 +292,113 @@ describe("proofIndentClass", () => {
     for (let depth = 0; depth <= 12; depth++) {
       expect(proofIndentClass(depth)).toContain("mt-1");
     }
+  });
+});
+describe("GraphLoadFailure", () => {
+  it("shows the load failure message and a retry button", () => {
+    const html = renderToStaticMarkup(createElement(GraphLoadFailure, { onRetry: () => {} }));
+    expect(html).toMatch(/could not be loaded[\s\S]*\bbutton\b[^>]*>[^<]*Retry/i);
+  });
+});
+
+function findElements(node: ReactNode, matches: (element: ReactElement) => boolean): ReactElement[] {
+  if (Array.isArray(node)) return node.flatMap((child) => findElements(child, matches));
+  if (!isValidElement(node)) return [];
+  const element = node as ReactElement<{ children?: ReactNode }>;
+  const own = matches(element) ? [element] : [];
+  return [...own, ...findElements(element.props.children, matches)];
+}
+
+describe("GraphLoadFailure retry", () => {
+  it("calls the retry handler once when Retry is pressed", () => {
+    const onRetry = vi.fn();
+    const retryButtons = findElements(
+      GraphLoadFailure({ onRetry }),
+      (element) =>
+        typeof (element.props as { onClick?: unknown }).onClick === "function" &&
+        (element.props as { children?: ReactNode }).children === S.graph.retry,
+    );
+    (retryButtons[0].props as { onClick: () => void }).onClick();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("canvasOverlay", () => {
+  const key = ["graph-overlay"];
+  const fail = () => Promise.reject(new Error("network down"));
+
+  it("returns no overlay when a refetch failed and 12 nodes are still drawn", async () => {
+    const client = new QueryClient();
+    client.setQueryData(key, { nodes: new Array(12).fill(null) });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, retry: false, staleTime: 0 });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 12 })).toBe(null);
+  });
+
+  it("returns failed when the first load failed with no data", async () => {
+    const client = new QueryClient();
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, retry: false });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("failed");
+  });
+
+  it("returns loading when the first load has not answered yet", () => {
+    const client = new QueryClient();
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, enabled: false });
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("loading");
+  });
+
+  it("returns empty when the load succeeded with 0 nodes", async () => {
+    const client = new QueryClient();
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: () => Promise.resolve({ nodes: [] }) });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("empty");
+  });
+
+  it("returns no overlay when the load succeeded with 12 nodes", async () => {
+    const client = new QueryClient();
+    const nodes = new Array(12).fill(null);
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: () => Promise.resolve({ nodes }) });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 12 })).toBe(null);
+  });
+
+  it("returns empty when a refetch failed over a graph that had 0 nodes", async () => {
+    const client = new QueryClient();
+    client.setQueryData(key, { nodes: [] });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: fail, retry: false, staleTime: 0 });
+    await observer.refetch();
+    const result = observer.getCurrentResult();
+    expect(canvasOverlay({ ...result, nodeCount: 0 })).toBe("empty");
+  });
+
+  it("returns loading while a retry of a failed first load is in flight, then no overlay once it answers with 12 nodes", async () => {
+    const client = new QueryClient();
+    let failing = true;
+    let answer: (graph: { nodes: null[] }) => void = () => {};
+    const queryFn = () =>
+      failing
+        ? fail()
+        : new Promise<{ nodes: null[] }>((resolve) => {
+            answer = resolve;
+          });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn, retry: false });
+    const unsubscribe = observer.subscribe(() => {});
+    await observer.refetch();
+    expect(canvasOverlay({ ...observer.getCurrentResult(), nodeCount: 0 })).toBe("failed");
+
+    failing = false;
+    const retry = observer.refetch();
+    expect(canvasOverlay({ ...observer.getCurrentResult(), nodeCount: 0 })).toBe("loading");
+
+    answer({ nodes: new Array(12).fill(null) });
+    await retry;
+    expect(canvasOverlay({ ...observer.getCurrentResult(), nodeCount: 12 })).toBe(null);
+    unsubscribe();
   });
 });

@@ -267,6 +267,30 @@ const DAY_MS = 24 * 3600 * 1000;
 /** Fade-in duration for newly appearing elements during playback */
 const FADE_MS = 320;
 
+export function canvasOverlay(query: {
+  isPending: boolean;
+  isLoadingError: boolean;
+  nodeCount: number;
+}): "loading" | "failed" | "empty" | null {
+  if (query.isPending) return "loading";
+  if (query.isLoadingError) return "failed";
+  if (query.nodeCount === 0) return "empty";
+  return null;
+}
+
+export function GraphLoadFailure({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="absolute inset-0 grid place-items-center pb-20 pointer-events-none">
+      <div className="pointer-events-auto flex flex-col items-center gap-3">
+        <p className="text-body text-ink-2">{S.graph.loadFailed}</p>
+        <Button variant="secondary" size="sm" onClick={onRetry}>
+          {S.graph.retry}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function Graph() {
   const kbId = useKbId();
   const { kb } = useKb();
@@ -1364,8 +1388,12 @@ export function Graph() {
   if (!kb)
     return <div className="p-8 text-body text-ink-2">{S.nav.loading}</div>;
 
-  const empty = data.isSuccess && data.data.nodes.length === 0;
   const nodeCount = data.data?.nodes.length ?? 0;
+  const overlay = canvasOverlay({
+    isPending: data.isPending,
+    isLoadingError: data.isLoadingError,
+    nodeCount,
+  });
   const edgeCount = data.data?.edges.length ?? 0;
   // How many are in the base in total. **Not the same as what is drawn**: the neighbourhood view has no total (it is only a small patch by nature),
   // so the default falls back to the drawn count rather than showing "0 in total"
@@ -1814,11 +1842,12 @@ export function Graph() {
           so this layer is a spinner laid over it, not a replacement of the whole block.
           Kept apart from the empty state: the empty state is a conclusion saying "what to do next", while this ring is a process,
           and if the two looked alike they would be read as the same thing */}
-      {data.isPending && <CanvasLoading />}
+      {overlay === "loading" && <CanvasLoading />}
+      {overlay === "failed" && <GraphLoadFailure onRetry={() => void data.refetch()} />}
 
       {/* pb lifts this block 40px above the geometric centre: the visual centre of mass sits a bit higher than the geometric centre,
           so a short text block centred exactly always looks low */}
-      {empty && (
+      {overlay === "empty" && (
         <div className="absolute inset-0 grid place-items-center pb-20 pointer-events-none">
           {/* No title block: the page is the graph page itself, and the tab bar already says so;
               writing "graph" a third time carries no information. The empty state should say what to do next,
