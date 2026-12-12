@@ -454,8 +454,15 @@ pub async fn update_entity_type(
         None
     };
     let res = sqlx::query(
+        // RC-064: saving a class as it is keeps its `updated_at`, which the judgments made against it are fingerprinted with.
+        // The parents are part of that fingerprint on their own, so an edit of them alone needs no new time
         "UPDATE entity_types SET label = $3, color = COALESCE($4, color), shape = $5,
-                description = $6, updated_at = now()
+                description = $6,
+                updated_at = CASE WHEN label IS DISTINCT FROM $3
+                                    OR color IS DISTINCT FROM COALESCE($4, color)
+                                    OR shape IS DISTINCT FROM $5
+                                    OR description IS DISTINCT FROM $6
+                                  THEN now() ELSE updated_at END
          WHERE id = $2 AND kb_id = $1",
     )
     .bind(kb_id)
@@ -1162,7 +1169,12 @@ pub async fn update_type_from_import(
              -- 已经被人按自己的语料调过，那份调整比空值有价值
              description = CASE WHEN $4 = '' THEN description ELSE $4 END,
              display_hints = $5,
-             updated_at = now()
+             -- RC-064: a class the file says nothing new about keeps its `updated_at`. The judgments made against it
+             -- are fingerprinted with that time, and an import that changed nothing made every one of them stale
+             updated_at = CASE WHEN label IS DISTINCT FROM $3
+                                 OR ($4 <> '' AND description IS DISTINCT FROM $4)
+                                 OR display_hints IS DISTINCT FROM $5
+                               THEN now() ELSE updated_at END
          WHERE kb_id = $1 AND iri = $2 RETURNING id",
     )
     .bind(kb_id)
