@@ -14,6 +14,8 @@ use axum::Json;
 use serde::Deserialize;
 use utopia_core::models::Source;
 use utopia_core::AppError;
+#[cfg(test)]
+use utopia_store::edge_sets::MAX_REF_BYTES;
 use utopia_store::edge_sets::{self, Edge, EdgePage, Written, MAX_BYTES};
 use uuid::Uuid;
 

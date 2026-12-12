@@ -57,6 +57,43 @@ fn the_door_refuses_a_body_over_the_bound_and_a_shape_it_has_no_slot_for() {
     assert_eq!(code(b"not json"), "bad_payload");
 }
 
+/// RC-055 amendment: each end may carry the caller's own reference, which Utopia keeps and does not read
+#[test]
+fn the_door_takes_a_reference_on_each_end_and_refuses_one_over_the_bound() {
+    let code = |raw: &[u8]| match super::parse_body(raw) {
+        Err(utopia_core::AppError::Invalid { code, .. }) => code,
+        Ok(_) => panic!("must be refused"),
+        Err(other) => panic!("expected a coded refusal, got {other:?}"),
+    };
+    let edge = json!({
+        "subject": {"name": "o/r:specs/a.md", "kind": "Spec"},
+        "predicate": "validated_by",
+        "object": {"name": "o/r:a.test.ts", "kind": "SourceFile"},
+        "subject_lines": [4, 4],
+        "subject_ref": "o/r:specs/a.md#s:fr2",
+        "object_ref": "9f2c41ab"
+    });
+    let body = json!({"set": "doc:specs/a.md", "revision": "r1", "edges": [edge]});
+    let parsed = super::parse_body(body.to_string().as_bytes()).expect("references pass the door");
+    assert_eq!(
+        (
+            parsed.edges[0].subject_ref.as_deref(),
+            parsed.edges[0].object_ref.as_deref()
+        ),
+        (Some("o/r:specs/a.md#s:fr2"), Some("9f2c41ab"))
+    );
+
+    let mut long = body.clone();
+    long["edges"][0]["object_ref"] = json!("x".repeat(super::MAX_REF_BYTES + 1));
+    assert_eq!(code(long.to_string().as_bytes()), "field_too_long");
+    let mut empty = body.clone();
+    empty["edges"][0]["subject_ref"] = json!("  ");
+    assert_eq!(code(empty.to_string().as_bytes()), "missing_field");
+    let mut nul = body;
+    nul["edges"][0]["subject_ref"] = json!("a\u{0}b");
+    assert_eq!(code(nul.to_string().as_bytes()), "bad_field");
+}
+
 struct Fixture {
     pool: sqlx::PgPool,
     app: axum::Router,

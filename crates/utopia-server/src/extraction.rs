@@ -349,6 +349,8 @@ async fn run(
     document_id: Uuid,
     proposer: Proposer,
 ) -> anyhow::Result<crate::extraction_open::OpenWork> {
+    // From the task's first query, so the steps add up to its run time
+    let mut times = crate::step_times::StepTimes::start();
     let doc = utopia_store::documents::get(&state.pool, document_id).await?;
     // Deleted after being queued (#268): tombstones are not extracted, since the extracted facts would live on a deleted source
     if doc.deleted_at.is_some() {
@@ -384,6 +386,7 @@ async fn run(
     utopia_store::documents::set_graph_status(&state.pool, document_id, "extracting").await?;
     state.emit_document(doc.kb_id, document_id);
     let await_nod = utopia_store::memory::is_memory_document(&state.pool, document_id).await?;
+    times.lap("prepare");
     let result = crate::extraction_open::run_open(
         state,
         &doc,
@@ -395,6 +398,7 @@ async fn run(
         await_nod,
         pushed,
         identity,
+        times,
     )
     .await;
     // Between multiple writes after the epoch check, a rebuild can still happen; an old task that has been taken over should not retry or report failure.

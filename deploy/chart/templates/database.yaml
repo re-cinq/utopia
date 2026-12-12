@@ -37,6 +37,10 @@ spec:
     {{- if .Values.database.restore.host }}
     pg_basebackup:
       source: legacy
+      # The database the copy holds. Without it the operator takes `app` for the cluster's main database, and every
+      # monitoring query connects there and fails (RC-060). No secret: with one the operator would also manage the
+      # owner's password, which the running server reads only at start.
+      database: utopia
     {{- else }}
     initdb:
       database: utopia
