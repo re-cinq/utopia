@@ -1374,11 +1374,12 @@ pub(crate) async fn run_open(
         {
             Some(p) => p,
             None => {
-                times.lap("parse");
+                // the chat call of a drafted document, the name vectors of new names and the parse
+                times.lap("call_and_parse");
                 continue;
             }
         };
-        times.lap("parse");
+        times.lap("call_and_parse");
         // During the model's reply a rebuild may have deleted the entities in the cache (#1361); the old reply must not write facts or mark the chunk complete
         if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
             tracing::info!(%document_id, "extraction task was taken over by a newer round, exiting before persisting");
@@ -1418,6 +1419,7 @@ pub(crate) async fn run_open(
                 ..entry.clone()
             });
         }
+        times.lap("chunk_dates");
         // On re-push, unchanged statements and names are carried over from the previous version (only on the push path, and when not waiting for a person's nod)
         let carried = if pushed && !await_nod {
             let statements = utopia_store::pushed_memo::carry_over(
@@ -1497,6 +1499,7 @@ pub(crate) async fn run_open(
         state.emit_document(kb_id, document_id);
     }
     state.emit_graph(kb_id);
+    times.lap("status");
     // The document's time context (0064): the dates each chunk reported this round are merged into the copy stored on the document. Chunks not extracted
     // (unchanged passages claimed during incremental extraction) keep what they reported before; chunks extracted this round take this round's values.
     // If there are none, nothing is written: the parse step still reads the opening once (the old path is its fallback)
