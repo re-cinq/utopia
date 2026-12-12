@@ -65,7 +65,8 @@ fn shape_of(sig: &PhraseSignature) -> Value {
 /// ontology took back because the relation stopped declaring it. That one is of statements from structured sources, which
 /// no model is asked about (RC-056).
 fn shape_is_proposable(b: &phrase_bindings::Binding) -> bool {
-    matches!(b.status.as_str(), "none" | "undecided") && !b.withdrawn
+    // A signature kept off a relation an edge set holds (RC-063) has its relation: the agent has nothing to propose
+    matches!(b.status.as_str(), "none" | "undecided") && !b.withdrawn && !b.kept_for_edges
 }
 
 /// Job entry point: only one run per KB at a time (same as both alignment kinds; running in parallel would hit the endpoint with 502s)

@@ -754,3 +754,66 @@ async fn the_ontology_does_not_bind_a_declared_relation_over_the_limit() -> anyh
     rig.cleanup_large().await?;
     run
 }
+
+/// RC-063: a signature the ontology was kept from binding, because an edge set holds the relation, is settled: the
+/// next push does not propose it again and does not count the base's signatures to reach the same answer.
+#[tokio::test]
+async fn a_signature_kept_off_a_relation_an_edge_set_holds_is_not_proposed_again(
+) -> anyhow::Result<()> {
+    let Some(rig) = Rig::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let doc = rig
+            .push("obs-1", ["S-1", "statement", "validated_by", "T-1", "test"])
+            .await?;
+        // An edge set holds a fact of `validated_by` (written here as the edge route writes one), and the
+        // signature starts unjudged again
+        let fact = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO facts (id, kb_id, subject_id, predicate_id, object_id, layer, confidence)
+             SELECT $1, $2, s.id, $3, o.id, 'typed', 1
+               FROM entities s, entities o
+              WHERE s.kb_id = $2 AND s.canonical_name = 'S-1' AND o.kb_id = $2 AND o.canonical_name = 'T-1'",
+        )
+        .bind(fact)
+        .bind(rig.kb)
+        .bind(rig.validated_by)
+        .execute(&rig.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO edge_sets (source_id, set_key, revision, edge_count) VALUES ($1, 'doc:s', 'r', 1)",
+        )
+        .bind(rig.source)
+        .execute(&rig.pool)
+        .await?;
+        sqlx::query("INSERT INTO edge_set_members (source_id, set_key, fact_id) VALUES ($1, 'doc:s', $2)")
+            .bind(rig.source)
+            .bind(fact)
+            .execute(&rig.pool)
+            .await?;
+        sqlx::query("DELETE FROM phrase_bindings WHERE kb_id = $1")
+            .bind(rig.kb)
+            .execute(&rig.pool)
+            .await?;
+
+        // Written once, as `none` with its reason
+        assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 1);
+        let kept = rig.bindings().await?;
+        assert_eq!(
+            (kept.len(), kept[0].status.as_str(), kept[0].decided_by.as_str(), kept[0].kept_for_edges),
+            (1, "none", "ontology", true)
+        );
+        let before = kept[0].decided_at;
+        assert_eq!(bind_declared(&rig.pool, rig.kb, doc).await?, 0);
+        assert_eq!(
+            rig.bindings().await?[0].decided_at,
+            before,
+            "not proposed again on every push"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    rig.cleanup().await?;
+    run
+}
