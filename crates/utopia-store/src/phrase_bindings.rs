@@ -273,6 +273,8 @@ pub struct Binding {
     /// The ontology or the aligner proposed a relation an edge set holds, and the judgment was written as `none`
     /// instead ([`RELATION_WRITTEN_AS_EDGES`], RC-063)
     pub kept_for_edges: bool,
+    /// The relation that judgment proposed (`votes.relation_type_id`); none on any other row
+    pub kept_off_relation: Option<Uuid>,
 }
 
 /// The reason (`votes.reason`) on a binding the ontology made and took back because the relation no longer declares
@@ -310,7 +312,9 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
                 marks_asked_at,
                 COALESCE(votes->>'reason' = 'too_many_statements', false) AS left_for_size,
                 COALESCE(votes->>'reason' = 'no_longer_declared', false) AS withdrawn,
-                COALESCE(votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges
+                COALESCE(votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges,
+                CASE WHEN votes->>'reason' = 'relation_written_as_edges'
+                     THEN (votes->>'relation_type_id')::uuid END AS kept_off_relation
          FROM phrase_bindings WHERE kb_id = $1 ORDER BY phrase",
     )
     .bind(kb_id)
@@ -379,7 +383,9 @@ pub async fn stale(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
                 b.marks, b.marks_asked_at,
                 COALESCE(b.votes->>'reason' = 'too_many_statements', false) AS left_for_size,
                 COALESCE(b.votes->>'reason' = 'no_longer_declared', false) AS withdrawn,
-                COALESCE(b.votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges
+                COALESCE(b.votes->>'reason' = 'relation_written_as_edges', false) AS kept_for_edges,
+                CASE WHEN b.votes->>'reason' = 'relation_written_as_edges'
+                     THEN (b.votes->>'relation_type_id')::uuid END AS kept_off_relation
          FROM phrase_bindings b
          LEFT JOIN relation_types r ON r.id = b.relation_type_id
          WHERE b.kb_id = $1
@@ -774,6 +780,7 @@ mod size_limit_tests {
             left_for_size: false,
             withdrawn: false,
             kept_for_edges: false,
+            kept_off_relation: None,
         }
     }
 

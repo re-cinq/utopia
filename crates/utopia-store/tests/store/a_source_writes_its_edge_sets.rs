@@ -1285,3 +1285,28 @@ async fn a_first_set_written_while_a_machine_binds_the_relation_waits_and_is_ref
     })
     .await
 }
+
+/// RC-063: two writes of different sets of one relation do not wait for each other on the relation's lock.
+#[tokio::test]
+async fn writes_of_two_sets_of_one_relation_do_not_wait_for_each_other() -> anyhow::Result<()> {
+    in_base(|base| async move {
+        let mut first = base.pool.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared(hashtext('edge-relation:' || $1::text), hashtext($2::text))",
+        )
+        .bind(base.kb)
+        .bind(base.covers)
+        .execute(&mut *first)
+        .await?;
+        // A set write while another holds the relation's lock shared finishes at once
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            base.write("test:b>add", "r", &[covers("o/r:b.test.ts", "o/r:add.ts", None)]),
+        )
+        .await
+        .expect("a second set write does not wait for the first")?;
+        first.rollback().await?;
+        Ok(())
+    })
+    .await
+}

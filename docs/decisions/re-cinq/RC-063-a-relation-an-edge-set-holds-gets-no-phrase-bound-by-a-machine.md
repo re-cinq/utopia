@@ -31,13 +31,16 @@ votes it came with, and with its basis, so the aligner does not ask again.
 **A person still may.** A person who binds such a signature does it on purpose; the next write of a set of that
 relation is then refused, as before.
 
-**A first set and a machine's binding do not both win.** Both take one lock per base and relation
-(`edge_sets::lock_relation`) to the end of their transaction, and the write checks the relation rule again under it.
-Whichever comes second sees what the first committed: the binding is kept off, or the set is refused.
+**A first set and a machine's binding do not both win.** A machine's binding takes one lock per base and relation
+(`edge_sets::lock_relation`) exclusive, a set write takes it shared, both to the end of their transaction, and the
+write checks the relation rule again under it. Whichever comes second sees what the first committed: the binding is
+kept off, or the set is refused. Writes of different sets of one relation do not wait for each other. A write
+refused under the lock has already resolved its names; the entities it created stay for its next write.
 ([validated by a_first_set_written_while_a_machine_binds_the_relation_waits_and_is_refused](../../../crates/utopia-store/tests/store/a_source_writes_its_edge_sets.rs))
 
 **The ontology does not propose it again.** A signature the ontology was kept from binding counts as settled while the
-relation still declares it, so the next push does not count the base's signatures to reach the same answer.
+relation still declares that same relation, so the next push does not count the base's signatures to reach the same
+answer; once another relation is declared for it, it is judged again.
 ([validated by a_signature_kept_off_a_relation_an_edge_set_holds_is_not_proposed_again](../../../crates/utopia-server/src/phrase_alignment_declared_tests.rs)) The ontology agent does not propose a shape for it either: the signature has its relation.
 
 ## Consequences

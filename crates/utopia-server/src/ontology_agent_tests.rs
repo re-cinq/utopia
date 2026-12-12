@@ -1523,6 +1523,7 @@ fn a_binding_the_ontology_took_back_is_not_put_to_the_agent() {
         left_for_size: false,
         withdrawn,
         kept_for_edges: false,
+        kept_off_relation: None,
     };
     assert!(shape_is_proposable(&binding("none", false)));
     assert!(shape_is_proposable(&binding("undecided", false)));

@@ -227,7 +227,10 @@ fn settled(
         || (b.decided_by == "ontology" && b.left_for_size && declared(sig, props, closure).is_some())
         // Kept off a relation an edge set holds (RC-063): while the relation is still declared, the ontology does not
         // propose it again on every push, which would count the base's signatures to reach the same answer
-        || (b.decided_by == "ontology" && b.kept_for_edges && declared(sig, props, closure).is_some())
+        || (b.decided_by == "ontology"
+            && b.kept_for_edges
+            && b.kept_off_relation.is_some()
+            && declared(sig, props, closure).map(|p| p.id) == b.kept_off_relation)
 }
 
 /// Among these signatures, those the ontology can judge (`declared`), and that no one has judged yet nor judged against the relation currently declared (`settled`).
@@ -805,7 +808,7 @@ async fn queue_ontology_agent_if_unbound(pool: &sqlx::PgPool, kb_id: Uuid) -> an
     let unbound = phrase_bindings::bindings(pool, kb_id)
         .await?
         .iter()
-        .filter(|b| matches!(b.status.as_str(), "none" | "undecided"))
+        .filter(|b| matches!(b.status.as_str(), "none" | "undecided") && !b.kept_for_edges)
         .count();
     if unbound >= crate::ontology_agent::TRIGGER_UNBOUND {
         utopia_store::jobs::enqueue_unless_pending(
