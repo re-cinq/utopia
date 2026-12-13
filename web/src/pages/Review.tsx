@@ -1,7 +1,7 @@
 import { quoteParam } from "../quotes";
 import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ExternalLink, LayoutDashboard } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
@@ -20,6 +20,7 @@ import {
   type RelationTypeView,
   type ConflictItem,
   type FactReviewItem,
+  type DecideReviewOptions,
   type GlossaryTerm,
   type MergeLog,
   type NameExample,
@@ -335,13 +336,28 @@ function DuplicateCard({
   /** Batch selection (#428): the checkbox sits at the top left of the card; once selected it follows the batch buttons above */
   picked: boolean;
   onPick: (picked: boolean) => void;
-  /** The second argument is the sentence a person wrote (0026): what made you decide this. Optional */
-  onDecide: (action: "merge" | "keep", rationale?: string, name?: string) => void;
+  /** The options carry the sentence a person wrote (0026), the name kept, and the mishearing tick (RC-069) */
+  onDecide: (action: "merge" | "keep", options?: DecideReviewOptions) => void;
 }) {
   const reasonCode = item.reason?.split("|", 1)[0];
   const [why, setWhy] = useState("");
+  const [misheard, setMisheard] = useState(false);
+  const [notedName, setNotedName] = useState<string | null>(null);
+  const [glossaryNote, setGlossaryNote] = useState("");
+  const glossaryNoteId = useId();
+  const kbId = useKbId();
+  const glossary = useQuery({ queryKey: ["glossary", kbId], queryFn: () => api.glossary(kbId) });
   const namesDiffer =
     item.left.name.toLowerCase() !== item.right.name.toLowerCase();
+  const mergeAs = (name: string) => {
+    const unknown =
+      misheard && !glossary.data?.some((entry) => sameName(entry.term, name));
+    if (unknown) {
+      setNotedName(name);
+      return;
+    }
+    onDecide("merge", { rationale: why, name, misheard });
+  };
 
   return (
     <div className={cn("glass rounded-panel p-4", picked && "u-picked")}>
@@ -413,6 +429,17 @@ function DuplicateCard({
           disabled={busy || locked}
           onChange={(e) => setWhy(e.target.value)}
         />
+        {namesDiffer && (
+          <Checkbox
+            checked={misheard}
+            disabled={busy || locked || !glossary.isSuccess}
+            onChange={(v) => {
+              setMisheard(v);
+              setNotedName(null);
+            }}
+            label={S.review.mergeNameMishearing}
+          />
+        )}
         {namesDiffer ? (
           [item.left, item.right].map((side) => (
             <Button
@@ -420,7 +447,7 @@ function DuplicateCard({
               variant="primary"
               size="sm"
               disabled={busy || locked}
-              onClick={() => onDecide("merge", why, side.name)}
+              onClick={() => mergeAs(side.name)}
             >
               {S.review.mergeAs(side.name)}
             </Button>
@@ -428,17 +455,44 @@ function DuplicateCard({
         ) : (
           <Button variant="primary" size="sm"
             disabled={busy || locked}
-            onClick={() => onDecide("merge", why)}
+            onClick={() => onDecide("merge", { rationale: why })}
           >
             {S.review.merge}
           </Button>
         )}
         <Button variant="secondary" size="sm"
           disabled={busy || locked}
-          onClick={() => onDecide("keep", why)}
+          onClick={() => onDecide("keep", { rationale: why })}
         >
           {S.review.keep}
         </Button>
+        {notedName && (
+          <>
+            <Field label={S.review.glossaryNoteFor(notedName)} htmlFor={glossaryNoteId}>
+              <Input
+                id={glossaryNoteId}
+                size="sm"
+                value={glossaryNote}
+                disabled={busy || locked}
+                onChange={(e) => setGlossaryNote(e.target.value)}
+              />
+            </Field>
+            <Button
+              size="sm"
+              disabled={!glossaryNote.trim() || busy || locked}
+              onClick={() =>
+                onDecide("merge", {
+                  rationale: why,
+                  name: notedName,
+                  misheard,
+                  glossaryNote: glossaryNote.trim(),
+                })
+              }
+            >
+              {S.review.addToGlossaryAndMerge}
+            </Button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -1645,16 +1699,17 @@ export function Review() {
     mutationFn: ({
       id,
       action,
-      rationale,
-      name,
+      options,
     }: {
       id: string;
       action: "merge" | "keep";
-      rationale?: string;
-      name?: string;
-    }) => api.decideReview(kb!.id, id, action, rationale, name),
+      options?: DecideReviewOptions;
+    }) => api.decideReview(kb!.id, id, action, options),
     onError: (err: Error) => toast.error(err.message),
-    onSettled: invalidate,
+    onSettled: () => {
+      invalidate();
+      queryClient.invalidateQueries({ queryKey: ["glossary", kb?.id] });
+    },
   });
   const pendingDecisions = usePendingIds(["review-decide", kb?.id]);
   const pendingAgentAnswers = usePendingIds(["review-agent-answer", kb?.id]);
@@ -2236,8 +2291,8 @@ export function Review() {
                         pendingDecisions.has(item.id) ||
                         (batch.isPending && picked.has(item.id))
                       }
-                      onDecide={(action, rationale, name) =>
-                        decide.mutate({ id: item.id, action, rationale, name })
+                      onDecide={(action, options) =>
+                        decide.mutate({ id: item.id, action, options })
                       }
                     />
                   ))}

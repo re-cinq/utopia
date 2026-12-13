@@ -99,6 +99,7 @@ async fn merging_the_bigger_laura_with_lore_named_lore_leaves_one_entity_called_
         let decision = ReviewDecision {
             verdict: ReviewVerdict::Merge {
                 name: Some("Lore".into()),
+                misheard: None,
             },
             user_id: pair.user,
             rationale: None,
@@ -140,6 +141,7 @@ async fn merging_laura_with_lore_named_lorem_is_refused_and_leaves_both_live_and
         let decision = ReviewDecision {
             verdict: ReviewVerdict::Merge {
                 name: Some("Lorem".into()),
+                misheard: None,
             },
             user_id: pair.user,
             rationale: None,

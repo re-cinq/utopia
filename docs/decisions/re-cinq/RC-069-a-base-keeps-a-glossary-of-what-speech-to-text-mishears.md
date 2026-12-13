@@ -67,6 +67,21 @@ that is a heard-as form and an entity named by its term, in either direction.
 already carry a heard-as name surface on the duplicates card, where a person merges them under the term's name and
 removes the misheard aliases. Re-extracting old documents stays a separate, manual step.
 
+**7. An old alias the glossary lists recalls nothing.** Decision 3 stops new misheard aliases, but a base already
+holds the ones recorded before its glossary entry existed. On the internal cluster on 2026-12-13, Lore itself carried
+Laura, Laurie, Lori, Law, law and lower as aliases, and another base's lore carried floor. Exact-name recall
+(`names::named_ids`) therefore skips a `known_as` value the glossary lists as heard-as, unless that value is the
+entity's own canonical name or some entry's term. The old aliases stop pulling mentions in as soon as the entry is
+saved, without anyone removing them one by one.
+
+**8. A merge can list the name not kept as a mishearing.** Next to "Merge as Lore", the duplicates card offers a tick:
+the name not kept is a mishearing. With the tick, the merge (`POST /kbs/{id}/review/{review_id}` with
+`misheard: true`) adds the other side's name to the kept name's glossary entry. It creates the entry from
+`glossary_note` when there is none, and asks for that note first. It then drops the survivor's aliases the glossary
+lists, including the old name a rename keeps. The tick starts off: a merge can be right while the names are not
+mishearings of each other, as with "Loredana" and "Loredana Moanga". The glossary is written before anything moves,
+so a missing note refuses the merge whole.
+
 ## How it was checked before it was built
 
 Real chunks from production went through the exact prompt of `build_open_messages`, on the production model
@@ -104,11 +119,14 @@ Real chunks from production went through the exact prompt of `build_open_message
 - `names::record` drops a heard-as form as a name on any entity and keeps the term itself.
 - Name-vector recall proposes no pair between a heard-as name and the term's entity.
 - The glossary API and the settings page, the card's "add as a mishearing" shortcut.
+- A mention of a heard-as word no longer attaches to an entity through an old alias the glossary lists.
+- A merge marked misheard lists the name not kept under the kept name and drops that alias; the route refuses the
+  tick without a kept name.
 
 ## Not decided here
 
 - A speech-to-text hint for audio Utopia transcribes itself. All of the measured errors came from transcripts that
   arrived as text.
-- Proposing glossary entries automatically, for example from merges people made.
+- Proposing glossary entries without a person's tick, for example from every merge people made.
 - Re-extracting the documents a new entry affects.
 - A list, after a save, of the entities that carry a term's heard-as forms.
