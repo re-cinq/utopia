@@ -678,6 +678,22 @@ export interface ResolutionOutcome {
     top_candidate: string | null;
   }[];
 }
+/** The sentence a name was read from, and the passage holding it; mirrors `utopia_core::models::NameEvidence` */
+export interface NameEvidence {
+  quote: string;
+  filename: string;
+  document_id: string;
+  chunk_id: string;
+}
+
+/** One name an entity is known by, with a source sentence when one exists; mirrors `utopia_core::models::NameExample` */
+export interface NameExample {
+  fact_id: string;
+  name: string;
+  primary: boolean;
+  example: NameEvidence | null;
+}
+
 export interface ReviewSide {
   id: string;
   name: string;
@@ -687,6 +703,7 @@ export interface ReviewSide {
   disambiguator: string | null;
   degree: number;
   top_facts: string[];
+  names: NameExample[];
 }
 
 /** Open suggestions the agent left on a pair (0025); the verdict on the card is an answer to it */

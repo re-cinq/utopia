@@ -98,6 +98,7 @@ fn item(f: &Fixture) -> ReviewItem {
         degree: 0,
         disambiguator: None,
         top_facts: vec![],
+        names: vec![],
     };
     ReviewItem {
         id: f.review,

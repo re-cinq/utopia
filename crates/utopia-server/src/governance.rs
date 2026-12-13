@@ -421,7 +421,7 @@ fn pair_of(item: &ReviewItem, p: &Precedents) -> utopia_extract::AdjudicationPai
         } else {
             s.type_label.clone().unwrap_or_else(|| "untyped".into())
         },
-        facts: s.top_facts.clone(),
+        facts: s.fact_lines(),
     };
     utopia_extract::AdjudicationPair {
         left: side(&item.left),

@@ -16,7 +16,7 @@ use crate::graph::{add_evidence, insert_value_fact, move_evidence, Validity};
 use crate::resolution::{fold_markdown_markers, normalize_name};
 use sqlx::PgPool;
 use std::collections::HashMap;
-use utopia_core::models::NameView;
+use utopia_core::models::{NameEvidence, NameExample, NameView};
 use utopia_core::AppResult;
 use uuid::Uuid;
 
@@ -503,44 +503,115 @@ pub(crate) fn word_edges_sql(expr: &str) -> String {
 }
 
 /// Current names other than the primary name, in the order first recorded. For the "also known as" line given to the arbiter and review cards.
+/// The KB join lets the existing (kb_id, subject_id) indexes serve the lookup.
 pub async fn other_names(pool: &PgPool, entity_id: Uuid) -> AppResult<Vec<String>> {
-    Ok(other_names_many(pool, &[entity_id])
-        .await?
-        .remove(&entity_id)
-        .unwrap_or_default())
-}
-
-/// Keep deduplication and first-seen ordering within each entity. The KB join
-/// lets the existing (kb_id, subject_id) indexes serve even a single-ID lookup.
-pub(crate) async fn other_names_many(
-    pool: &PgPool,
-    entity_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, Vec<String>>> {
-    if entity_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT entity_id, v FROM (
-           SELECT DISTINCT ON (f.subject_id, lower(f.object_value->>'value'))
-                  f.subject_id AS entity_id, f.object_value->>'value' AS v, f.recorded_at
+    let names: Vec<(String,)> = sqlx::query_as(
+        "SELECT v FROM (
+           SELECT DISTINCT ON (lower(f.object_value->>'value'))
+                  f.object_value->>'value' AS v, f.recorded_at
              FROM entities e
              JOIN facts f ON f.subject_id = e.id AND f.kb_id = e.kb_id
              JOIN relation_types r ON r.id = f.predicate_id
-            WHERE e.id = ANY($1) AND r.builtin AND r.key = $2
+            WHERE e.id = $1 AND r.builtin AND r.key = $2
               AND f.invalidated_at IS NULL
               AND lower(f.object_value->>'value') <> lower(e.canonical_name)
-            ORDER BY f.subject_id, lower(f.object_value->>'value'), f.recorded_at
-         ) n ORDER BY n.entity_id, n.recorded_at",
+            ORDER BY lower(f.object_value->>'value'), f.recorded_at
+         ) n ORDER BY n.recorded_at",
+    )
+    .bind(entity_id)
+    .bind(KNOWN_AS)
+    .fetch_all(pool)
+    .await?;
+    Ok(names.into_iter().map(|(name,)| name).collect())
+}
+
+/// Every current name of each entity, primary first and then in the order first recorded, each with one piece of
+/// evidence. A quote that is only the bare name is replaced by the text around it in its chunk.
+pub(crate) async fn name_examples_many(
+    pool: &PgPool,
+    entity_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, Vec<NameExample>>> {
+    if entity_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<NameExampleRow> = sqlx::query_as(
+        "SELECT n.entity_id, n.fact_id, n.name, n.is_primary,
+                CASE WHEN ev.quote IS NOT NULL AND lower(btrim(ev.quote)) <> lower(n.name) THEN ev.quote
+                     WHEN ctx.text IS NULL THEN NULL
+                     WHEN ctx.at = 0 THEN left(ctx.text, 200)
+                     ELSE substr(ctx.text,
+                                 greatest(ctx.at - 100, 1),
+                                 least(ctx.at - 1, 100) + length(n.name) + 100)
+                END AS quote,
+                d.filename, d.id AS document_id, ev.chunk_id
+           FROM (
+             SELECT DISTINCT ON (f.subject_id, lower(f.object_value->>'value'))
+                    f.subject_id AS entity_id, f.id AS fact_id, f.object_value->>'value' AS name,
+                    lower(f.object_value->>'value') = lower(e.canonical_name) AS is_primary,
+                    f.recorded_at
+               FROM entities e
+               JOIN facts f ON f.subject_id = e.id AND f.kb_id = e.kb_id
+               JOIN relation_types r ON r.id = f.predicate_id
+              WHERE e.id = ANY($1) AND r.builtin AND r.key = $2
+                AND f.invalidated_at IS NULL
+              ORDER BY f.subject_id, lower(f.object_value->>'value'), f.recorded_at
+           ) n
+           LEFT JOIN LATERAL (
+             SELECT fe.quote, fe.chunk_id
+               FROM fact_evidence fe
+              WHERE fe.fact_id = n.fact_id
+              ORDER BY (lower(btrim(coalesce(fe.quote, ''))) NOT IN ('', lower(n.name))) DESC, fe.chunk_id
+              LIMIT 1
+           ) ev ON true
+           LEFT JOIN chunks c ON c.id = ev.chunk_id
+           LEFT JOIN documents d ON d.id = c.document_id
+           LEFT JOIN LATERAL (
+             SELECT t.text, strpos(lower(t.text), lower(n.name)) AS at
+               FROM (SELECT regexp_replace(c.text, '\\s+', ' ', 'g') AS text) t
+           ) ctx ON true
+          ORDER BY n.entity_id, n.is_primary DESC, n.recorded_at",
     )
     .bind(entity_ids)
     .bind(KNOWN_AS)
     .fetch_all(pool)
     .await?;
-    let mut names: HashMap<Uuid, Vec<String>> = HashMap::new();
-    for (id, name) in rows {
-        names.entry(id).or_default().push(name);
+    let mut examples: HashMap<Uuid, Vec<NameExample>> = HashMap::new();
+    for row in rows {
+        let example = row.evidence();
+        examples
+            .entry(row.entity_id)
+            .or_default()
+            .push(NameExample {
+                fact_id: row.fact_id,
+                name: row.name,
+                primary: row.is_primary,
+                example,
+            });
     }
-    Ok(names)
+    Ok(examples)
+}
+
+#[derive(sqlx::FromRow)]
+struct NameExampleRow {
+    entity_id: Uuid,
+    fact_id: Uuid,
+    name: String,
+    is_primary: bool,
+    quote: Option<String>,
+    filename: Option<String>,
+    document_id: Option<Uuid>,
+    chunk_id: Option<Uuid>,
+}
+
+impl NameExampleRow {
+    fn evidence(&self) -> Option<NameEvidence> {
+        Some(NameEvidence {
+            quote: self.quote.clone()?,
+            filename: self.filename.clone()?,
+            document_id: self.document_id?,
+            chunk_id: self.chunk_id?,
+        })
+    }
 }
 
 #[cfg(test)]

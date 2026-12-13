@@ -27,7 +27,7 @@ fn pair_key(item: &ReviewItem, precedents: &[String]) -> String {
             s.name.to_lowercase(),
             // A side whose type was not determined must still be cacheable (0009)
             s.type_label.as_deref().unwrap_or("untyped"),
-            s.top_facts.join(";")
+            s.fact_lines().join(";")
         )
     };
     let mut sides = [side(&item.left), side(&item.right)];
@@ -231,7 +231,7 @@ pub async fn adjudicate_entities(state: &AppState, kb_id: Uuid) -> anyhow::Resul
                             .type_label
                             .clone()
                             .unwrap_or_else(|| "untyped".into()),
-                        facts: item.left.top_facts.clone(),
+                        facts: item.left.fact_lines(),
                     },
                     right: utopia_extract::AdjudicationSide {
                         name: item.right.name.clone(),
@@ -240,7 +240,7 @@ pub async fn adjudicate_entities(state: &AppState, kb_id: Uuid) -> anyhow::Resul
                             .type_label
                             .clone()
                             .unwrap_or_else(|| "untyped".into()),
-                        facts: item.right.top_facts.clone(),
+                        facts: item.right.fact_lines(),
                     },
                     precedents: precedents.clone(),
                     proposed_because: utopia_extract::proposed_because(
@@ -611,6 +611,7 @@ mod tests {
             disambiguator: None,
             degree: 0,
             top_facts: vec![],
+            names: vec![],
         };
         ReviewItem {
             id: Uuid::now_v7(),

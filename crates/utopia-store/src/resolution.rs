@@ -8,11 +8,14 @@
 //! project / concept is the norm), routing by how strongly the type pair excludes each other: a concept fallback type goes through profile tiers as a recall candidate;
 //! easily confused concrete types still create an entity but enqueue a review pair; hard exclusions (person vs organization) are kept fully apart.
 
+use crate::names::name_examples_many;
 use chrono::{DateTime, Utc};
 use pgvector::Vector;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use utopia_core::models::{MergeLogView, ReviewBatchOutcome, ReviewItem, ReviewSide};
+use utopia_core::models::{
+    also_known_as_line, MergeLogView, ReviewBatchOutcome, ReviewItem, ReviewSide,
+};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
@@ -1802,7 +1805,10 @@ async fn review_sides(
     .bind(entity_ids)
     .fetch_all(pool)
     .await?;
-    let mut lines = entity_fact_lines_many(pool, kb_id, entity_ids, 4).await?;
+    let (mut lines, mut names) = tokio::try_join!(
+        entity_fact_lines_many(pool, kb_id, entity_ids, 4),
+        name_examples_many(pool, entity_ids),
+    )?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -1816,6 +1822,7 @@ async fn review_sides(
                     disambiguator: row.disambiguator,
                     degree: row.degree,
                     top_facts: lines.remove(&row.id).unwrap_or_default(),
+                    names: names.remove(&row.id).unwrap_or_default(),
                 },
             )
         })
@@ -1829,14 +1836,21 @@ pub async fn entity_fact_lines(
     entity_id: Uuid,
     limit: i64,
 ) -> AppResult<Vec<String>> {
-    Ok(entity_fact_lines_many(pool, kb_id, &[entity_id], limit)
-        .await?
-        .remove(&entity_id)
-        .unwrap_or_default())
+    let entity_ids = [entity_id];
+    let (other_names, mut lines) = tokio::try_join!(
+        crate::names::other_names(pool, entity_id),
+        entity_fact_lines_many(pool, kb_id, &entity_ids, limit),
+    )?;
+    let facts = lines.remove(&entity_id).unwrap_or_default();
+    Ok(also_known_as_line(&other_names)
+        .into_iter()
+        .chain(facts)
+        .collect())
 }
 
-/// The lateral limit applies to each entity, not to the whole page. Keep this
-/// path shared with the single-entity reader used by adjudication.
+/// The lateral limit applies to each entity, not to the whole page. The
+/// single-entity reader adds the "also known as" line on top of these; a review
+/// page carries the names on `ReviewSide::names` instead.
 async fn entity_fact_lines_many(
     pool: &PgPool,
     kb_id: Uuid,
@@ -1888,14 +1902,7 @@ async fn entity_fact_lines_many(
     .fetch_all(pool)
     .await?;
 
-    // Names other than the main name get their own leading line (0041): "Ocean Probe No. 1" against "Sea Probe 1" -- the adjudicator must be able to see
-    // that the former is also called Sea Probe 1, otherwise each side's facts speak separately and it can only judge "not the same". The main name is not listed --
-    // two Zhang Weis each have a "known as Zhang Wei", which looks like shared evidence but separates nothing
-    let names = crate::names::other_names_many(pool, entity_ids).await?;
-    let mut lines: HashMap<Uuid, Vec<String>> = names
-        .into_iter()
-        .map(|(id, names)| (id, vec![format!("also known as: {}", names.join(", "))]))
-        .collect();
+    let mut lines: HashMap<Uuid, Vec<String>> = HashMap::new();
     for l in rows {
         let other = l.other_name.unwrap_or_else(|| "?".into());
         let core = if l.direction == "out" {

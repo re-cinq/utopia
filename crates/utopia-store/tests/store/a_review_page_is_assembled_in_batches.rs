@@ -213,7 +213,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
             assert_eq!(item.reason.as_deref(), Some("namesake"));
             for side in [&item.left, &item.right] {
                 if side.id == a || side.id == b {
-                    assert_eq!(side.top_facts, expected, "four facts per entity, plus aliases");
+                    assert_eq!(side.fact_lines(), expected, "four facts per entity, plus aliases");
                     assert_eq!(side.degree, 6, "names and invalidated facts do not count; a self-loop counts once");
                     assert_eq!(side.type_label.as_deref(), Some("Person"));
                     assert_eq!(side.color, "#123456");
@@ -268,7 +268,7 @@ async fn shared_sides_keep_their_summaries_and_the_page_keeps_its_order() -> any
         let pending = resolution::pending_adjudications(&pool, kb, 10).await?;
         assert_eq!(ids(&pending), vec![reviews[3], reviews[1]]);
         assert!(pending.iter().all(|item| item.stage == "adjudicating"));
-        assert_eq!(pending[1].right.top_facts, expected);
+        assert_eq!(pending[1].right.fact_lines(), expected);
         assert!(resolution::list_reviews(&pool, kb, TypeFilter::Any, 10, 4).await?.is_empty());
         assert!(resolution::list_reviews(&pool, kb, TypeFilter::Any, 0, 0).await?.is_empty());
         Ok::<_, anyhow::Error>(())

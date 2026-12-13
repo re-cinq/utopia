@@ -1204,6 +1204,49 @@ pub struct ReviewSide {
     pub disambiguator: Option<String>,
     pub degree: i64,
     pub top_facts: Vec<String>,
+    pub names: Vec<NameExample>,
+}
+
+impl ReviewSide {
+    pub fn fact_lines(&self) -> Vec<String> {
+        let other_names: Vec<&str> = self
+            .names
+            .iter()
+            .filter(|example| !example.primary)
+            .map(|example| example.name.as_str())
+            .collect();
+        also_known_as_line(&other_names)
+            .into_iter()
+            .chain(self.top_facts.iter().cloned())
+            .collect()
+    }
+}
+
+/// Names other than the main name get their own leading line (0041): "Ocean Probe No. 1" against "Sea Probe 1" -- the adjudicator must be able to see
+/// that the former is also called Sea Probe 1. The main name is not listed -- two Zhang Weis each have a "known as Zhang Wei", which looks like shared evidence but separates nothing.
+pub fn also_known_as_line<S: AsRef<str>>(other_names: &[S]) -> Option<String> {
+    if other_names.is_empty() {
+        return None;
+    }
+    let joined: Vec<&str> = other_names.iter().map(AsRef::as_ref).collect();
+    Some(format!("also known as: {}", joined.join(", ")))
+}
+
+/// One name of an entity with a sentence it was read from, so a mishearing can be told from a real alias.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NameExample {
+    pub fact_id: Uuid,
+    pub name: String,
+    pub primary: bool,
+    pub example: Option<NameEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NameEvidence {
+    pub quote: String,
+    pub filename: String,
+    pub document_id: Uuid,
+    pub chunk_id: Uuid,
 }
 
 /// Open suggestion an agent left on a pair (0025): a label hangs on the card, and a person's ruling on the card
@@ -2309,6 +2352,67 @@ mod model_defaults_tests {
                 Some("sk-own".into()),
                 None
             )
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_side_tests {
+    use super::{NameExample, ReviewSide};
+    use uuid::Uuid;
+
+    fn name_example(name: &str, primary: bool) -> NameExample {
+        NameExample {
+            fact_id: Uuid::new_v4(),
+            name: name.into(),
+            primary,
+            example: None,
+        }
+    }
+
+    fn side(names: Vec<NameExample>, top_facts: Vec<String>) -> ReviewSide {
+        ReviewSide {
+            id: Uuid::new_v4(),
+            name: "Lore".into(),
+            type_label: None,
+            color: "#888888".into(),
+            disambiguator: None,
+            degree: 0,
+            top_facts,
+            names,
+        }
+    }
+
+    #[test]
+    fn fact_lines_start_with_the_other_names_of_lore() {
+        let lore = side(
+            vec![
+                name_example("Lore", true),
+                name_example("Laura", false),
+                name_example("law", false),
+            ],
+            vec!["hasProduct → Assemble Context".into()],
+        );
+
+        assert_eq!(
+            lore.fact_lines(),
+            vec![
+                "also known as: Laura, law".to_string(),
+                "hasProduct → Assemble Context".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn fact_lines_are_the_top_facts_when_the_only_name_is_primary() {
+        let lore = side(
+            vec![name_example("Lore", true)],
+            vec!["hasProduct → Assemble Context".into()],
+        );
+
+        assert_eq!(
+            lore.fact_lines(),
+            vec!["hasProduct → Assemble Context".to_string()]
         );
     }
 }
