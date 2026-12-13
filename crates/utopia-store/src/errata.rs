@@ -3,7 +3,8 @@
 //! Structural report first ([`candidates`]): subject or object names that sit outside the class the property is declared on and cannot be found in the document, and date properties
 //! with no date. These can be reported without asking the model, so look at them first and sample the rest -- the order from 0044 §7.
 //!
-//! Each fact that gets reviewed is logged once (keep is logged too): "never reviewed" is simply having no row, so the review does not repeat; retract, revise and add
+//! Each fact that gets reviewed is logged once (keep is logged too): "never reviewed" is simply having no row, so the review does not repeat. A fact the reply gave no verdict on
+//! is logged as a refused keep ([`record_no_verdicts`]), so it is not asked about forever; retract, revise and add
 //! are logged as actions, carrying the document's own words. Actions go through the 0027 gate: a retracted fact that something derives from, a subject the answer relies on,
 //! or a written fact that would give a single-valued predicate two values -- these are left for a human; the agent does not act.
 //!
@@ -377,6 +378,45 @@ async fn object_of(
     } else {
         Ok(Ok((None, Some(json!({ "value": text })))))
     }
+}
+
+/// The detail of a keep booked for a fact the reply gave no verdict on
+pub const NO_VERDICT_DETAIL: &str = "no verdict in the reply";
+
+/// Book the given facts as refused keeps, so the document is not due again because of them
+pub async fn record_no_verdicts(
+    pool: &PgPool,
+    kb_id: Uuid,
+    run_id: Uuid,
+    document_id: Uuid,
+    skipped: &[&Candidate],
+) -> AppResult<()> {
+    let ids: Vec<Uuid> = skipped.iter().map(|_| Uuid::now_v7()).collect();
+    let facts: Vec<Uuid> = skipped.iter().map(|c| c.fact_id).collect();
+    let statements: Vec<Option<Uuid>> = skipped.iter().map(|c| c.statement_id).collect();
+    let predicates: Vec<Uuid> = skipped.iter().map(|c| c.predicate_id).collect();
+    let flags: Vec<Option<String>> = skipped.iter().map(|c| c.flag.clone()).collect();
+    sqlx::query(
+        "INSERT INTO errata_actions
+             (id, kb_id, run_id, document_id, fact_id, statement_id, predicate_id, flag,
+              action, reason, status, detail)
+         SELECT id, $1, $2, $3, fact_id, statement_id, predicate_id, flag,
+                'keep', '', 'refused', $4
+           FROM unnest($5::uuid[], $6::uuid[], $7::uuid[], $8::uuid[], $9::text[])
+                AS t(id, fact_id, statement_id, predicate_id, flag)",
+    )
+    .bind(kb_id)
+    .bind(run_id)
+    .bind(document_id)
+    .bind(NO_VERDICT_DETAIL)
+    .bind(&ids)
+    .bind(&facts)
+    .bind(&statements)
+    .bind(&predicates)
+    .bind(&flags)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Log an entry and, if possible, apply it. keep is only logged; retract, revise and add check the quote first, then pass the gate, and only then touch the graph.

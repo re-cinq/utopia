@@ -1,9 +1,10 @@
 //! The errata agent runs against a scripted model endpoint: flagged structure is sent for review first; retractions land, keeps are booked to the ledger, and quotes that are not verbatim are rejected;
-//! the ledger records the request count and the token usage the endpoint reported. Documents already reviewed are not asked about again. Skipped without `UTOPIA_DATABASE_URL`.
+//! the ledger records the request count and the token usage the endpoint reported. Documents already reviewed are not asked about again, and facts the reply gave no verdict on (or an unreadable reply) are booked as refused keeps, so they are not asked again either. Skipped without `UTOPIA_DATABASE_URL`.
 use super::*;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use utopia_store::errata::NO_VERDICT_DETAIL;
 
 #[derive(Clone)]
 struct Model {
@@ -241,33 +242,68 @@ async fn the_agent_reviews_flagged_facts_first_and_each_verdict_is_a_recorded_ac
 }
 
 #[tokio::test]
-async fn an_unreadable_reply_leaves_the_facts_unreviewed_and_the_job_retries() -> anyhow::Result<()>
-{
+async fn a_fact_the_reply_skips_is_booked_as_a_refused_keep_and_not_asked_again(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({"a":[[1,"keep"]]})]).await? else {
+        return Ok(());
+    };
+    let run = async {
+        review(&f.state, f.kb).await?;
+        let actions: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT action, status, detail FROM errata_actions WHERE kb_id=$1 ORDER BY status",
+        )
+        .bind(f.kb)
+        .fetch_all(&f.pool)
+        .await?;
+        let due = utopia_store::errata::documents_due(&f.pool, f.kb, 10).await?;
+        let live = (f.live(f.absent).await?, f.live(f.fine).await?);
+        assert_eq!(
+            (actions, due, live),
+            (
+                vec![
+                    ("keep".into(), "applied".into(), None),
+                    (
+                        "keep".into(),
+                        "refused".into(),
+                        Some(NO_VERDICT_DETAIL.into())
+                    ),
+                ],
+                vec![],
+                (true, true)
+            )
+        );
+        review(&f.state, f.kb).await?;
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+#[tokio::test]
+async fn an_unreadable_reply_books_every_fact_as_a_refused_keep_and_the_job_succeeds(
+) -> anyhow::Result<()> {
     let Some(f) = Fx::new(vec![json!("not the protocol")]).await? else {
         return Ok(());
     };
     let run = async {
-        let err = review(&f.state, f.kb)
-            .await
-            .expect_err("the job reports the failure");
-        assert!(err.to_string().contains("failed errata review"), "{err}");
-        let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM errata_actions WHERE kb_id=$1")
-            .bind(f.kb)
-            .fetch_one(&f.pool)
-            .await?;
-        assert_eq!(actions, 0);
-        assert!(f.live(f.absent).await? && f.live(f.fine).await?);
-        // Ledger still recorded: asked once, but did not get to review
-        let run_row: (i32, bool) = sqlx::query_as(
-            "SELECT requests, finished_at IS NOT NULL FROM errata_runs WHERE kb_id=$1",
-        )
-        .bind(f.kb)
-        .fetch_one(&f.pool)
-        .await?;
-        assert_eq!(run_row, (1, true));
+        review(&f.state, f.kb).await?;
+        let actions: Vec<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT action, status, detail FROM errata_actions WHERE kb_id=$1")
+                .bind(f.kb)
+                .fetch_all(&f.pool)
+                .await?;
+        let due = utopia_store::errata::documents_due(&f.pool, f.kb, 10).await?;
+        let live = (f.live(f.absent).await?, f.live(f.fine).await?);
+        let refused = (
+            "keep".to_string(),
+            "refused".to_string(),
+            Some(NO_VERDICT_DETAIL.to_string()),
+        );
         assert_eq!(
-            utopia_store::errata::documents_due(&f.pool, f.kb, 10).await?,
-            vec![f.doc]
+            (actions, due, live),
+            (vec![refused.clone(), refused], vec![], (true, true))
         );
         anyhow::Ok(())
     }

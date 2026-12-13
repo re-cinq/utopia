@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use utopia_extract::errata::{
     build_confirm_messages, build_errata_messages, parse_confirm_response, parse_errata_response,
-    ErrataFact, ErrataProperty, Verdict,
+    ErrataFact, ErrataProperty, ErrataResponse, Verdict,
 };
 use utopia_store::errata::{self, ActionInput, Candidate, Proposed};
 use uuid::Uuid;
@@ -122,7 +122,7 @@ pub async fn review(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One document: pick what to look at, ask within budget, and record each vote
+/// One document: pick what to look at, ask within budget, and record each vote. Facts without a verdict (skipped, or the reply was unreadable) are booked as refused keeps
 pub async fn review_document(
     state: &AppState,
     settings: &utopia_core::models::LlmSettings,
@@ -199,8 +199,8 @@ pub async fn review_document(
         let parsed = match parse_errata_response(&reply.text, &items) {
             Ok(p) => p,
             Err(e) => {
-                error = Some(anyhow::anyhow!("errata reply unreadable: {e}"));
-                break;
+                tracing::warn!(%kb_id, %document_id, error = %e, "errata reply unreadable");
+                ErrataResponse::default()
             }
         };
         if parsed.malformed > 0 || parsed.additions_refused > 0 {
@@ -239,8 +239,8 @@ pub async fn review_document(
             let not_stated = match parse_confirm_response(&reply.text, &ids) {
                 Ok(x) => x,
                 Err(e) => {
-                    error = Some(anyhow::anyhow!("errata second vote unreadable: {e}"));
-                    break;
+                    tracing::warn!(%kb_id, %document_id, error = %e, "errata second vote unreadable");
+                    Default::default()
                 }
             };
             for v in verdicts.iter_mut() {
@@ -280,6 +280,15 @@ pub async fn review_document(
             .await?;
             outcome.reviewed += 1;
             count(&mut outcome, r.status, &v.verdict);
+        }
+        let skipped: Vec<&Candidate> = batch
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !verdicts.iter().any(|v| v.id == *i as i64))
+            .map(|(_, c)| c)
+            .collect();
+        if !skipped.is_empty() {
+            errata::record_no_verdicts(pool, kb_id, run, document_id, &skipped).await?;
         }
         for a in &parsed.additions {
             let r = errata::record(
