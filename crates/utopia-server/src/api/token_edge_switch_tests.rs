@@ -557,15 +557,16 @@ async fn the_queue_read_counts_the_base_own_jobs_per_kind() -> anyhow::Result<()
         );
 
         // Kinds no worker knows, and nothing queued that is due: a worker of another test claims nothing here
+        // Each time names UTC: a bare date would be midnight in the session's time zone
         let (recompute, reattest) = (format!("a-{}", f.kb), format!("b-{}", f.kb));
         for (kind, status, kb, run_at) in [
-            (&recompute, "running", f.kb, "2020-01-01"),
-            (&recompute, "queued", f.kb, "2999-01-01"),
-            (&reattest, "queued", f.kb, "2999-01-02"),
-            (&reattest, "queued", f.kb, "2999-01-03"),
-            (&reattest, "done", f.kb, "2020-01-01"),
-            (&reattest, "failed", f.kb, "2020-01-01"),
-            (&reattest, "running", f.other_kb, "2020-01-01"),
+            (&recompute, "running", f.kb, "2020-01-01T00:00:00Z"),
+            (&recompute, "queued", f.kb, "2999-01-01T00:00:00Z"),
+            (&reattest, "queued", f.kb, "2999-01-02T00:00:00Z"),
+            (&reattest, "queued", f.kb, "2999-01-03T00:00:00Z"),
+            (&reattest, "done", f.kb, "2020-01-01T00:00:00Z"),
+            (&reattest, "failed", f.kb, "2020-01-01T00:00:00Z"),
+            (&reattest, "running", f.other_kb, "2020-01-01T00:00:00Z"),
         ] {
             sqlx::query(
                 "INSERT INTO jobs (kind, payload, status, run_at)

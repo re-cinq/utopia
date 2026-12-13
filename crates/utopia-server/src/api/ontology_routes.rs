@@ -281,7 +281,8 @@ pub async fn list_relation_facts_evidence(
         utopia_store::graph::facts_by_predicate(pool, kb_id, type_id, origin, per, page * per)
             .await?;
     let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
-    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    // The page's evidence is part of the same read: on the pool the page came from
+    let evidence = utopia_store::graph::evidence_for_facts(pool, kb_id, &fact_ids).await?;
     let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
         evidence.iter().map(|(id, ev)| (*id, ev)).collect();
     let facts: Vec<serde_json::Value> = rows

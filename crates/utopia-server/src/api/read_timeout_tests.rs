@@ -119,7 +119,8 @@ async fn the_reads_of_a_relation_move_answer_504_timed_out_when_they_hit_the_int
     };
     let pool = PgPool::connect(&url).await?;
     utopia_store::db::migrate(&pool).await?;
-    let [org, ws, kb, reader, relation] = std::array::from_fn(|_| Uuid::now_v7());
+    let [org, ws, kb, reader, relation, test, file, edge, source] =
+        std::array::from_fn(|_| Uuid::now_v7());
     // Only locally generated UUIDs are interpolated into fixture SQL.
     sqlx::raw_sql(&format!(
         "INSERT INTO organizations(id,name) VALUES ('{org}','read-timeout');
@@ -127,7 +128,14 @@ async fn the_reads_of_a_relation_move_answer_504_timed_out_when_they_hit_the_int
          INSERT INTO users(id,org_id,email,display_name,password_hash)
               VALUES ('{reader}','{org}','{reader}@timeout.test','reader','unused');
          INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','read-timeout');
-         INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{reader}','viewer');"
+         INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{reader}','viewer');
+         INSERT INTO entities(id,kb_id,canonical_name) VALUES ('{test}','{kb}','a.test'), ('{file}','{kb}','a');
+         INSERT INTO relation_types(id,kb_id,key,label,temporal) VALUES ('{relation}','{kb}','covers','covers','eternal');
+         INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,layer) VALUES
+             ('{edge}','{kb}','{test}','{relation}','{file}','typed');
+         INSERT INTO sources(id,kb_id,kind,name) VALUES ('{source}','{kb}','statements','ci');
+         INSERT INTO edge_sets(source_id,set_key,revision,edge_count) VALUES ('{source}','s','r',1);
+         INSERT INTO edge_set_members(source_id,set_key,fact_id) VALUES ('{source}','s','{edge}');"
     ))
     .execute(&pool)
     .await?;
@@ -149,6 +157,12 @@ async fn the_reads_of_a_relation_move_answer_504_timed_out_when_they_hit_the_int
             (
                 "edge_set_members",
                 format!("/kbs/{kb}/ontology/relation-types/{relation}/facts?origin=edge_set"),
+            ),
+            // The page holds one fact, and only the read of its evidence touches `document_versions`: that read
+            // is on the interactive pool too
+            (
+                "document_versions",
+                format!("/kbs/{kb}/ontology/relation-types/{relation}/facts?origin=edge_set&per=1"),
             ),
         ] {
             let lock = lock_table(&pool, table).await?;

@@ -34,16 +34,17 @@ async fn a_base_counts_its_due_scheduled_and_running_jobs_per_kind() -> anyhow::
     let (first, second) = (format!("a-{kb}"), format!("b-{kb}"));
     let run = async {
         anyhow::ensure!(jobs::pending_by_kind(&pool, kb).await?.is_empty());
+        // Each time names UTC: a bare date would be midnight in the session's time zone
         for (kind, status, payload, run_at) in [
-            (&first, "queued", json!({ "kb_id": kb }), "2020-01-01"),
-            (&first, "queued", json!({ "document_id": doc }), "2021-01-01"),
-            (&first, "queued", json!({ "kb_id": kb }), "2999-01-01"),
-            (&first, "running", json!({ "source_id": source }), "2022-01-01"),
-            (&second, "queued", json!({ "kb_id": kb }), "2999-06-01"),
-            (&second, "done", json!({ "kb_id": kb }), "2020-01-01"),
-            (&second, "failed", json!({ "kb_id": kb }), "2020-01-01"),
-            (&second, "running", json!({ "kb_id": other_kb }), "2020-01-01"),
-            (&second, "queued", json!({ "kb_id": "not-a-uuid" }), "2020-01-01"),
+            (&first, "queued", json!({ "kb_id": kb }), "2020-01-01T00:00:00Z"),
+            (&first, "queued", json!({ "document_id": doc }), "2021-01-01T00:00:00Z"),
+            (&first, "queued", json!({ "kb_id": kb }), "2999-01-01T00:00:00Z"),
+            (&first, "running", json!({ "source_id": source }), "2022-01-01T00:00:00Z"),
+            (&second, "queued", json!({ "kb_id": kb }), "2999-06-01T00:00:00Z"),
+            (&second, "done", json!({ "kb_id": kb }), "2020-01-01T00:00:00Z"),
+            (&second, "failed", json!({ "kb_id": kb }), "2020-01-01T00:00:00Z"),
+            (&second, "running", json!({ "kb_id": other_kb }), "2020-01-01T00:00:00Z"),
+            (&second, "queued", json!({ "kb_id": "not-a-uuid" }), "2020-01-01T00:00:00Z"),
         ] {
             sqlx::query(
                 "INSERT INTO jobs (kind, payload, status, run_at) VALUES ($1, $2, $3, $4::timestamptz)",
