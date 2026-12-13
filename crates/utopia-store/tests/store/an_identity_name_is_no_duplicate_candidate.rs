@@ -140,6 +140,32 @@ async fn a_prose_name_contained_in_an_identity_name_pairs_only_with_the_prose_na
 }
 
 #[tokio::test]
+async fn a_prose_name_an_identity_name_ends_with_pairs_with_it_by_containment() -> anyhow::Result<()>
+{
+    in_kb(|pool, kb, test| async move {
+        let pushed = chunk(&pool, kb, true).await?;
+        let (section, _) = entity(
+            &pool,
+            kb,
+            test,
+            "re-cinq/otto:specs/x/spec.md#s:fr-105",
+            pushed,
+        )
+        .await?;
+
+        let mention =
+            resolve_mention(&pool, kb, Some(test), "FR-105", None, None, None, &[]).await?;
+
+        assert_eq!(
+            (mention.created, others(&mention, "contains|")),
+            (true, vec![section])
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_new_identity_name_is_not_paired_with_the_prose_names_around_it() -> anyhow::Result<()> {
     in_kb(|pool, kb, test| async move {
         let prose = chunk(&pool, kb, false).await?;
@@ -165,6 +191,67 @@ async fn a_new_identity_name_is_not_paired_with_the_prose_names_around_it() -> a
         .await?;
 
         assert_eq!((pushed.created, pushed.reviews.len()), (true, 0));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_identity_name_pairs_with_the_prose_entity_named_by_its_end() -> anyhow::Result<()> {
+    in_kb(|pool, kb, test| async move {
+        let prose = chunk(&pool, kb, false).await?;
+        let (requirement, _) = entity(&pool, kb, test, "FR-105", prose).await?;
+
+        let pushed = resolve_identity_name(
+            &pool,
+            kb,
+            Some(test),
+            "re-cinq/otto:specs/x/spec.md#s:fr-105",
+            None,
+            None,
+            &[],
+        )
+        .await?;
+
+        assert_eq!(
+            (pushed.created, others(&pushed, "contains|")),
+            (true, vec![requirement])
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_identity_name_is_not_paired_with_an_end_of_a_class_that_never_merges_with_it(
+) -> anyhow::Result<()> {
+    in_kb(|pool, kb, test| async move {
+        let prose = chunk(&pool, kb, false).await?;
+        let other_class = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'other', 'Other')",
+        )
+        .bind(other_class)
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+        entity(&pool, kb, other_class, "FR-105", prose).await?;
+
+        let pushed = resolve_identity_name(
+            &pool,
+            kb,
+            Some(test),
+            "re-cinq/otto:specs/x/spec.md#s:fr-105",
+            None,
+            None,
+            &[],
+        )
+        .await?;
+
+        assert_eq!(
+            (pushed.created, others(&pushed, "contains|")),
+            (true, Vec::new())
+        );
         Ok(())
     })
     .await
@@ -308,6 +395,59 @@ async fn two_prose_names_still_meet_by_their_name_vectors() -> anyhow::Result<()
         .await?;
 
         assert_eq!(others(&mention, "name_vector|"), vec![note]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_identity_name_in_a_numbered_folder_pairs_with_the_prose_entity_named_by_its_end(
+) -> anyhow::Result<()> {
+    in_kb(|pool, kb, test| async move {
+        let prose = chunk(&pool, kb, false).await?;
+        let (requirement, _) = entity(&pool, kb, test, "FR-105", prose).await?;
+
+        let pushed = resolve_identity_name(
+            &pool,
+            kb,
+            Some(test),
+            "re-cinq/otto:specs/018-external-floor/spec.md#s:fr-105",
+            None,
+            None,
+            &[],
+        )
+        .await?;
+
+        assert_eq!(
+            (pushed.created, others(&pushed, "contains|")),
+            (true, vec![requirement])
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_prose_name_an_identity_name_in_a_numbered_folder_ends_with_pairs_with_it_by_containment(
+) -> anyhow::Result<()> {
+    in_kb(|pool, kb, test| async move {
+        let pushed = chunk(&pool, kb, true).await?;
+        let (section, _) = entity(
+            &pool,
+            kb,
+            test,
+            "re-cinq/otto:specs/018-external-floor/spec.md#s:fr-105",
+            pushed,
+        )
+        .await?;
+
+        let mention =
+            resolve_mention(&pool, kb, Some(test), "FR-105", None, None, None, &[]).await?;
+
+        assert_eq!(
+            (mention.created, others(&mention, "contains|")),
+            (true, vec![section])
+        );
         Ok(())
     })
     .await

@@ -475,6 +475,11 @@ async fn propose_by_name_vector(
         if misheard.contains(&near.name.trim().to_lowercase()) {
             continue;
         }
+        if near.similarity < crate::name_vectors::SIM_FLOOR_DIFFERENT_NAMES
+            && crate::names::names_differ_beyond_punctuation(&near.name, raw_name)
+        {
+            continue;
+        }
         // Name vectors that differ by only one digit almost coincide, yet are almost never the same (see `numbers_differ`)
         if crate::names::numbers_differ(raw_name, &near.name) {
             continue;
@@ -931,8 +936,63 @@ fn like_escaped(name: &str) -> String {
 /// read in one pass, with no per-entity correlated subquery. LIKE itself cannot use an index, so it is still one scan per name;
 /// it runs only **when an entity is created**, not on every mention. On a large library, if that is not enough, the right fix is a "suffix key" table
 /// with equality lookup, not a fuzzy index.
-/// One row of the containment scan: (id, bare name, type key, type id, profile). The type id is used to compare the ontology's declared disjointness
-type ContainRow = (Uuid, String, Option<String>, Option<Uuid>, Option<Vector>);
+/// One row of the containment scan: (id, bare name, type key, type id, profile, holds an identity name). The type id is used to compare the ontology's declared disjointness
+type ContainRow = (
+    Uuid,
+    String,
+    Option<String>,
+    Option<Uuid>,
+    Option<Vector>,
+    bool,
+);
+
+/// Which types a mention may be paired with: the existing rules already settled this, so do not invent another set.
+/// A pair the ontology declares mutually exclusive never merges, and person vs organization never merges; the concept
+/// fallback could be anything and may be the same.
+struct TypeCompatibility {
+    mention_key: Option<String>,
+    disjoint: HashSet<Uuid>,
+}
+
+impl TypeCompatibility {
+    async fn of_mention(pool: &PgPool, kb_id: Uuid, type_id: Option<Uuid>) -> AppResult<Self> {
+        // The entity may not have been typed yet (0009); in that case there is no key to look up
+        let mention_key: Option<String> = match type_id {
+            Some(t) => sqlx::query_as::<_, (String,)>("SELECT key FROM entity_types WHERE id = $1")
+                .bind(t)
+                .fetch_optional(pool)
+                .await?
+                .map(|(k,)| k),
+            None => None,
+        };
+        // The classes the ontology declares as exclusive with this class (including inheritance), fetched in one go and compared row by row by id
+        let disjoint = declared_disjoint_from(pool, kb_id, type_id).await?;
+        Ok(Self {
+            mention_key,
+            disjoint,
+        })
+    }
+
+    /// `name` may be paired with `other_name` of this type. `migration 39` is a substring of `migration 395`, but not its
+    /// short name (see `numbers_differ`). Filter before take: a sibling carrying a different number should not use up a
+    /// slot meant for the real candidate
+    fn allows(
+        &self,
+        name: &str,
+        other_name: &str,
+        other_key: Option<&str>,
+        other_type: Option<Uuid>,
+    ) -> bool {
+        self.allows_type(other_key, other_type) && !crate::names::numbers_differ(name, other_name)
+    }
+
+    /// The type check alone. An identity name ending with the other name skips the number check (RC-070): the end
+    /// match is exact, and the digits of a numbered folder (`specs/018-x/`) are no part of it
+    fn allows_type(&self, other_key: Option<&str>, other_type: Option<Uuid>) -> bool {
+        !other_type.is_some_and(|t| self.disjoint.contains(&t))
+            && classify_type_drift(self.mention_key.as_deref(), other_key) != TypeDrift::Disjoint
+    }
+}
 
 /// The reason prefix of a pair the containment search queued.
 const CONTAINS: &str = "contains|";
@@ -950,25 +1010,15 @@ async fn containment_reviews(
     if lower.chars().count() < MIN_CONTAIN_CHARS as usize {
         return Ok(Vec::new());
     }
-    // The entity may not have been typed yet (0009); in that case there is no key to look up
-    let mention_key: Option<String> = match type_id {
-        Some(t) => sqlx::query_as::<_, (String,)>("SELECT key FROM entity_types WHERE id = $1")
-            .bind(t)
-            .fetch_optional(pool)
-            .await?
-            .map(|(k,)| k),
-        None => None,
-    };
     // **No filtering by type**: short names often fall into the concept fallback, while the full name is a concrete type
     //(measured: Shanghai Research Institute → concept vs Xingyun Technology Shanghai Research Institute → organization,
     //  Qiming X7 Accelerator Card → concept vs Qiming X7 Inference Accelerator Card → product),
     //  so looking up by type equality would find neither pair. Compatibility is left to classify_type_drift below.
     //  Fetch more rows, because the hard-exclusive ones are filtered out on the Rust side
-    // The classes the ontology declares as exclusive with this class (including inheritance), fetched in one go and compared row by row by id
-    let disjoint = declared_disjoint_from(pool, kb_id, type_id).await?;
+    let types = TypeCompatibility::of_mention(pool, kb_id, type_id).await?;
     // The third column is nullable: unclassified entities also take part in the containment scan (0009)
     let rows: Vec<ContainRow> = sqlx::query_as(&format!(
-        "SELECT e.id, e.canonical_name, t.key, e.type_id, e.profile_embedding
+        "SELECT e.id, e.canonical_name, t.key, e.type_id, e.profile_embedding, {identity}
          FROM entities e LEFT JOIN entity_types t ON t.id = e.type_id
          WHERE e.id IN (
              -- **从名字事实出发，不逐个实体去探。** 本名和别名都是 `known_as` 事实，一条路覆盖两种。
@@ -989,7 +1039,6 @@ async fn containment_reviews(
            AND e.kb_id = $1 AND e.merged_into IS NULL
            AND e.id <> $2
            AND lower(e.canonical_name) <> $3
-           AND NOT {identity}
          ORDER BY char_length(e.canonical_name)
          LIMIT $5",
         identity = crate::name_vectors::holds_identity_name("e"),
@@ -1008,19 +1057,17 @@ async fn containment_reviews(
 
     Ok(rows
         .into_iter()
-        // Which type pairs might refer to the same thing: the existing rules already settled this, so do not invent another set:
-        // a pair the ontology declares mutually exclusive never merges, and person vs organization never merges,
-        // the concept fallback could be anything and may be the same
-        .filter(|(_, other_name, type_key, other_type, _)| {
-            !other_type.is_some_and(|t| disjoint.contains(&t))
-                && classify_type_drift(mention_key.as_deref(), type_key.as_deref())
-                    != TypeDrift::Disjoint
-                // `migration 39` is a substring of `migration 395`, but not its short name (see `numbers_differ`)
-                // Filter before take: a sibling carrying a different number should not use up a slot meant for the real candidate
-                && !crate::names::numbers_differ(name, other_name)
+        // An identity name is no duplicate candidate (RC-065), unless it ends with the searched name (RC-070)
+        .filter(|(_, other_name, type_key, other_type, _, holds_identity)| {
+            if *holds_identity {
+                crate::names::identity_name_ends_with(other_name, name)
+                    && types.allows_type(type_key.as_deref(), *other_type)
+            } else {
+                types.allows(name, other_name, type_key.as_deref(), *other_type)
+            }
         })
         .take(MAX_CONTAIN_REVIEWS)
-        .map(|(id, other_name, _, _, emb)| {
+        .map(|(id, other_name, _, _, emb, _)| {
             // The score is only a reference for sorting the queue, and does **not take part in the decision whether to merge** --
             // that decision was never on this path
             let score = ctx
@@ -1032,6 +1079,47 @@ async fn containment_reviews(
                 reason: format!("{CONTAINS}{other_name}"),
                 stage: ReviewStage::Adjudicating,
             }
+        })
+        .collect())
+}
+
+/// RC-070 decision 2: the prose entities named exactly by one of the ends of a new identity name, queued as `contains|`.
+/// An exact name lookup, not the containment scan RC-065 removed.
+async fn end_reviews(
+    pool: &PgPool,
+    kb_id: Uuid,
+    type_id: Option<Uuid>,
+    identity: &str,
+    new_id: Uuid,
+) -> AppResult<Vec<ReviewRequest>> {
+    let ends = crate::names::identity_name_ends(identity);
+    let types = TypeCompatibility::of_mention(pool, kb_id, type_id).await?;
+    let rows: Vec<(Uuid, String, Option<String>, Option<Uuid>)> = sqlx::query_as(&format!(
+        "SELECT e.id, e.canonical_name, t.key, e.type_id
+           FROM entities e LEFT JOIN entity_types t ON t.id = e.type_id
+          WHERE e.id IN ({named})
+            AND e.kb_id = $1 AND e.merged_into IS NULL AND e.id <> $2
+            AND NOT {identity}
+          LIMIT $4",
+        named = crate::names::named_ids(1, 3),
+        identity = crate::name_vectors::holds_identity_name("e"),
+    ))
+    .bind(kb_id)
+    .bind(new_id)
+    .bind(&ends)
+    .bind(MAX_CONTAIN_REVIEWS as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, other_key, other_type)| {
+            types.allows_type(other_key.as_deref(), *other_type)
+        })
+        .map(|(other_id, other_name, _, _)| ReviewRequest {
+            other_id,
+            score: 0.0,
+            reason: format!("{CONTAINS}{other_name}"),
+            stage: ReviewStage::Adjudicating,
         })
         .collect())
 }
@@ -1332,6 +1420,8 @@ async fn resolve_type_drift(
     // (`may_attach` false) is not: its source says the name is one thing, so it is no short form of another (RC-065)
     if may_attach {
         reviews.extend(containment_reviews(pool, kb_id, type_id, name, id, context).await?);
+    } else {
+        reviews.extend(end_reviews(pool, kb_id, type_id, name, id).await?);
     }
     Ok(Resolution {
         entity_id: id,

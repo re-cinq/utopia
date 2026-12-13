@@ -24,6 +24,7 @@
 //!   it recomputes the witnesses of typed rows across the whole DB by source, and can change rows that another test is materialising.
 //! - `a_statements_document_waits_for_one_queued_extraction`: runs migration 9027 verbatim; it deletes the duplicate statements extractions queued across the whole DB,
 //!   without filtering by kb, and would delete extractions another test has queued.
+//! - `the_pairs_the_identity_rule_kept_are_pending_again`: runs migration 9037 verbatim; it reopens the identity-rule-kept pairs across the whole DB, without filtering by kb, and would reopen ones another test has kept.
 //! - `pushed_statements_move_to_their_own_queue`: runs migration 9018's data statement verbatim; it moves queued extractions across the whole DB, without filtering by kb, and would move ones another test has queued.
 //! - `a_due_base_is_queued_once`: `queue_due_inferences` scans every KB that is due across the whole DB. KBs created since 0050 have inference switched on
 //!   and have never run one, so every KB another test just created counts as due and gets an inference job queued by it — a test counting its own KB's jobs

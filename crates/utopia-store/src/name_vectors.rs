@@ -25,6 +25,9 @@ pub const TOP_K: usize = 8;
 /// a cosine around 0.4 — so this threshold sits above the profile's `SIM_ATTACH`. Likewise a provisional value to be measured
 pub const SIM_FLOOR: f32 = 0.60;
 
+/// Cosine floor for two names that differ beyond case and punctuation (RC-070 decision 4)
+pub const SIM_FLOOR_DIFFERENT_NAMES: f32 = 0.80;
+
 /// Name fact `$fact` has evidence from an identity source (0071 decisions 4, 5). When evidence is written a trigger records it in
 /// `identity_names` (0129), and the reading side trusts only that table; this is only checked when evidence is taken back, whether any is left
 macro_rules! has_identity_evidence {

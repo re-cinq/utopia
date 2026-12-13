@@ -86,12 +86,12 @@ impl Look {
         }
     }
 
-    /// One side holds an identity name: its source says the name is one thing, so the pair is kept apart unasked (RC-066)
-    fn from_identity_rule() -> Self {
+    /// A rule keeps the pair apart unasked (RC-066, RC-070)
+    fn from_rule(why: &str) -> Self {
         Look {
             same: Some(false),
             conf: 1.0,
-            why: Some("kept by rule: a source treats one side's names as identifiers".into()),
+            why: Some(why.into()),
             question: None,
             trace: Vec::new(),
             calls: 0,
@@ -175,7 +175,7 @@ struct Cluster {
     pairs: Vec<utopia_extract::AdjudicationPair>,
     looks: Vec<Option<Look>>,
     /// Pairs kept by rule, not by a view of the model: one side holds an identity name (RC-066)
-    by_rule: Vec<bool>,
+    by_rule: Vec<Option<&'static str>>,
 }
 
 /// Round after round until the queue is empty, the switch is off, or the round count is used up. Returns true = round count used up with backlog left
@@ -261,9 +261,7 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                 .map(Look::from_people);
                 // What blocks the governor from acting by itself blocks the rule too: a reverted merge of
                 // either name, or people who ruled both ways on this pair (0025 decision 4)
-                let ruled = people.is_none()
-                    && gov::identity_rule_covers(item.reason.as_deref())
-                    && (identity.contains(&item.left.id) || identity.contains(&item.right.id))
+                let can_keep = people.is_none()
                     && gov::gate(
                         Some(false),
                         1.0,
@@ -271,8 +269,14 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                         gov::NameShape::Unrelated,
                         &precedents[idx],
                     ) == Gate::Apply;
-                looks.push(people.or_else(|| ruled.then(Look::from_identity_rule)));
-                by_rule.push(ruled);
+                let kept = gov::rule_keeping_pair(
+                    item.reason.as_deref(),
+                    (&item.left.name, identity.contains(&item.left.id)),
+                    (&item.right.name, identity.contains(&item.right.id)),
+                )
+                .filter(|_| can_keep);
+                looks.push(people.or_else(|| kept.map(|rule| Look::from_rule(rule.why))));
+                by_rule.push(kept.map(|rule| rule.reason));
             }
             round.push(Cluster {
                 items,
@@ -298,7 +302,8 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
         for (ci, c) in round.iter().enumerate() {
             for (idx, look) in c.looks.iter().enumerate() {
                 if let Some(look) = look {
-                    if !c.by_rule[idx] && wants_second_look(&c.items[idx], &c.precedents[idx], look)
+                    if c.by_rule[idx].is_none()
+                        && wants_second_look(&c.items[idx], &c.precedents[idx], look)
                     {
                         second.push((ci, idx));
                     }
@@ -327,8 +332,9 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                 let look = c.looks[idx]
                     .take()
                     .unwrap_or_else(|| Look::from_batch(None, 0.0, None));
-                if c.by_rule[idx] {
-                    keep_by_rule(ctx, &c.items[idx], &c.precedents[idx], &look).await?;
+                if let Some(kept_reason) = c.by_rule[idx] {
+                    keep_by_rule(ctx, &c.items[idx], &c.precedents[idx], &look, kept_reason)
+                        .await?;
                 } else {
                     apply(ctx, &c.items[idx], &c.precedents[idx], look).await?;
                 }
@@ -686,10 +692,12 @@ async fn keep_by_rule(
     item: &ReviewItem,
     p: &Precedents,
     look: &Look,
+    kept_reason: &str,
 ) -> anyhow::Result<()> {
-    let written = gov::keep_identity_pair(
+    let written = gov::keep_pair_by_rule(
         &ctx.state.pool,
         ctx.kb_id,
+        kept_reason,
         NewDecision {
             run_id: ctx.run_id,
             target_id: item.id,
