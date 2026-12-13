@@ -5,7 +5,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use utopia_core::models::Role;
-use utopia_store::resolution::{ReviewDecision, ReviewVerdict};
+use utopia_store::resolution::{Misheard, ReviewDecision, ReviewVerdict};
 use uuid::Uuid;
 
 use super::graph_routes::require_kb;
@@ -20,6 +20,10 @@ mod phrase_tests;
 #[cfg(test)]
 #[path = "review_conflict_tests.rs"]
 mod conflict_tests;
+
+#[cfg(test)]
+#[path = "review_routes_merge_tests.rs"]
+mod merge_tests;
 
 /// Items per page. **The server default, not a cap**: the front end may ask for fewer, and more is stopped by the clamp
 const REVIEW_PAGE: i64 = 10;
@@ -282,6 +286,12 @@ pub struct DecideBody {
     /// The name the merged entity keeps; only a merge reads it
     #[serde(default)]
     pub name: Option<String>,
+    /// The name not kept is a speech-to-text mishearing of the kept one (RC-069)
+    #[serde(default)]
+    pub misheard: bool,
+    /// What the kept name is, for a new glossary entry
+    #[serde(default)]
+    pub glossary_note: Option<String>,
 }
 
 pub async fn decide(
@@ -308,7 +318,9 @@ pub async fn decide(
         verdict: match ReviewVerdict::from_action(&body.action)? {
             ReviewVerdict::Merge { .. } => ReviewVerdict::Merge {
                 name: body.name,
-                misheard: None,
+                misheard: body.misheard.then_some(Misheard {
+                    note: body.glossary_note,
+                }),
             },
             keep => keep,
         },
