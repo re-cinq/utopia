@@ -43,3 +43,25 @@ pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<GlossaryEntry>> {
         .map(|(term, note, heard_as)| GlossaryEntry { term, note, heard_as })
         .collect())
 }
+
+/// Whether `name` is a word the base's glossary says speech-to-text mishears, and not the entry's own term or the entity's own name.
+pub(crate) async fn is_misheard_alias(
+    pool: &PgPool,
+    kb_id: Uuid,
+    entity_id: Uuid,
+    name: &str,
+) -> AppResult<bool> {
+    let (is_misheard,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (
+             SELECT 1 FROM glossary_terms g, entities e
+             WHERE g.kb_id = $1 AND e.id = $2
+               AND EXISTS (SELECT 1 FROM unnest(g.heard_as) h WHERE lower(h) = lower($3))
+               AND lower(g.term) <> lower($3) AND lower(e.canonical_name) <> lower($3))",
+    )
+    .bind(kb_id)
+    .bind(entity_id)
+    .bind(name)
+    .fetch_one(pool)
+    .await?;
+    Ok(is_misheard)
+}
