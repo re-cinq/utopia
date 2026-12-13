@@ -1728,6 +1728,13 @@ export type AlertGroup = {
   }[];
 };
 
+export type GlossaryTerm = {
+  id: string;
+  term: string;
+  note: string;
+  heard_as: string[];
+};
+
 export const api = {
   health: () =>
     request<{ status: string; name: string; version: string }>(
@@ -1888,6 +1895,21 @@ export const api = {
     }),
   removeKbMember: (kbId: string, userId: string) =>
     request<{ ok: boolean }>(`/api/v1/kbs/${kbId}/members/${userId}`, {
+      method: "DELETE",
+    }),
+
+  glossary: (kbId: string) =>
+    request<GlossaryTerm[]>(`/api/v1/kbs/${kbId}/glossary`),
+  saveGlossaryTerm: (
+    kbId: string,
+    body: { term: string; note: string; heard_as: string[] },
+  ) =>
+    request<GlossaryTerm>(`/api/v1/kbs/${kbId}/glossary`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deleteGlossaryTerm: (kbId: string, id: string) =>
+    request<{ ok: boolean }>(`/api/v1/kbs/${kbId}/glossary/${id}`, {
       method: "DELETE",
     }),
 

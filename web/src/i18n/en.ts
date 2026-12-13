@@ -2521,6 +2521,14 @@ export const en = {
     title: "Knowledge base settings",
     general: "General",
     members: "Members",
+    glossary: "Glossary",
+    glossaryHint:
+      "Names and terms this base should get right, and how they tend to be misheard in transcripts.",
+    glossaryTerm: "Term",
+    glossaryNote: "What it is",
+    glossaryHeardAs: "Heard as",
+    glossaryHeardAsHint: "Separate the variants with commas.",
+    glossarySave: "Save",
     materialize: "Materialize inferences",
     materializeNote:
       "Write facts the ontology entails into the ledger — transitive chains and symmetric pairs. " +
