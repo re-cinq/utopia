@@ -429,6 +429,48 @@ async fn a_partial_final_round_notifies_before_retrying_its_failed_batch() -> an
 }
 
 #[tokio::test]
+async fn a_base_with_200_open_agent_proposals_asks_the_model_nothing_until_one_is_decided(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({ "p": [], "existing": [] }); 4]).await? else {
+        return Ok(());
+    };
+    f.decide_none().await?;
+    f.seed_question().await?;
+    // 200 open agent proposals
+    sqlx::query(
+        "INSERT INTO ontology_proposals(id,kb_id,section,key,payload,proposed_by,status)
+         SELECT gen_random_uuid(), $1, 'relation_types', 'backlog_' || n, '{}'::jsonb, 'agent', 'open'
+         FROM generate_series(1, 200) AS n",
+    )
+    .bind(f.kb)
+    .execute(&f.pool)
+    .await?;
+    // these do not count towards the limit
+    sqlx::query(
+        "INSERT INTO ontology_proposals(id,kb_id,section,key,payload,proposed_by,status)
+         SELECT gen_random_uuid(), $1, 'relation_types', 'other_' || by || '_' || n, '{}'::jsonb, by, st
+         FROM generate_series(1, 3) AS n, (VALUES ('suggest','open'), ('agent','adopted')) AS v(by, st)",
+    )
+    .bind(f.kb)
+    .execute(&f.pool)
+    .await?;
+    propose(&f.state, f.kb).await?;
+    let while_full = (f.requests().await, f.queued().await?);
+    sqlx::query(
+        "UPDATE ontology_proposals SET status='rejected' WHERE kb_id=$1 AND key='backlog_1'",
+    )
+    .bind(f.kb)
+    .execute(&f.pool)
+    .await?;
+    propose(&f.state, f.kb).await?;
+    assert_eq!(
+        (while_full, f.requests().await > 0),
+        ((0, Vec::<String>::new()), true)
+    );
+    f.cleanup().await
+}
+
+#[tokio::test]
 async fn cancelling_an_ontology_round_returns_its_lock() -> anyhow::Result<()> {
     let Some(f) = Fx::new(vec![json!({"p":[],"existing":[]})]).await? else {
         return Ok(());

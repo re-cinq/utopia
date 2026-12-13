@@ -49,6 +49,9 @@ const WORDS_PER_ROUND: usize = CALLS_PER_ROUND * KIND_WORDS_PER_CALL;
 /// The agent is brought in only if at least this many shapes went unbound when alignment wrapped up (fewer than this and a person handles them on the review page)
 pub(crate) const TRIGGER_UNBOUND: usize = 20;
 
+/// Open agent proposals at which the agent waits: people have this many to decide first (RC-068).
+pub(crate) const OPEN_PROPOSALS_LIMIT: i64 = 200;
+
 /// How a shape is written into a proposal
 fn shape_of(sig: &PhraseSignature) -> Value {
     json!({
@@ -136,6 +139,11 @@ async fn propose_locked(
 ) -> anyhow::Result<()> {
     let kb_id = kb.id;
     let pool = &state.pool;
+    let open_proposals = utopia_store::ontology::open_agent_proposals(pool, kb_id).await?;
+    if open_proposals >= OPEN_PROPOSALS_LIMIT {
+        tracing::info!(%kb_id, open_proposals, "ontology agent waits for open proposals to be decided");
+        return Ok(());
+    }
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
     let props = utopia_store::ontology::relation_type_views(pool, kb_id).await?;
     let class_key: HashMap<Uuid, &str> = classes.iter().map(|c| (c.id, c.key.as_str())).collect();
