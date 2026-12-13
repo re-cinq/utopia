@@ -1,5 +1,7 @@
 //! A base's glossary of what speech-to-text mishears (RC-069 decision 1).
 
+use std::collections::HashSet;
+
 use sqlx::PgPool;
 use utopia_core::AppResult;
 use utopia_extract::GlossaryEntry;
@@ -64,4 +66,24 @@ pub(crate) async fn is_misheard_alias(
     .fetch_one(pool)
     .await?;
     Ok(is_misheard)
+}
+
+/// The lowercase names the glossary pairs with `name`, in either direction: the terms that hear it, and the words heard for it as a term.
+pub(crate) async fn misheard_partners(
+    pool: &PgPool,
+    kb_id: Uuid,
+    name: &str,
+) -> AppResult<HashSet<String>> {
+    let partners: Vec<(String,)> = sqlx::query_as(
+        "SELECT lower(g.term) FROM glossary_terms g
+          WHERE g.kb_id = $1 AND EXISTS (SELECT 1 FROM unnest(g.heard_as) h WHERE lower(h) = lower($2))
+         UNION
+         SELECT lower(h) FROM glossary_terms g, unnest(g.heard_as) h
+          WHERE g.kb_id = $1 AND lower(g.term) = lower($2)",
+    )
+    .bind(kb_id)
+    .bind(name)
+    .fetch_all(pool)
+    .await?;
+    Ok(partners.into_iter().map(|(partner,)| partner).collect())
 }

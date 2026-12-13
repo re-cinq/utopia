@@ -86,6 +86,7 @@ mod a_merge_keeps_distinct_statements;
 mod a_merge_keeps_the_name_a_person_chose;
 mod a_merge_rewinds_with_the_second_clock;
 mod a_merged_target_stays_out_of_the_export;
+mod a_misheard_name_pair_is_no_duplicate_candidate;
 mod a_misheard_word_is_never_an_alias;
 mod a_moment_marks_its_state;
 mod a_name_created_twice_at_once_is_one_entity;
