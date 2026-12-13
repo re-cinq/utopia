@@ -1,3 +1,4 @@
+import { quoteParam } from "../quotes";
 import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
 import { useEffect, useState } from "react";
@@ -127,7 +128,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
           <Link
             to="/kb/$kbId/doc/$docId"
             params={{ kbId, docId: example.document_id }}
-            search={{ chunk: example.chunk_id, quote: example.quote }}
+            search={{ chunk: example.chunk_id, quote: quoteParam(example.quote) }}
             className="u-hover-ink mt-2 inline-flex min-w-0 items-center gap-1 text-fine text-ink-2"
           >
             <span className="truncate">{example.filename}</span>
