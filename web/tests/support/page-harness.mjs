@@ -23,17 +23,20 @@ createRoot(document.getElementById('root')).render(
 );
 `;
 
-/** Entry module that mounts `component` (exported by `module`) at /kb/$kbId/`path`; `searchKeys` are the string search params the route reads */
-export const kbRouteEntry = ({ component, module, path, searchKeys = [] }) => providerEntry({
+/** Entry module that mounts `component` (exported by `module`) at /kb/$kbId/`path`; `searchKeys` are the string search params the route reads.
+    `toasts` also mounts the app's ToastHost, for pages that report failures as toasts */
+export const kbRouteEntry = ({ component, module, path, searchKeys = [], toasts = false }) => providerEntry({
   imports: `import { createRouter, createRootRoute, createRoute, RouterProvider, Outlet } from '@tanstack/react-router';
-import { ${component} } from '${module}';`,
+import { ${component} } from '${module}';${toasts ? "\nimport { ToastHost } from '/src/toast.tsx';" : ""}`,
   setup: `const parent = createRootRoute({ component: Outlet });
 const app = createRoute({ getParentRoute: () => parent, id: 'app', component: Outlet });
 const kb = createRoute({ getParentRoute: () => app, path: '/kb/$kbId', component: Outlet });
 const page = createRoute({ getParentRoute: () => kb, path: '${path}',
   validateSearch: (s) => ({ ${searchKeys.map((key) => `${key}: typeof s.${key} === 'string' ? s.${key} : undefined`).join(", ")} }), component: ${component} });
 const router = createRouter({ routeTree: parent.addChildren([app.addChildren([kb.addChildren([page])])]) });`,
-  element: "React.createElement(RouterProvider, { router })",
+  element: toasts
+    ? "React.createElement(React.Fragment, null, React.createElement(RouterProvider, { router }), React.createElement(ToastHost))"
+    : "React.createElement(RouterProvider, { router })",
 });
 
 const entryPlugin = (entry) => ({

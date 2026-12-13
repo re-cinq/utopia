@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { kbRouteEntry, launchPage } from "./support/page-harness.mjs";
 
-const entry = kbRouteEntry({ component: "Review", module: "/src/pages/Review.tsx", path: "review", searchKeys: ["queue", "item"] });
+const entry = kbRouteEntry({ component: "Review", module: "/src/pages/Review.tsx", path: "review", searchKeys: ["queue", "item"], toasts: true });
 
 const emptyCounts = {
   pending: 0, duplicates: 0, duplicates_same_type: 0, duplicates_type_conflict: 0, conflicts: 2,
@@ -61,6 +61,15 @@ const agentOf = (id, left) => ({
   precedents: [], status: "proposed", merge_id: null, question: null, trace: [], calls: 1,
   created_at: "2026-12-01T00:00:00Z", decided_at: null, decided_by_name: null, left, right: "Acme",
 });
+const alignmentRuleOf = (id, subject) => ({
+  kind: "rule", id, trigger: "phrase", phrase: subject, subject_class: "Person", object_class: "Company", object_is_value: false,
+  property: "worksAt", property_label: "works at", reading: null, statement_count: 1, examples: [], votes: null,
+  decided_at: "2026-12-01T00:00:00Z",
+});
+const alignmentKindWordOf = (id, subject) => ({
+  kind: "kind_word", kind_word: id, words: [subject], examples: [], phrases: [], entity_count: 1, votes: null,
+  decided_at: "2026-12-01T00:00:00Z",
+});
 
 const tiers = [
   { queue: "conflicts", item: conflictOf, buttons: ["Keep both", "Reject new"], path: (id) => `/conflicts/${id}` },
@@ -71,10 +80,12 @@ const tiers = [
   { queue: "defects", item: defectOf, buttons: ["Leave it", "I fixed the ontology"], path: (id) => `/review/defects/${id}` },
   { queue: "errata", item: errataOf, buttons: ["Apply", "Reject"], path: (id) => `/review/errata/${id}` },
   { queue: "merges", item: mergeOf, buttons: ["Revert"], path: (id) => `/merges/${id}/revert`, railLabel: "Merges" },
+  { name: "alignment rule", queue: "alignment", item: alignmentRuleOf, buttons: ["Approve rule", "Reject"], path: (id) => `/review/alignment/rules/${id}` },
+  { name: "alignment kind word", queue: "alignment", item: alignmentKindWordOf, buttons: ["Leave open"], wordsOwnConflict: true, path: (id) => `/review/alignment/kind-words/${id}` },
   { queue: "agent", item: agentOf, buttons: ["Keep separate", "Merge"], path: (id) => `/review/agent/${id}` },
 ];
 
-async function openQueue(t, { queue, items, railLabel }) {
+async function openQueue(t, { queue, items, railLabel, refusal = null }) {
   const { page, open } = await launchPage(t, entry);
   const errors = [];
   const actions = [];
@@ -91,6 +102,7 @@ async function openQueue(t, { queue, items, railLabel }) {
     if (pathname === "/api/v1/kbs/one/readiness") return route.fulfill({ json: {} });
     if (route.request().method() === "POST" && pathname.startsWith("/api/v1/kbs/one/")) {
       actions.push(pathname.replace("/api/v1/kbs/one", ""));
+      if (refusal) return route.fulfill({ status: 409, json: { error: refusal } });
       await new Promise((resolve) => setTimeout(resolve, actionDelayMs));
       return route.fulfill({ json: { ok: true } }).catch(() => {});
     }
@@ -105,9 +117,11 @@ async function openQueue(t, { queue, items, railLabel }) {
   return { page, errors, actions };
 }
 
-for (const { queue, item, buttons, path, railLabel } of tiers) {
-  const [first, second] = [item(`${queue}-1`, "Alice"), item(`${queue}-2`, "Bob")];
-  test(`Review ${queue} row ${first.id} stays disabled and acted on once when ${second.id} is acted on while ${first.id} is still pending`, { timeout: 45_000 }, async (t) => {
+const idOf = (item) => item.id ?? item.kind_word;
+
+for (const { queue, name = queue, item, buttons, path, railLabel } of tiers) {
+  const [first, second] = [item(`${name.replaceAll(" ", "-")}-1`, "Alice"), item(`${name.replaceAll(" ", "-")}-2`, "Bob")];
+  test(`Review ${name} row ${idOf(first)} stays disabled and acted on once when ${idOf(second)} is acted on while ${idOf(first)} is still pending`, { timeout: 45_000 }, async (t) => {
     const { page, errors, actions } = await openQueue(t, { queue, items: [first, second], railLabel });
     const [action, ...siblings] = buttons;
     const rowOf = (subject) => page.locator("div.glass").filter({ hasText: subject })
@@ -116,7 +130,7 @@ for (const { queue, item, buttons, path, railLabel } of tiers) {
     await bob.waitFor();
     const actedOn = (id) => page.waitForResponse((response) =>
       response.request().method() === "POST" && response.url().endsWith(path(id)));
-    const responses = Promise.all([actedOn(first.id), actedOn(second.id)]);
+    const responses = Promise.all([actedOn(idOf(first)), actedOn(idOf(second))]);
     await alice.getByRole("button", { name: action, exact: true }).click();
     await bob.getByRole("button", { name: action, exact: true }).click();
     await alice.getByRole("button", { name: action, exact: true }).and(page.locator(":disabled")).waitFor();
@@ -124,7 +138,38 @@ for (const { queue, item, buttons, path, railLabel } of tiers) {
     const disabled = await Promise.all([action, ...siblings].map((name) => alice.getByRole("button", { name, exact: true }).isDisabled()));
     assert.deepEqual(disabled, buttons.map(() => true));
     await responses;
-    assert.deepEqual(actions.sort(), [path(first.id), path(second.id)].sort());
+    assert.deepEqual(actions.sort(), [path(idOf(first)), path(idOf(second))].sort());
     assert.deepEqual(errors, []);
   });
 }
+
+// A kind-word 409 is deliberately re-worded (alignmentErrorMessage), so it does not show the server's text
+for (const { queue, name = queue, item, buttons, path, railLabel } of tiers.filter((tier) => !tier.wordsOwnConflict)) {
+  const [action] = buttons;
+  const refusal = `${name} already decided`;
+  test(`Review ${name} ${action} shows "${refusal}" when the POST answers 409`, { timeout: 45_000 }, async (t) => {
+    const row = item(`${name.replaceAll(" ", "-")}-1`, "Alice");
+    const { page, errors } = await openQueue(t, { queue, items: [row], railLabel, refusal });
+    const actionButton = page.locator("div.glass").filter({ hasText: "Alice" })
+      .filter({ has: page.getByRole("button", { name: action, exact: true }) }).last()
+      .getByRole("button", { name: action, exact: true });
+    await actionButton.waitFor();
+    await Promise.all([
+      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith(path(idOf(row)))),
+      actionButton.click(),
+    ]);
+    await page.getByText(refusal, { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("Review violations Run check shows \"violations already decided\" when the POST answers 409", { timeout: 45_000 }, async (t) => {
+  const refusal = "violations already decided";
+  const { page, errors } = await openQueue(t, { queue: "violations", items: [], refusal });
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/consistency/check")),
+    page.getByRole("button", { name: "Run check", exact: true }).click(),
+  ]);
+  await page.getByText(refusal, { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+});

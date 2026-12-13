@@ -777,6 +777,7 @@ export function Pager({
       </span>
       <button
         onClick={() => onPage(safe - 1)}
+        aria-label={S.library.previousPage}
         disabled={safe === 0}
         className="u-btn u-btn-ghost h-7 w-7 grid place-items-center"
       >
@@ -784,6 +785,7 @@ export function Pager({
       </button>
       <button
         onClick={() => onPage(safe + 1)}
+        aria-label={S.library.nextPage}
         disabled={safe >= pageCount - 1}
         className="u-btn u-btn-ghost h-7 w-7 grid place-items-center"
       >
