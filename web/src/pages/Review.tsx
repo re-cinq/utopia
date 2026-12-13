@@ -3,7 +3,7 @@ import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
 import { useEffect, useState } from "react";
 import { ExternalLink, LayoutDashboard } from "lucide-react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   api,
@@ -79,6 +79,14 @@ export function DuplicateReviewPager({
 const ym = (iso: string | null) => (iso ? iso.slice(0, 7) : null);
 
 /** `code` or `code|detail`. If it cannot be looked up, show it as-is: legacy rows still hold the old English prose */
+function usePendingIds(mutationKey: QueryKey): Set<string> {
+  const pendingIds = useMutationState({
+    filters: { mutationKey, status: "pending" },
+    select: (mutation) => (mutation.state.variables as { id: string }).id,
+  });
+  return new Set(pendingIds);
+}
+
 function escalationText(reason: string): string {
   const [code, detail] = reason.split("|");
   const worded = S.review.escalated[code];
@@ -1639,6 +1647,7 @@ export function Review() {
   };
 
   const decide = useMutation({
+    mutationKey: ["review-decide", kb?.id],
     mutationFn: ({
       id,
       action,
@@ -1652,6 +1661,7 @@ export function Review() {
     }) => api.decideReview(kb!.id, id, action, rationale, name),
     onSettled: invalidate,
   });
+  const pendingDecisions = usePendingIds(["review-decide", kb?.id]);
   // An answer from the agent (0025): goes through the human decision path, and becomes the precedent for the next round
   const agentAnswer = useMutation({
     mutationFn: ({
@@ -2195,7 +2205,7 @@ export function Review() {
                         })
                       }
                       busy={
-                        (decide.isPending && decide.variables?.id === item.id) ||
+                        pendingDecisions.has(item.id) ||
                         (batch.isPending && picked.has(item.id))
                       }
                       onDecide={(action, rationale, name) =>
