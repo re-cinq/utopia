@@ -86,7 +86,13 @@ jobs:
       - name: Test
         # Below the job's 40 minutes, so that a hang ends this step and the next one still runs
         timeout-minutes: 30
-        run: cargo test --workspace
+        # A green run takes about 10 minutes. After 20 the tests are taken to hang, and the database is looked at
+        # while the hang is still there: once this step is stopped, sessions that held a lock are closed and gone
+        run: |
+          ( sleep 1200; echo "::group::The database after 20 minutes of tests"; .github/scripts/what-the-database-is-doing.sh; echo "::endgroup::" ) &
+          watcher=$!
+          trap 'kill $watcher 2>/dev/null || true' EXIT
+          cargo test --workspace
         # 装了 Poppler 就必须真的用它测：没有它时 PDF 回退的那个测试会跳过，
         # 而一个静静跳过的测试等于没写（#248）。库同理：有库就**必须**连
         # （UTOPIA_TEST_REQUIRE_DB），连库测试没跑成要红，不能跳过显示绿色
@@ -94,31 +100,14 @@ jobs:
           UTOPIA_TEST_REQUIRE_PDFTOTEXT: "1"
           UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
           UTOPIA_TEST_REQUIRE_DB: "1"
-      # A test that hangs leaves nothing in the log but its name. This prints what the database was doing at that
-      # moment: every session that is not idle, how long its statement has run, what it waits for and who blocks it,
-      # then the sizes the planner believes. It changes nothing and runs only when the tests did not pass
+          PGPASSWORD: utopia
+      # A test that hangs leaves nothing in the log but its name. This prints what the database was doing once the
+      # tests did not pass: statements still running, who waits for whom, the sizes the planner believes
       - name: What the database was doing
         if: failure() || cancelled()
         env:
           PGPASSWORD: utopia
-        run: |
-          psql -h localhost -U utopia -d utopia -X -x -c "
-            SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by,
-                   now() - xact_start AS transaction_age, now() - query_start AS statement_age,
-                   left(query, 4000) AS statement
-              FROM pg_stat_activity
-             WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'
-             ORDER BY query_start"
-          psql -h localhost -U utopia -d utopia -X -c "
-            SELECT l.pid, l.locktype, l.mode, l.granted, l.relation::regclass AS relation
-              FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-             WHERE a.datname = current_database() AND l.pid <> pg_backend_pid() AND NOT l.granted"
-          psql -h localhost -U utopia -d utopia -X -c "
-            SELECT c.relname, c.reltuples::bigint AS planner_rows, s.n_live_tup, s.n_dead_tup,
-                   s.last_analyze, s.last_autoanalyze
-              FROM pg_class c JOIN pg_stat_user_tables s ON s.relid = c.oid
-             WHERE s.n_live_tup + s.n_dead_tup > 1000
-             ORDER BY s.n_live_tup + s.n_dead_tup DESC LIMIT 25"
+        run: .github/scripts/what-the-database-is-doing.sh
 
   build:
     runs-on: ubuntu-latest
