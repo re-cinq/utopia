@@ -2289,6 +2289,9 @@ export const en = {
     merge: "Merge",
     mergeAs: (name: string) => `Merge as ${name}`,
     keep: "Keep separate",
+    mergeNameMishearing: "The name not kept is a mishearing (add it to the glossary)",
+    glossaryNoteFor: (name: string) => `What is ${name}?`,
+    addToGlossaryAndMerge: "Add to glossary and merge",
     /** Reason box (0026). It is a question, not a table: it can be left unanswered */
     rationalePlaceholder: "What told you? Optional",
     // Type filter and batch decisions for duplicates (#428)

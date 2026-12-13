@@ -219,16 +219,24 @@ pub fn has_name_in(entity: &str, kb: usize, names: usize) -> String {
 /// `facts_value_text_idx`, so it estimates any value at 0.5% of the store's rows, and instead picks the
 /// `known_as` predicate index, reading every name fact in this store and then filtering by value (in production, 71,665 buffers, versus 23 for looking up by value first).
 /// The fence stops the planner from merging the value filter into the following predicate join.
+///
+/// A value the base's glossary lists as misheard (RC-069) is not a name here, unless it is the entity's own canonical name or some glossary term.
 pub fn named_ids(kb: usize, names: usize) -> String {
     format!(
         "SELECT v.subject_id FROM (
-                    SELECT nf.subject_id, nf.predicate_id FROM facts nf
+                    SELECT nf.subject_id, nf.predicate_id, lower(nf.object_value->>'value') AS name FROM facts nf
                      WHERE nf.kb_id = ${kb} AND nf.invalidated_at IS NULL
                        AND nf.object_value IS NOT NULL
                        AND lower(nf.object_value->>'value') = ANY(${names})
                     OFFSET 0) v
                    JOIN relation_types nr ON nr.id = v.predicate_id
-                  WHERE nr.kb_id = ${kb} AND nr.builtin AND nr.key = '{KNOWN_AS}'"
+                  WHERE nr.kb_id = ${kb} AND nr.builtin AND nr.key = '{KNOWN_AS}'
+                    AND NOT (EXISTS (SELECT 1 FROM glossary_terms g, unnest(g.heard_as) h
+                                      WHERE g.kb_id = ${kb} AND lower(h) = v.name)
+                             AND NOT EXISTS (SELECT 1 FROM glossary_terms g
+                                              WHERE g.kb_id = ${kb} AND lower(g.term) = v.name)
+                             AND NOT EXISTS (SELECT 1 FROM entities se
+                                              WHERE se.id = v.subject_id AND lower(se.canonical_name) = v.name))"
     )
 }
 

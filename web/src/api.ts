@@ -68,6 +68,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface DecideReviewOptions {
+  rationale?: string;
+  name?: string;
+  /** The name not kept is a speech-to-text mishearing of the kept one */
+  misheard?: boolean;
+  /** What the kept name is: required by the server when the glossary has no entry for it */
+  glossaryNote?: string;
+}
+
 export interface User {
   id: string;
   org_id: string;
@@ -2739,10 +2748,21 @@ export const api = {
       `/api/v1/kbs/${kbId}/review/pending/${pendingId}`,
       { method: "POST", body: JSON.stringify({ action }) },
     ),
-  decideReview: (kbId: string, reviewId: string, action: "merge" | "keep", rationale?: string, name?: string) =>
+  decideReview: (
+    kbId: string,
+    reviewId: string,
+    action: "merge" | "keep",
+    { rationale, name, misheard, glossaryNote }: DecideReviewOptions = {},
+  ) =>
     request<{ ok: boolean }>(`/api/v1/kbs/${kbId}/review/${reviewId}`, {
       method: "POST",
-      body: JSON.stringify({ action, rationale: rationale || null, name: name || null }),
+      body: JSON.stringify({
+        action,
+        rationale: rationale || null,
+        name: name || null,
+        misheard: misheard === true,
+        ...(glossaryNote ? { glossary_note: glossaryNote } : {}),
+      }),
     }),
   /** Take a position on one data-mapping convention (0011). Changing the status does not delete the row: rejection leaves a trace, and the next exploration round will not suggest it again */
   decideMapping: (
