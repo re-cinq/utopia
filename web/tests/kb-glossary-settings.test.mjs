@@ -55,7 +55,7 @@ const kbDetail = {
   ontology_lang: "en", my_role: "owner",
 };
 
-async function openGlossary(t, entries, { saveRefusal } = {}) {
+async function openGlossary(t, entries, { saveRefusal, saveDelayMs = 0 } = {}) {
   const server = await createServer({
     root, configFile: false, plugins: [fixture],
     resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
@@ -84,6 +84,7 @@ async function openGlossary(t, entries, { saveRefusal } = {}) {
     if (pathname === "/api/v1/kbs/one/glossary" && method === "PUT") {
       const body = route.request().postDataJSON();
       saves.push({ method, pathname, body });
+      if (saveDelayMs) await new Promise((resolve) => setTimeout(resolve, saveDelayMs));
       if (saveRefusal) return route.fulfill({ status: 422, json: saveRefusal });
       return route.fulfill({ json: { id: "entry-1", ...body } });
     }
@@ -140,4 +141,18 @@ test("Glossary shows the server's blank-note refusal and keeps Lore in Term when
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await page.getByRole("alert").getByText(message).waitFor();
   assert.equal(await page.getByRole("textbox", { name: "Term", exact: true }).inputValue(), "Lore");
+});
+
+test("Glossary records one PUT for Lore when Save is double-clicked while the save is pending", { timeout: 45_000 }, async (t) => {
+  const { page, errors, saves } = await openGlossary(t, [], { saveDelayMs: 500 });
+  await page.getByRole("button", { name: "Glossary", exact: true }).click();
+  await page.getByRole("textbox", { name: "Term", exact: true }).fill("Lore");
+  await page.getByRole("textbox", { name: "What it is", exact: true }).fill("re-cinq's software factory platform");
+  await page.getByRole("textbox", { name: "Heard as", exact: true }).fill("Laura");
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "PUT"),
+    page.getByRole("button", { name: "Save", exact: true }).dblclick(),
+  ]);
+  assert.equal(saves.length, 1);
+  assert.deepEqual(errors, []);
 });

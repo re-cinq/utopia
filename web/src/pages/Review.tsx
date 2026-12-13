@@ -157,6 +157,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       toast.success(S.graph.nameRemoved);
     },
     onError: (err: Error) => toast.error(err.message),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["glossary", kbId] }),
   });
   const removalPending = remove.isPending || removeAsMishearing.isPending;
   const removal = selected && !selected.primary && (
@@ -165,7 +166,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
         armed={armed}
         pending={removalPending}
         extra={
-          primaryName && (
+          primaryName && glossary.isSuccess && (
             <LinkButton
               className="text-danger"
               disabled={removalPending}

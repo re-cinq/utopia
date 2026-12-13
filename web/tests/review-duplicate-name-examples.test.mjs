@@ -95,7 +95,7 @@ const loreGlossaryTerm = {
   id: "g-1", term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Lord"],
 };
 
-async function openReview(t, item, { glossary = [loreGlossaryTerm] } = {}) {
+async function openReview(t, item, { glossary = [loreGlossaryTerm], glossaryStatus = 200 } = {}) {
   const server = await createServer({
     root, configFile: false, plugins: [fixture],
     resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
@@ -135,6 +135,7 @@ async function openReview(t, item, { glossary = [loreGlossaryTerm] } = {}) {
         glossaryPuts.push(route.request().postDataJSON());
         return route.fulfill({ json: { id: "g-1", ...route.request().postDataJSON() } });
       }
+      if (glossaryStatus !== 200) return route.fulfill({ status: glossaryStatus, json: { error: "glossary unavailable" } });
       return route.fulfill({ json: glossary });
     }
     if (pathname === "/api/v1/kbs/one/review") {
@@ -260,5 +261,15 @@ test("Duplicate card saves Lore's glossary entry with heard_as Laura then reject
     { term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Laura"] },
   ]);
   assert.deepEqual(rejections, ["/api/v1/kbs/one/facts/f-laura/reject"]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card offers no mishearing removal and sends no glossary PUT when Laura is removed while the glossary fails with 500", { timeout: 45_000 }, async (t) => {
+  const { page, errors, glossaryPuts } = await openReview(t, duplicate, { glossaryStatus: 500 });
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await page.getByText("Remove this name?").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Remove and add as a mishearing of Lore", exact: true }).count(), 0);
+  assert.deepEqual(glossaryPuts, []);
   assert.deepEqual(errors, []);
 });

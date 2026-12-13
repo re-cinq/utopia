@@ -2,7 +2,7 @@
    (extraction settings, retention policy, library-level tokens...). Access control is enforced by the API (library admin to start).
    Rendering the sections mutually exclusive also fixes the stacking bug where dropdown popovers were covered by later glass cards (backdrop-filter forms its own stacking
    context). */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate } from "@tanstack/react-router";
 import {
@@ -697,6 +697,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
   const [note, setNote] = useState("");
   const [heardAs, setHeardAs] = useState("");
 
+  const saving = useRef(false);
   const save = useMutation({
     mutationFn: () =>
       api.saveGlossaryTerm(kbId, {
@@ -707,6 +708,8 @@ function KbGlossary({ kbId }: { kbId: string }) {
           .map((alias) => alias.trim())
           .filter(Boolean),
       }),
+    onMutate: () => { saving.current = true; },
+    onSettled: () => { saving.current = false; },
     onSuccess: () => {
       setTerm("");
       setNote("");
@@ -735,7 +738,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
         <Field label={S.kbset.glossaryHeardAs} hint={S.kbset.glossaryHeardAsHint}>
           <Input value={heardAs} onChange={(e) => setHeardAs(e.target.value)} />
         </Field>
-        <Button variant="primary" size="sm" onClick={() => save.mutate()}>
+        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => { if (!saving.current) save.mutate(); }}>
           {S.kbset.glossarySave}
         </Button>
         {failure && (
@@ -744,6 +747,14 @@ function KbGlossary({ kbId }: { kbId: string }) {
           </div>
         )}
       </div>
+      {terms.isError && (
+        <div role="alert" className="text-small text-danger">
+          {terms.error.message}
+        </div>
+      )}
+      {terms.isPending && (
+        <p role="status" className="text-small text-ink-2">{S.nav.loading}</p>
+      )}
       <div className="glass overflow-hidden rounded-panel">
         <Table>
           <TBody>
