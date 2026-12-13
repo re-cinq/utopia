@@ -4,6 +4,8 @@ use super::*;
 use std::sync::Arc;
 use wiremock::{matchers::method, matchers::path, Mock, MockServer, ResponseTemplate};
 
+const PROSE_PAIR: (&str, &str) = ("billing/export parses a range", "parses a range");
+
 /// What governing one waiting pair left behind.
 #[derive(Debug, PartialEq)]
 struct Outcome {
@@ -15,6 +17,7 @@ struct Outcome {
 /// One pair waiting for a person, its left side named by a source that does or does not declare its
 /// names identities, governed once against a model that would say `different`.
 async fn govern_one_pair(
+    (left_name, right_name): (&str, &str),
     identity: bool,
     reason: &str,
     people_ruled_both_ways: bool,
@@ -52,9 +55,9 @@ async fn govern_one_pair(
              INSERT INTO documents(id,kb_id,filename,sha256,source_id)
                  VALUES ('{doc}','{kb}','records.json','{doc}','{source}');
              INSERT INTO chunks(id,kb_id,document_id,seq,text)
-                 VALUES ('{chunk}','{kb}','{doc}',0,'billing/export parses a range');
+                 VALUES ('{chunk}','{kb}','{doc}',0,$${left_name}$$);
              INSERT INTO entities(id,kb_id,canonical_name) VALUES
-                 ('{left}','{kb}','billing/export parses a range'),('{right}','{kb}','parses a range');"
+                 ('{left}','{kb}',$${left_name}$$),('{right}','{kb}',$${right_name}$$);"
         ))
         .execute(&pool)
         .await?;
@@ -62,10 +65,10 @@ async fn govern_one_pair(
             &pool,
             kb,
             left,
-            "billing/export parses a range",
+            left_name,
             Some(utopia_store::names::NameSource {
                 chunk_id: chunk,
-                quote: "billing/export parses a range",
+                quote: left_name,
             }),
             None,
         )
@@ -110,7 +113,7 @@ async fn govern_one_pair(
                     action,
                     "review",
                     None,
-                    json!({"left": "billing/export parses a range", "right": "parses a range"}),
+                    json!({"left": left_name, "right": right_name}),
                 )
                 .await?;
             }
@@ -158,7 +161,8 @@ async fn govern_one_pair(
 
 #[tokio::test]
 async fn a_pair_with_an_identity_side_is_kept_without_asking_the_model() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(true, "contains|parses a range", false).await? else {
+    let Some(outcome) = govern_one_pair(PROSE_PAIR, true, "contains|parses a range", false).await?
+    else {
         return Ok(());
     };
 
@@ -175,7 +179,9 @@ async fn a_pair_with_an_identity_side_is_kept_without_asking_the_model() -> anyh
 
 #[tokio::test]
 async fn a_pair_of_two_prose_names_is_still_put_to_the_model() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(false, "contains|parses a range", false).await? else {
+    let Some(outcome) =
+        govern_one_pair(PROSE_PAIR, false, "contains|parses a range", false).await?
+    else {
         return Ok(());
     };
 
@@ -190,7 +196,7 @@ async fn a_pair_of_two_prose_names_is_still_put_to_the_model() -> anyhow::Result
 async fn a_pair_held_for_a_person_or_queued_for_type_drift_is_not_kept_by_the_rule(
 ) -> anyhow::Result<()> {
     for reason in ["escalate_identity", "type_drift|project vs organization"] {
-        let Some(outcome) = govern_one_pair(true, reason, false).await? else {
+        let Some(outcome) = govern_one_pair(PROSE_PAIR, true, reason, false).await? else {
             return Ok(());
         };
 
@@ -202,13 +208,46 @@ async fn a_pair_held_for_a_person_or_queued_for_type_drift_is_not_kept_by_the_ru
 
 #[tokio::test]
 async fn a_pair_people_ruled_on_both_ways_is_not_kept_by_the_rule() -> anyhow::Result<()> {
-    let Some(outcome) = govern_one_pair(true, "contains|parses a range", true).await? else {
+    let Some(outcome) = govern_one_pair(PROSE_PAIR, true, "contains|parses a range", true).await?
+    else {
         return Ok(());
     };
 
     assert_eq!(
         (outcome.review.0.as_str(), outcome.decision.1.as_str()),
         ("pending", "proposed")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pair_whose_identity_name_ends_with_the_other_name_is_put_to_the_model(
+) -> anyhow::Result<()> {
+    let names = ("re-cinq/otto:specs/x/spec.md#s:fr-105", "FR-105");
+    let Some(outcome) = govern_one_pair(names, true, "contains|FR-105", false).await? else {
+        return Ok(());
+    };
+
+    assert_eq!(outcome.model_calls, 1);
+    assert_ne!(outcome.review.1, "identity_name");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_name_vector_pair_under_0_80_is_kept_without_asking_the_model(
+) -> anyhow::Result<()> {
+    let names = ("Google's snapshots", "MongoDB snapshots");
+    let Some(outcome) = govern_one_pair(names, false, "name_vector|0.70", false).await? else {
+        return Ok(());
+    };
+
+    assert_eq!(
+        outcome,
+        Outcome {
+            review: ("kept".into(), "vector_floor".into()),
+            decision: ("keep".into(), "applied".into(), 0),
+            model_calls: 0,
+        }
     );
     Ok(())
 }

@@ -40,6 +40,8 @@ import {
   localDate,
 } from "../ui";
 import { toast } from "../toast";
+import { useGuardedMutate } from "../useGuardedMutate";
+import { usePendingIds } from "../usePendingIds";
 import { expressionText, metadataOnly, metadataPatch } from "./ruleExpressions";
 import { ruleDependencies } from "./ruleDependencies";
 
@@ -437,11 +439,15 @@ export function RulesPanel({
   });
 
   const toggle = useMutation({
+    mutationKey: ["rule-toggle", kbId],
     mutationFn: (r: BusinessRule) =>
       api.updateRule(kbId, r.id, { enabled: !r.enabled }),
     onSuccess: invalidate,
     onError,
   });
+
+  const toggleOnce = useGuardedMutate(toggle, (rule) => rule.id);
+  const togglingRuleIds = usePendingIds(["rule-toggle", kbId], (rule: BusinessRule) => rule.id);
 
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteRule(kbId, id),
@@ -604,7 +610,8 @@ export function RulesPanel({
                     <Button
                       size="sm"
                       variant={r.enabled ? "secondary" : "ghost"}
-                      onClick={() => toggle.mutate(r)}
+                      disabled={togglingRuleIds.has(r.id)}
+                      onClick={() => toggleOnce(r)}
                       aria-pressed={r.enabled}
                     >
                       {r.enabled ? S.ontology.ruleEnabled : S.ontology.ruleDisabled}

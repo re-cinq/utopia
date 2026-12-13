@@ -881,6 +881,8 @@ export const en = {
     deleteSourceHint: "Documents are kept and move to Uploads.",
     newSourceTitle: "New source",
     iconLabel: "Icon",
+    previousPage: "Previous page",
+    nextPage: "Next page",
     pageOf: (from: number, to: number, total: number) =>
       `${from}–${to} of ${total}`,
     syncHistory: "History",

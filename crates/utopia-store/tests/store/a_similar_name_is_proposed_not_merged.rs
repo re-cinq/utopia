@@ -725,3 +725,105 @@ async fn a_latin_name_is_contained_only_at_word_edges() -> anyhow::Result<()> {
     teardown(&pool, &f).await?;
     run
 }
+
+/// RC-070 decision 4: two names that differ need a similarity of 0.80 to meet by their name vectors
+#[tokio::test]
+async fn two_different_names_under_0_80_are_not_paired_by_their_name_vectors() -> anyhow::Result<()>
+{
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let [org, ws, kb, device, snapshots] = std::array::from_fn(|_| Uuid::now_v7());
+    sqlx::raw_sql(&format!(
+        "INSERT INTO organizations (id, name) VALUES ('{org}', 'vector-floor');
+         INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', 'vector-floor');
+         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ('{kb}', '{ws}', 'vector-floor');
+         INSERT INTO entity_types (id, kb_id, key, label) VALUES ('{device}', '{kb}', 'device', 'Device');
+         INSERT INTO entities (id, kb_id, type_id, canonical_name)
+           VALUES ('{snapshots}', '{kb}', '{device}', 'MongoDB snapshots');"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let run = async {
+        let name_fact = names::record(&pool, kb, snapshots, "MongoDB snapshots", None, None)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no name fact"))?;
+        name_vectors::set(&pool, kb, &[(name_fact, snapshots, vec![1.0, 0.0, 0.0])]).await?;
+
+        let cosine_0_70 = [0.70, 0.714_142_8, 0.0];
+        let mention = utopia_store::resolution::resolve_mention(
+            &pool,
+            kb,
+            Some(device),
+            "Google's snapshots",
+            None,
+            Some(&cosine_0_70),
+            None,
+            &[],
+        )
+        .await?;
+
+        assert_eq!(vector_reviews(&mention), Vec::<(Uuid, f32)>::new());
+        anyhow::Ok(())
+    }
+    .await;
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    run
+}
+
+/// RC-070 decision 4: two names equal once case and punctuation are ignored still meet from 0.60
+#[tokio::test]
+async fn two_names_differing_only_in_case_meet_by_their_name_vectors_from_0_60(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let [org, ws, kb, device, snapshots] = std::array::from_fn(|_| Uuid::now_v7());
+    sqlx::raw_sql(&format!(
+        "INSERT INTO organizations (id, name) VALUES ('{org}', 'vector-floor-same');
+         INSERT INTO workspaces (id, org_id, name) VALUES ('{ws}', '{org}', 'vector-floor-same');
+         INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ('{kb}', '{ws}', 'vector-floor-same');
+         INSERT INTO entity_types (id, kb_id, key, label) VALUES ('{device}', '{kb}', 'device', 'Device');
+         INSERT INTO entities (id, kb_id, type_id, canonical_name)
+           VALUES ('{snapshots}', '{kb}', '{device}', 'MongoDB snapshots');"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let run = async {
+        let name_fact = names::record(&pool, kb, snapshots, "MongoDB snapshots", None, None)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no name fact"))?;
+        name_vectors::set(&pool, kb, &[(name_fact, snapshots, vec![1.0, 0.0, 0.0])]).await?;
+
+        let cosine_0_70 = [0.70, 0.714_142_8, 0.0];
+        let mention = utopia_store::resolution::resolve_mention(
+            &pool,
+            kb,
+            Some(device),
+            "mongodb-snapshots",
+            None,
+            Some(&cosine_0_70),
+            None,
+            &[],
+        )
+        .await?;
+
+        assert_eq!(vector_reviews(&mention), vec![(snapshots, 0.7)]);
+        anyhow::Ok(())
+    }
+    .await;
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    run
+}

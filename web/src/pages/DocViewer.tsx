@@ -150,6 +150,14 @@ export function DocViewer() {
                     **Width follows the screen**: each one is a triple, and in a narrow column one would wrap onto three lines,
                     and readers go back and forth between the source text and it, so the more it wraps, the harder it is to match up. At 384, most
                     triples take one or two lines */}
+                {extractions.error && (
+                  <aside
+                    role="alert"
+                    className="w-64 shrink-0 text-small text-danger xl:w-80 2xl:w-96"
+                  >
+                    {extractions.error.message}
+                  </aside>
+                )}
                 {facts.length > 0 && (
                   <aside className="w-64 shrink-0 rounded-panel border border-line bg-surface p-3 xl:w-80 2xl:w-96">
                     <GroupLabel className="mb-2" count={facts.length}>
