@@ -219,10 +219,12 @@ function DuplicateCard({
   picked: boolean;
   onPick: (picked: boolean) => void;
   /** The second argument is the sentence a person wrote (0026): what made you decide this. Optional */
-  onDecide: (action: "merge" | "keep", rationale?: string) => void;
+  onDecide: (action: "merge" | "keep", rationale?: string, name?: string) => void;
 }) {
   const reasonCode = item.reason?.split("|", 1)[0];
   const [why, setWhy] = useState("");
+  const namesDiffer =
+    item.left.name.toLowerCase() !== item.right.name.toLowerCase();
 
   return (
     <div className={cn("glass rounded-panel p-4", picked && "u-picked")}>
@@ -294,12 +296,26 @@ function DuplicateCard({
           disabled={busy || locked}
           onChange={(e) => setWhy(e.target.value)}
         />
-        <Button variant="primary" size="sm"
-          disabled={busy || locked}
-          onClick={() => onDecide("merge", why)}
-        >
-          {S.review.merge}
-        </Button>
+        {namesDiffer ? (
+          [item.left, item.right].map((side) => (
+            <Button
+              key={side.id}
+              variant="primary"
+              size="sm"
+              disabled={busy || locked}
+              onClick={() => onDecide("merge", why, side.name)}
+            >
+              {S.review.mergeAs(side.name)}
+            </Button>
+          ))
+        ) : (
+          <Button variant="primary" size="sm"
+            disabled={busy || locked}
+            onClick={() => onDecide("merge", why)}
+          >
+            {S.review.merge}
+          </Button>
+        )}
         <Button variant="secondary" size="sm"
           disabled={busy || locked}
           onClick={() => onDecide("keep", why)}
@@ -1511,11 +1527,13 @@ export function Review() {
       id,
       action,
       rationale,
+      name,
     }: {
       id: string;
       action: "merge" | "keep";
       rationale?: string;
-    }) => api.decideReview(kb!.id, id, action, rationale),
+      name?: string;
+    }) => api.decideReview(kb!.id, id, action, rationale, name),
     onSettled: invalidate,
   });
   // An answer from the agent (0025): goes through the human decision path, and becomes the precedent for the next round
@@ -2064,8 +2082,8 @@ export function Review() {
                         (decide.isPending && decide.variables?.id === item.id) ||
                         (batch.isPending && picked.has(item.id))
                       }
-                      onDecide={(action, rationale) =>
-                        decide.mutate({ id: item.id, action, rationale })
+                      onDecide={(action, rationale, name) =>
+                        decide.mutate({ id: item.id, action, rationale, name })
                       }
                     />
                   ))}

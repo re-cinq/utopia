@@ -2282,6 +2282,7 @@ export const en = {
     factsCount: (n: number) => `${n} facts`,
     noFacts: "No recorded facts",
     merge: "Merge",
+    mergeAs: (name: string) => `Merge as ${name}`,
     keep: "Keep separate",
     /** Reason box (0026). It is a question, not a table: it can be left unanswered */
     rationalePlaceholder: "What told you? Optional",

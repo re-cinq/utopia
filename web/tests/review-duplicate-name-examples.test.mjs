@@ -105,6 +105,7 @@ async function openReview(t, item) {
   const page = await browser.newPage();
   page.setDefaultTimeout(8_000);
   const errors = [];
+  const decisions = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/**", async (route) => {
     const { pathname } = new URL(route.request().url());
@@ -115,6 +116,10 @@ async function openReview(t, item) {
     ] });
     if (pathname === "/api/v1/kbs/one") return route.fulfill({ json: { id: "one", name: "one", workspace_id: "ws", my_role: "owner" } });
     if (pathname === "/api/v1/kbs/one/readiness") return route.fulfill({ json: {} });
+    if (route.request().method() === "POST" && pathname.startsWith("/api/v1/kbs/one/review/")) {
+      decisions.push({ pathname, body: route.request().postDataJSON() });
+      return route.fulfill({ json: { ok: true } });
+    }
     if (pathname === "/api/v1/kbs/one/review") {
       return route.fulfill({ json: { counts, queue: "duplicates", items: [item] } });
     }
@@ -122,7 +127,7 @@ async function openReview(t, item) {
   });
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
-  return { page, errors };
+  return { page, errors, decisions };
 }
 
 const productExample = {
@@ -142,6 +147,13 @@ const misheardTitle = {
   },
   right: side("lore-product", "Lore product", [
     { fact_id: "f-lore-product", name: "Lore product", primary: true, example: null },
+  ]),
+};
+
+const misheardName = {
+  ...misheardTitle,
+  right: side("lore-name", "Lore", [
+    { fact_id: "f-lore-name", name: "Lore", primary: true, example: null },
   ]),
 };
 
@@ -166,5 +178,21 @@ test("Duplicate card shows the quote and passage link of primary title Laura whe
   const href = new URL(await passage.getAttribute("href"), "http://localhost");
   assert.equal(href.pathname, "/kb/one/doc/doc-intro");
   assert.equal(href.searchParams.get("chunk"), "chunk-3");
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card posts merge with name Lore when Merge as Lore is clicked", { timeout: 45_000 }, async (t) => {
+  const { page, errors, decisions } = await openReview(t, misheardName);
+  await page.getByRole("button", { name: "Merge as Laura", exact: true }).waitFor();
+  await Promise.all([
+    page.waitForRequest((request) => request.method() === "POST"),
+    page.getByRole("button", { name: "Merge as Lore", exact: true }).click(),
+  ]);
+  assert.deepEqual(decisions, [
+    {
+      pathname: "/api/v1/kbs/one/review/pair-2",
+      body: { action: "merge", rationale: null, name: "Lore" },
+    },
+  ]);
   assert.deepEqual(errors, []);
 });

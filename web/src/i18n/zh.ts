@@ -1998,6 +1998,7 @@ export const zh: Strings = {
     factsCount: (n: number) => `${n} 条事实`,
     noFacts: "没有记录的事实",
     merge: "合并",
+    mergeAs: (name: string) => `合并为 ${name}`,
     keep: "保持分开",
     rationalePlaceholder: "什么让你这么定？可不写",
     typesAny: "全部",

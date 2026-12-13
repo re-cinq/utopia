@@ -279,6 +279,9 @@ pub struct DecideBody {
     /// The sentence written when a person decides (0026): what made you decide this. Nullable
     #[serde(default)]
     pub rationale: Option<String>,
+    /// The name the merged entity keeps; only a merge reads it
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 pub async fn decide(
@@ -302,7 +305,10 @@ pub async fn decide(
     .ok()
     .flatten();
     let decision = ReviewDecision {
-        verdict: ReviewVerdict::from_action(&body.action)?,
+        verdict: match ReviewVerdict::from_action(&body.action)? {
+            ReviewVerdict::Merge { .. } => ReviewVerdict::Merge { name: body.name },
+            keep => keep,
+        },
         user_id: user.id,
         rationale: body.rationale.as_deref(),
     };
