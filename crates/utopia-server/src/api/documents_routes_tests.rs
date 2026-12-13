@@ -743,16 +743,18 @@ async fn failed_upload_queue_rolls_back_creation_and_restoration() -> anyhow::Re
     documents::delete(&f.pool, f.kb, doc.id, None).await?;
     let guard = format!("fail_upload_queue_{}", f.kb.simple());
     // Reject only this fixture's jobs, after the document and version were written.
-    sqlx::raw_sql(&format!(
-        "CREATE FUNCTION {guard}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    utopia_store::test_db::change_jobs_schema(
+        &f.pool,
+        &format!(
+            "CREATE FUNCTION {guard}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
            IF NEW.kind='process_document' AND EXISTS
              (SELECT 1 FROM documents WHERE id::text=NEW.payload->>'document_id' AND kb_id='{}')
            THEN RAISE EXCEPTION 'fixture rejects upload queue'; END IF;
            RETURN NEW; END $$;
          CREATE TRIGGER {guard} BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION {guard}();",
-        f.kb
-    ))
-    .execute(&f.pool)
+            f.kb
+        ),
+    )
     .await?;
     let result = async {
         for files in [[("new.txt", "A new original")], original] {
@@ -773,10 +775,10 @@ async fn failed_upload_queue_rolls_back_creation_and_restoration() -> anyhow::Re
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    sqlx::raw_sql(&format!(
-        "DROP TRIGGER {guard} ON jobs; DROP FUNCTION {guard}();"
-    ))
-    .execute(&f.pool)
+    utopia_store::test_db::change_jobs_schema(
+        &f.pool,
+        &format!("DROP TRIGGER {guard} ON jobs; DROP FUNCTION {guard}();"),
+    )
     .await?;
     f.cleanup().await?;
     result

@@ -698,7 +698,7 @@ async fn a_cleanup_answers_its_deletes_when_the_run_cannot_be_queued() -> anyhow
         f.drop_queued_inference().await?;
         utopia_store::documents::mark_missing_keys(&f.pool, f.source, &["api:cup-refused".into()])
             .await?;
-        sqlx::raw_sql(&refuse).execute(&f.pool).await?;
+        utopia_store::test_db::change_jobs_schema(&f.pool, &refuse).await?;
         let (status, body) = f
             .call(
                 "POST",
@@ -714,7 +714,7 @@ async fn a_cleanup_answers_its_deletes_when_the_run_cannot_be_queued() -> anyhow
         anyhow::Ok(())
     }
     .await;
-    sqlx::raw_sql(&allow).execute(&f.pool).await?;
+    utopia_store::test_db::change_jobs_schema(&f.pool, &allow).await?;
     f.cleanup().await?;
     run
 }

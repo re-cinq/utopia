@@ -38,6 +38,22 @@ pub fn url() -> Option<String> {
 /// it guesses over, and each test slows the others' insert and cleanup. Holding the lock runs them one after the other.
 pub static LARGE_BASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Runs a test's schema change on the shared `jobs` table (a trigger that injects a fault, and its removal) one
+/// test at a time.
+///
+/// Tests run in parallel against one database. Two such changes at once can each hold a lock on `jobs` while waiting
+/// for the other's, and Postgres then fails one of them with "deadlock detected". The transaction-level advisory lock
+/// taken first makes them queue instead. Ordinary reads and writes of `jobs` do not take it.
+pub async fn change_jobs_schema(pool: &sqlx::PgPool, sql: &str) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('utopia test: schema change on jobs'))")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Takes statistics of `facts` and `fact_evidence` after a test wrote a very large number of rows into them, before
 /// the next statement reads them.
 ///
