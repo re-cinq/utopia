@@ -121,7 +121,9 @@ async fn lists_the_entry_an_editor_saved() -> anyhow::Result<()> {
         item.as_object_mut().map(|fields| fields.remove("id"));
     }
     assert_eq!(without_ids, json!([entry]));
-    assert!(listed[0]["id"].as_str().is_some_and(|id| id.parse::<Uuid>().is_ok()));
+    assert!(listed[0]["id"]
+        .as_str()
+        .is_some_and(|id| id.parse::<Uuid>().is_ok()));
     fx.cleanup().await
 }
 

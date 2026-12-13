@@ -20,6 +20,7 @@ import {
   type RelationTypeView,
   type ConflictItem,
   type FactReviewItem,
+  type GlossaryTerm,
   type MergeLog,
   type NameExample,
   type PendingFactItem,
@@ -101,6 +102,8 @@ interface NameSelection {
   toggle: (factId: string) => void;
 }
 
+const sameName = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+
 function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] } & NameSelection) {
   const kbId = useKbId();
   const selected = names.find((name) => name.fact_id === selectedFactId);
@@ -126,7 +129,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
   const glossary = useQuery({ queryKey: ["glossary", kbId], queryFn: () => api.glossary(kbId) });
   const primaryName = names.find((name) => name.primary)?.name;
   const glossaryEntry = glossary.data?.find(
-    (entry) => entry.term.toLowerCase() === primaryName?.toLowerCase(),
+    (entry) => primaryName !== undefined && sameName(entry.term, primaryName),
   );
   const removeAsMishearing = useMutation({
     mutationFn: async ({
@@ -134,11 +137,11 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       factId,
       alias,
     }: {
-      entry: { term: string; note: string; heard_as: string[] };
+      entry: Omit<GlossaryTerm, "id">;
       factId: string;
       alias: string;
     }) => {
-      const known = entry.heard_as.some((heard) => heard.toLowerCase() === alias.toLowerCase());
+      const known = entry.heard_as.some((heard) => sameName(heard, alias));
       await api.saveGlossaryTerm(kbId, {
         term: entry.term,
         note: entry.note,
@@ -158,56 +161,56 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
   const removalPending = remove.isPending || removeAsMishearing.isPending;
   const removal = selected && !selected.primary && (
     <>
-    <RemoveNameConfirm
-      armed={armed}
-      pending={removalPending}
-      extra={
-        primaryName && (
-          <LinkButton
-            className="text-danger"
-            disabled={removalPending}
-            onClick={() => {
-              setArmed(false);
-              if (glossaryEntry) {
-                removeAsMishearing.mutate({ entry: glossaryEntry, factId: selected.fact_id, alias: selected.name });
-                return;
-              }
-              setAsking(true);
-            }}
+      <RemoveNameConfirm
+        armed={armed}
+        pending={removalPending}
+        extra={
+          primaryName && (
+            <LinkButton
+              className="text-danger"
+              disabled={removalPending}
+              onClick={() => {
+                setArmed(false);
+                if (glossaryEntry) {
+                  removeAsMishearing.mutate({ entry: glossaryEntry, factId: selected.fact_id, alias: selected.name });
+                  return;
+                }
+                setAsking(true);
+              }}
+            >
+              {S.review.removeAsMishearing(primaryName)}
+            </LinkButton>
+          )
+        }
+        armedClassName="mt-1 flex items-center gap-2 text-fine"
+        idleClassName="mt-1 text-fine"
+        onArm={() => setArmed(true)}
+        onCancel={resetRemoval}
+        onConfirm={() => {
+          setArmed(false);
+          remove.mutate(selected.fact_id);
+        }}
+      />
+      {asking && primaryName && (
+        <div className="mt-1 flex items-end gap-2 text-fine">
+          <Field label={S.review.mishearingNote(primaryName)} htmlFor="mishearing-note">
+            <Input id="mishearing-note" size="sm" value={note} onChange={(e) => setNote(e.target.value)} />
+          </Field>
+          <Button
+            size="sm"
+            disabled={!note.trim() || removalPending}
+            onClick={() =>
+              removeAsMishearing.mutate({
+                entry: { term: primaryName, note: note.trim(), heard_as: [] },
+                factId: selected.fact_id,
+                alias: selected.name,
+              })
+            }
           >
-            {S.review.removeAsMishearing(primaryName)}
-          </LinkButton>
-        )
-      }
-      armedClassName="mt-1 flex items-center gap-2 text-fine"
-      idleClassName="mt-1 text-fine"
-      onArm={() => setArmed(true)}
-      onCancel={resetRemoval}
-      onConfirm={() => {
-        setArmed(false);
-        remove.mutate(selected.fact_id);
-      }}
-    />
-    {asking && primaryName && (
-      <div className="mt-1 flex items-end gap-2 text-fine">
-        <Field label={S.review.mishearingNote(primaryName)} htmlFor="mishearing-note">
-          <Input id="mishearing-note" size="sm" value={note} onChange={(e) => setNote(e.target.value)} />
-        </Field>
-        <Button
-          size="sm"
-          disabled={!note.trim() || removalPending}
-          onClick={() =>
-            removeAsMishearing.mutate({
-              entry: { term: primaryName, note: note.trim(), heard_as: [] },
-              factId: selected.fact_id,
-              alias: selected.name,
-            })
-          }
-        >
-          {S.review.saveAsMishearing}
-        </Button>
-      </div>
-    )}
+            {S.review.saveAsMishearing}
+          </Button>
+        </div>
+      )}
     </>
   );
   return (

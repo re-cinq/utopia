@@ -45,7 +45,8 @@ use serde_json::Value;
 use utopia_llm::ChatMessage;
 
 use crate::{
-    close_brackets, json_block, json_text, opening_block, GlossaryEntry, KnownEntity, KNOWN_BUDGET_CHARS,
+    close_brackets, json_block, json_text, opening_block, GlossaryEntry, KnownEntity,
+    KNOWN_BUDGET_CHARS,
 };
 
 #[derive(Debug, Clone)]
@@ -1340,7 +1341,8 @@ mod tests {
                 heard_as: vec!["Laurana".into()],
             },
         ];
-        let passage = "Bogdan Szabo: I will look at what's missing from Laura so we can do another release.";
+        let passage =
+            "Bogdan Szabo: I will look at what's missing from Laura so we can do another release.";
 
         let msgs = build_open_messages("a.txt", &[], None, &glossary, passage);
 

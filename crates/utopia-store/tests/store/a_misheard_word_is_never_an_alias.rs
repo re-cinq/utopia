@@ -53,11 +53,13 @@ async fn a_heard_as_word_is_dropped_as_an_alias_but_kept_as_a_name_of_its_own() 
     .bind(ws)
     .execute(&pool)
     .await?;
-    sqlx::query("INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')")
-        .bind(person)
-        .bind(kb)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO entity_types (id, kb_id, key, label) VALUES ($1, $2, 'person', 'Person')",
+    )
+    .bind(person)
+    .bind(kb)
+    .execute(&pool)
+    .await?;
 
     let run = async {
         glossary::save(

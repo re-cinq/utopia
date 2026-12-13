@@ -59,7 +59,12 @@ async fn saving_lore_again_in_lower_case_updates_its_entry_and_takes_the_new_spe
             &entry("Loredana Moanga", "a person on the team", &["Laurana"]),
         )
         .await?;
-        glossary::save(&pool, other_kb, &entry("Zed", "another base's term", &["said"])).await?;
+        glossary::save(
+            &pool,
+            other_kb,
+            &entry("Zed", "another base's term", &["said"]),
+        )
+        .await?;
         glossary::save(
             &pool,
             kb,

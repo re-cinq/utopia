@@ -10,7 +10,10 @@ use uuid::Uuid;
 /// Saves an entry; a term already there in any case is updated and takes the new spelling.
 pub async fn save(pool: &PgPool, kb_id: Uuid, entry: &GlossaryEntry) -> AppResult<Uuid> {
     if entry.term.trim().is_empty() {
-        return Err(AppError::invalid("glossary_term_blank", "A glossary entry needs a term"));
+        return Err(AppError::invalid(
+            "glossary_term_blank",
+            "A glossary entry needs a term",
+        ));
     }
     if entry.note.trim().is_empty() {
         return Err(AppError::invalid(
@@ -60,7 +63,11 @@ pub async fn list_terms(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<GlossaryTer
         .into_iter()
         .map(|(id, term, note, heard_as)| GlossaryTerm {
             id,
-            entry: GlossaryEntry { term, note, heard_as },
+            entry: GlossaryEntry {
+                term,
+                note,
+                heard_as,
+            },
         })
         .collect())
 }
