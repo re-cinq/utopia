@@ -258,10 +258,10 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
 }
 
 function SideCard({ side }: { side: ReviewSide }) {
-  const [selectedFactId, setSelectedFactId] = useState<string | null>(null);
+  const primaryWithExample = side.names.find((name) => name.primary && name.example);
+  const [selectedFactId, setSelectedFactId] = useState<string | null>(primaryWithExample?.fact_id ?? null);
   const toggle = (factId: string) =>
     setSelectedFactId((current) => (current === factId ? null : factId));
-  const primaryWithExample = side.names.find((name) => name.primary && name.example);
   return (
     <div className="flex-1 min-w-0">
       {/* **Write only the name, without the color dot.** The color dot is a marker on the canvas: a screen there holds dozens of nodes,
