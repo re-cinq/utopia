@@ -2186,6 +2186,30 @@ pub async fn decide_review(
                 survivor(pool, kb_id, row.left_id).await?,
                 survivor(pool, kb_id, row.right_id).await?,
             );
+            let chosen = name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            if let Some(chosen) = chosen {
+                let is_side_name: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM facts f
+                         JOIN relation_types rt ON rt.id = f.predicate_id
+                         WHERE rt.kb_id = $1 AND rt.key = $2 AND rt.builtin
+                           AND f.invalidated_at IS NULL
+                           AND f.subject_id = ANY($3)
+                           AND lower(f.object_value->>'value') = lower($4))",
+                )
+                .bind(kb_id)
+                .bind(crate::names::KNOWN_AS)
+                .bind(vec![l, r])
+                .bind(chosen)
+                .fetch_one(pool)
+                .await?;
+                if !is_side_name {
+                    return Err(AppError::invalid(
+                        "review_name_unknown",
+                        "The name must be one of the two sides' names",
+                    ));
+                }
+            }
             let survivor_id = if l == r {
                 l
             } else {
@@ -2202,7 +2226,6 @@ pub async fn decide_review(
                 .await?;
                 target
             };
-            let chosen = name.as_deref().map(str::trim).filter(|n| !n.is_empty());
             if let Some(chosen) = chosen {
                 rename_survivor_to(pool, kb_id, survivor_id, chosen).await?;
             }
