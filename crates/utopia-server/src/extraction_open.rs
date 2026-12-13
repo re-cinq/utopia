@@ -124,7 +124,7 @@ async fn call_and_parse_one_chunk(
             _ => anyhow::bail!("Chat model not configured; cannot extract"),
         };
         let messages =
-            utopia_extract::open::build_open_messages(filename, known, opening, &chunk.text);
+            utopia_extract::open::build_open_messages(filename, known, opening, &[], &chunk.text);
         // Temperature 0: verbatim copying should not depend on sampling. When the endpoint defaults to 1.0, two replies for the same chunk differ in density by three times
         let reply = match chat_retrying_rate_limits_at(
             state,

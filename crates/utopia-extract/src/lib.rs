@@ -26,6 +26,14 @@ pub struct KnownEntity {
     pub name: String,
 }
 
+/// A term of a knowledge base that speech-to-text mishears, its description, and the words it gets written as
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlossaryEntry {
+    pub term: String,
+    pub note: String,
+    pub heard_as: Vec<String>,
+}
+
 /// The character budget for the start of a file going into the prompt. A supplementary protocol's title, effective date, parties and "which protocol it amends"
 /// are usually within the first thousand characters; a press release's dateline and lead are too
 pub(crate) const OPENING_BUDGET_CHARS: usize = 1500;

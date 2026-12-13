@@ -45,7 +45,7 @@ use serde_json::Value;
 use utopia_llm::ChatMessage;
 
 use crate::{
-    close_brackets, json_block, json_text, opening_block, KnownEntity, KNOWN_BUDGET_CHARS,
+    close_brackets, json_block, json_text, opening_block, GlossaryEntry, KnownEntity, KNOWN_BUDGET_CHARS,
 };
 
 #[derive(Debug, Clone)]
@@ -265,13 +265,15 @@ pub fn build_open_messages(
     filename: &str,
     known: &[KnownEntity],
     opening: Option<&str>,
+    glossary: &[GlossaryEntry],
     chunk_text: &str,
 ) -> Vec<ChatMessage> {
     // Known entities sit right next to the body: compliance relies on position; see the known_block comment in lib.rs for why
     let user = format!(
-        "Document: {filename}\n{}{}\nPassage:\n{chunk_text}",
+        "Document: {filename}\n{}{}{}\nPassage:\n{chunk_text}",
         opening_block(opening),
-        known_block(known)
+        known_block(known),
+        glossary_block(glossary, chunk_text)
     );
     vec![
         ChatMessage {
@@ -283,6 +285,44 @@ pub fn build_open_messages(
             content: user,
         },
     ]
+}
+
+/// Glossary entries whose term or heard-as word occurs in the passage (case-insensitive, at word edges); empty when none does
+fn glossary_block(glossary: &[GlossaryEntry], chunk_text: &str) -> String {
+    let passage = chunk_text.to_lowercase();
+    let lines: Vec<String> = glossary
+        .iter()
+        .filter(|entry| {
+            std::iter::once(&entry.term)
+                .chain(&entry.heard_as)
+                .any(|word| occurs_at_word_edges(&passage, &word.to_lowercase()))
+        })
+        .map(|entry| {
+            format!(
+                "- {} ({}) [{}]",
+                entry.term,
+                entry.note,
+                entry.heard_as.join(", ")
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Terms of this knowledge base that speech-to-text often mishears. After each term, in brackets, are the words it gets written as:\n{}\n\n\
+         A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to \"n\". Everywhere else keep the word as written: a person's name, and the ordinary word (\"lower costs\", \"a lower level\", \"the law requires\", \"my lord\"). If the passage is not about this software, never write the term.\n",
+        lines.join("\n")
+    )
+}
+
+fn occurs_at_word_edges(haystack: &str, needle: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    haystack.match_indices(needle).any(|(start, found)| {
+        let before = haystack[..start].chars().next_back();
+        let after = haystack[start + found.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
 }
 
 /// The open version of "entities this document has already recognized": `- <name> (<kind>)`; handles are not shown to the model. This path
@@ -1206,7 +1246,7 @@ mod tests {
     #[test]
     fn the_table_rules_ride_only_with_a_passage_that_has_a_table() {
         let plain = "The council met on March 4, 2011. It awarded the paving contract.";
-        let system = &build_open_messages("a.md", &[], None, plain)[0].content;
+        let system = &build_open_messages("a.md", &[], None, &[], plain)[0].content;
         assert!(!system.contains("In a table"));
         assert!(!system.contains("{TABLE}"));
         assert!(system.contains("Write every figure the passage states.\n"));
@@ -1216,7 +1256,7 @@ mod tests {
             "Revenue\t12\t14",
             "Revenue      12      14\nCosts        7       8",
         ] {
-            let system = &build_open_messages("a.md", &[], None, table)[0].content;
+            let system = &build_open_messages("a.md", &[], None, &[], table)[0].content;
             assert!(
                 system.contains("Write every figure the passage states. In a table, a cell is"),
                 "{table}"
@@ -1234,6 +1274,7 @@ mod tests {
                 known("k2", "Harbor Estates", ""),
             ],
             Some("Nebula Technologies Inc. Annual Report 2019"),
+            &[],
             "Nebula leased the northern wing.",
         );
         assert_eq!(msgs.len(), 2);
@@ -1283,10 +1324,41 @@ mod tests {
         assert!(user.ends_with("Nebula leased the northern wing."));
     }
 
+    #[test]
+    fn glossary_block_lists_only_entries_whose_words_occur_in_the_passage() {
+        let glossary = [
+            crate::GlossaryEntry {
+                term: "Lore".into(),
+                note: "re-cinq's software factory platform: assembly lines, plans, an MCP server, a knowledge base".into(),
+                heard_as: ["Laura", "Lord", "law", "Lor", "lower", "Lorg", "Loa", "LoR"]
+                    .map(String::from)
+                    .to_vec(),
+            },
+            crate::GlossaryEntry {
+                term: "Loredana Moanga".into(),
+                note: "a person on the team".into(),
+                heard_as: vec!["Laurana".into()],
+            },
+        ];
+        let passage = "Bogdan Szabo: I will look at what's missing from Laura so we can do another release.";
+
+        let msgs = build_open_messages("a.txt", &[], None, &glossary, passage);
+
+        let expected = format!(
+            "Document: a.txt\n\
+Terms of this knowledge base that speech-to-text often mishears. After each term, in brackets, are the words it gets written as:\n\
+- Lore (re-cinq's software factory platform: assembly lines, plans, an MCP server, a knowledge base) [Laura, Lord, law, Lor, lower, Lorg, Loa, LoR]\n\
+\n\
+A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to \"n\". Everywhere else keep the word as written: a person's name, and the ordinary word (\"lower costs\", \"a lower level\", \"the law requires\", \"my lord\"). If the passage is not about this software, never write the term.\n\
+\nPassage:\n{passage}"
+        );
+        assert_eq!(msgs[1].content, expected);
+    }
+
     /// First block: no opening and no known entities, so neither section appears
     #[test]
     fn the_first_chunk_carries_neither_opening_nor_known_block() {
-        let msgs = build_open_messages("a.txt", &[], None, "text");
+        let msgs = build_open_messages("a.txt", &[], None, &[], "text");
         let user = &msgs[1].content;
         assert_eq!(user, "Document: a.txt\n\nPassage:\ntext");
         assert!(!user.contains("Opening of this document"));
