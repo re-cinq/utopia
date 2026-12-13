@@ -271,7 +271,7 @@ async fn call_and_parse_one_chunk(
                     wanted.push((name_key(n), n.to_string()));
                 }
             }
-            embed_names(state, settings, client, &wanted).await
+            embed_names(state, kb_id, settings, client, &wanted).await
         }
         _ => HashMap::new(),
     };
@@ -1082,17 +1082,47 @@ const NAME_EMBED_BATCH: usize = 16;
 /// How many names still lacking a vector to fill in after extracting one document. One batch at a time; the rest is filled by the next document
 const NAME_VECTOR_PENDING: i64 = 256;
 
+/// Splits names into those the base already has a vector for (paired with it) and those still to embed (RC-071)
+fn split_by_stored_vector<T>(
+    names: Vec<T>,
+    stored: &HashMap<String, Vec<f32>>,
+    text_of: impl Fn(&T) -> &str,
+) -> (Vec<(T, Vec<f32>)>, Vec<T>) {
+    let mut reused = Vec::new();
+    let mut to_embed = Vec::new();
+    for name in names {
+        match stored.get(text_of(&name)) {
+            Some(vector) => reused.push((name, vector.clone())),
+            None => to_embed.push(name),
+        }
+    }
+    (reused, to_embed)
+}
+
 /// One vector per name in a batch, keyed by `name_key`. If the count does not match, the whole batch is abandoned (pairing is by position, and one wrong entry
 /// misaligns everything, the same rule as `pipeline::embed_pending`); any failure only logs and returns empty: name vectors
-/// are an aid to recall, and extraction does not fail because of them
+/// are an aid to recall, and extraction does not fail because of them. Names the base already stored a vector for are not sent again (RC-071)
 async fn embed_names(
     state: &AppState,
+    kb_id: Uuid,
     settings: &LlmSettings,
     client: &utopia_llm::LlmClient,
     names: &[(String, String)],
 ) -> HashMap<String, Vec<f32>> {
-    let mut out: HashMap<String, Vec<f32>> = HashMap::new();
-    for batch in names.chunks(NAME_EMBED_BATCH) {
+    let texts: Vec<String> = names.iter().map(|(_, text)| text.clone()).collect();
+    let stored =
+        utopia_store::name_vectors::stored_for(&state.pool, kb_id, &texts, settings.embed_dim)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "stored name vectors not read, embedding every name");
+                HashMap::new()
+            });
+    let (reused, missing) = split_by_stored_vector(names.to_vec(), &stored, |(_, text)| text);
+    let mut out: HashMap<String, Vec<f32>> = reused
+        .into_iter()
+        .map(|((key, _), vector)| (key, vector))
+        .collect();
+    for batch in missing.chunks(NAME_EMBED_BATCH) {
         let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
         let _permit = crate::llm_util::acquire_embed(state, settings).await;
         match client.embed(&texts).await {
@@ -1142,8 +1172,7 @@ pub(crate) async fn embed_names_job(state: &AppState, kb_id: Uuid) -> anyhow::Re
 }
 
 /// Fills in one batch of names in this library that still lack vectors (the names written recently are all in there).
-/// Some of those computed during resolution are computed again here: resolution cannot get the id of the name fact (the name is written in
-/// one statement of `create_entity`); saving only one embedding call is not worth changing resolution's return value for
+/// A name whose text already has a vector in this library copies it instead of embedding again (RC-071).
 async fn embed_pending_names(
     state: &AppState,
     settings: &LlmSettings,
@@ -1155,9 +1184,23 @@ async fn embed_pending_names(
     if pending.is_empty() {
         return Ok(0);
     }
-    let mut items: Vec<(Uuid, Uuid, Vec<f32>)> = Vec::with_capacity(pending.len());
-    for batch in pending.chunks(NAME_EMBED_BATCH) {
-        let texts: Vec<String> = batch.iter().map(|(_, _, n)| n.clone()).collect();
+    let mut texts: Vec<String> = pending.iter().map(|(_, _, n)| n.clone()).collect();
+    texts.sort();
+    texts.dedup();
+    let stored =
+        utopia_store::name_vectors::stored_for(&state.pool, kb_id, &texts, settings.embed_dim)
+            .await?;
+    let (copied, to_embed) = split_by_stored_vector(pending, &stored, |(_, _, name)| name);
+    let mut items: Vec<(Uuid, Uuid, Vec<f32>)> = copied
+        .into_iter()
+        .map(|((fact, entity, _), vector)| (fact, entity, vector))
+        .collect();
+    let mut distinct: Vec<&String> = to_embed.iter().map(|(_, _, name)| name).collect();
+    distinct.sort();
+    distinct.dedup();
+    let mut embedded: HashMap<&String, Vec<f32>> = HashMap::new();
+    for batch in distinct.chunks(NAME_EMBED_BATCH) {
+        let texts: Vec<String> = batch.iter().map(|name| (*name).clone()).collect();
         let _permit = crate::llm_util::acquire_embed(state, settings).await;
         let vectors = client.embed(&texts).await?;
         if vectors.len() != batch.len() {
@@ -1167,14 +1210,13 @@ async fn embed_pending_names(
                 batch.len()
             );
         }
-        items.extend(
-            batch
-                .iter()
-                .map(|(f, e, _)| (*f, *e))
-                .zip(vectors)
-                .map(|((f, e), v)| (f, e, v)),
-        );
+        embedded.extend(batch.iter().copied().zip(vectors));
     }
+    items.extend(
+        to_embed
+            .iter()
+            .map(|(fact, entity, name)| (*fact, *entity, embedded[name].clone())),
+    );
     utopia_store::name_vectors::set(&state.pool, kb_id, &items).await?;
     Ok(items.len())
 }

@@ -10,6 +10,8 @@
 //! cast both sides of `<=>` to the literal dimension, and put `vector_dims(...) = N` in the predicate; once the HNSW index is built it is used,
 //! and without it the exact path is taken, with the same results.
 
+use std::collections::HashMap;
+
 use pgvector::Vector;
 use sqlx::PgPool;
 use utopia_core::AppResult;
@@ -78,6 +80,45 @@ pub async fn pending(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// The vector the base already stores for each of these name texts, matched on the exact text, case kept (RC-071).
+/// Looks names up as `crate::names::named_ids` does, lowercase value first, then keeps the exact text and the wanted dimension.
+pub async fn stored_for(
+    pool: &PgPool,
+    kb_id: Uuid,
+    names: &[String],
+    dims: Option<i32>,
+) -> AppResult<HashMap<String, Vec<f32>>> {
+    if names.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let lowered: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    let rows: Vec<(String, Vector)> = sqlx::query_as(
+        "SELECT DISTINCT ON (f.text) f.text, v.embedding FROM (
+                SELECT nf.id, nf.predicate_id, nf.object_value->>'value' AS text FROM facts nf
+                 WHERE nf.kb_id = $1 AND nf.invalidated_at IS NULL
+                   AND nf.object_value IS NOT NULL
+                   AND lower(nf.object_value->>'value') = ANY($2)
+                OFFSET 0) f
+           JOIN relation_types nr ON nr.id = f.predicate_id
+           JOIN name_vectors v ON v.fact_id = f.id
+          WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $3
+            AND f.text = ANY($4)
+            AND ($5::int IS NULL OR vector_dims(v.embedding) = $5)
+          ORDER BY f.text",
+    )
+    .bind(kb_id)
+    .bind(lowered)
+    .bind(crate::names::KNOWN_AS)
+    .bind(names)
+    .bind(dims)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(text, embedding)| (text, embedding.into()))
+        .collect())
 }
 
 const DROP_FOR_SOURCE_SQL: &str = "DELETE FROM name_vectors v
