@@ -2050,12 +2050,15 @@ pub async fn decide_reviews(
     user_id: Uuid,
     rationale: Option<&str>,
 ) -> AppResult<Vec<ReviewBatchOutcome>> {
-    if action != "merge" && action != "keep" {
-        return Err(AppError::Validation("action must be merge or keep".into()));
-    }
+    let verdict = ReviewVerdict::from_action(action)?;
+    let decision = ReviewDecision {
+        verdict,
+        user_id,
+        rationale,
+    };
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
-        let error = decide_review(pool, kb_id, id, action, user_id, rationale)
+        let error = decide_review(pool, kb_id, id, &decision)
             .await
             .err()
             .map(|e| e.to_string());
@@ -2120,6 +2123,32 @@ pub async fn close_review_auto(
     Ok(res.rows_affected())
 }
 
+/// What a person ruled on a pair. A name can only accompany a merge: the merged entity is renamed to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Merge { name: Option<String> },
+    Keep,
+}
+
+impl ReviewVerdict {
+    /// The wire word (`merge` | `keep`) as a verdict; a merge from here carries no chosen name
+    pub fn from_action(action: &str) -> AppResult<Self> {
+        match action {
+            "merge" => Ok(Self::Merge { name: None }),
+            "keep" => Ok(Self::Keep),
+            _ => Err(AppError::Validation("action must be merge or keep".into())),
+        }
+    }
+}
+
+/// A person's ruling together with who made it and why
+#[derive(Debug, Clone)]
+pub struct ReviewDecision<'a> {
+    pub verdict: ReviewVerdict,
+    pub user_id: Uuid,
+    pub rationale: Option<&'a str>,
+}
+
 /// A person's decision. Merge direction: the side with higher degree (more facts) becomes the surviving target; on a tie, the one created earlier.
 /// `rationale`: the sentence a person writes when deciding (0026). **Leaving it empty is allowed** -- the question is "what makes you
 /// decide this way", not a mandatory form; but once written, it stays with this row and the ledger, so the next adjudicator and the agent
@@ -2128,11 +2157,10 @@ pub async fn decide_review(
     pool: &PgPool,
     kb_id: Uuid,
     review_id: Uuid,
-    action: &str,
-    user_id: Uuid,
-    rationale: Option<&str>,
+    decision: &ReviewDecision<'_>,
 ) -> AppResult<()> {
-    let rationale = rationale.map(str::trim).filter(|s| !s.is_empty());
+    let user_id = decision.user_id;
+    let rationale = decision.rationale.map(str::trim).filter(|s| !s.is_empty());
     let row: Option<ReviewRow> = sqlx::query_as(
         "SELECT id, left_id, right_id, score, reason, stage, created_at
          FROM resolution_reviews WHERE id = $1 AND kb_id = $2 AND status = 'pending'",
@@ -2150,15 +2178,41 @@ pub async fn decide_review(
         ));
     }
 
-    match action {
-        "merge" => {
+    match &decision.verdict {
+        ReviewVerdict::Merge { name } => {
             // Same-name chain (A-B merged, B-C still waiting): B has merged into A, so this pair is really A-C.
             // Follow merged_into to the living one and merge with that; if both sides arrive at the same one, all that is left is closing the review row
             let (l, r) = (
                 survivor(pool, kb_id, row.left_id).await?,
                 survivor(pool, kb_id, row.right_id).await?,
             );
-            if l != r {
+            let chosen = name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            if let Some(chosen) = chosen {
+                let is_side_name: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM facts f
+                         JOIN relation_types rt ON rt.id = f.predicate_id
+                         WHERE rt.kb_id = $1 AND rt.key = $2 AND rt.builtin
+                           AND f.invalidated_at IS NULL
+                           AND f.subject_id = ANY($3)
+                           AND lower(f.object_value->>'value') = lower($4))",
+                )
+                .bind(kb_id)
+                .bind(crate::names::KNOWN_AS)
+                .bind(vec![l, r])
+                .bind(chosen)
+                .fetch_one(pool)
+                .await?;
+                if !is_side_name {
+                    return Err(AppError::invalid(
+                        "review_name_unknown",
+                        "The name must be one of the two sides' names",
+                    ));
+                }
+            }
+            let survivor_id = if l == r {
+                l
+            } else {
                 let (target, source) = merge_direction(pool, l, r).await?;
                 // The merge log's reason also records this sentence: the column in Review › Merges reads it
                 merge_entities(
@@ -2170,6 +2224,10 @@ pub async fn decide_review(
                     rationale.unwrap_or("review decision"),
                 )
                 .await?;
+                target
+            };
+            if let Some(chosen) = chosen {
+                rename_survivor_to(pool, kb_id, survivor_id, chosen).await?;
             }
             sqlx::query(
                 "UPDATE resolution_reviews
@@ -2182,7 +2240,7 @@ pub async fn decide_review(
             .execute(pool)
             .await?;
         }
-        "keep" => {
+        ReviewVerdict::Keep => {
             sqlx::query(
                 "UPDATE resolution_reviews
                  SET status = 'kept', decided_at = now(), decided_by = $2, rationale = $3
@@ -2194,7 +2252,23 @@ pub async fn decide_review(
             .execute(pool)
             .await?;
         }
-        _ => return Err(AppError::Validation("action must be merge or keep".into())),
+    }
+    Ok(())
+}
+
+/// The name a person chose for the merged entity; an entity already called that is left alone
+async fn rename_survivor_to(
+    pool: &PgPool,
+    kb_id: Uuid,
+    survivor_id: Uuid,
+    name: &str,
+) -> AppResult<()> {
+    let (current,): (String,) = sqlx::query_as("SELECT canonical_name FROM entities WHERE id = $1")
+        .bind(survivor_id)
+        .fetch_one(pool)
+        .await?;
+    if current != name {
+        crate::graph::update_entity(pool, kb_id, survivor_id, None, Some(name)).await?;
     }
     Ok(())
 }

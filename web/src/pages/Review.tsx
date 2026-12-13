@@ -28,6 +28,7 @@ import {
   type ReviewSide,
   type ViolationResolution,
 } from "../api";
+import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { fmtTime, parseDateInput } from "../time";
 import { PendingFactRow, useCanDecide } from "./PendingFacts";
 import { ReviewOverview } from "./ReviewOverview";
@@ -103,6 +104,31 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
   const kbId = useKbId();
   const selected = names.find((name) => name.fact_id === selectedFactId);
   const example = selected?.example;
+  const [armed, setArmed] = useState(false);
+  const queryClient = useQueryClient();
+  const remove = useMutation({
+    mutationFn: (factId: string) => api.rejectFact(kbId, factId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
+      queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
+      toast.success(S.graph.nameRemoved);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const removal = selected && !selected.primary && (
+    <RemoveNameConfirm
+      armed={armed}
+      pending={remove.isPending}
+      armedClassName="mt-1 flex items-center gap-2 text-fine"
+      idleClassName="mt-1 text-fine"
+      onArm={() => setArmed(true)}
+      onCancel={() => setArmed(false)}
+      onConfirm={() => {
+        setArmed(false);
+        remove.mutate(selected.fact_id);
+      }}
+    />
+  );
   return (
     <div className="mb-2">
       <div className="flex flex-wrap items-center gap-1" aria-label={S.review.names}>
@@ -113,7 +139,10 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
             variant={name.fact_id === selectedFactId ? "primary" : "secondary"}
             aria-pressed={name.fact_id === selectedFactId}
             title={S.review.nameExampleHint}
-            onClick={() => toggle(name.fact_id)}
+            onClick={() => {
+              setArmed(false);
+              toggle(name.fact_id);
+            }}
           >
             {name.name}
           </Button>
@@ -122,6 +151,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       {selected && !example && (
         <p className="mt-1 text-fine text-ink-2">{S.review.nameNoExample}</p>
       )}
+      {!example && removal}
       {example && (
         <div className="mt-1 rounded-cell bg-surface px-2 py-2 text-small text-ink-2">
           <div className="whitespace-pre-wrap italic text-ink">{`“${example.quote}”`}</div>
@@ -134,6 +164,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
             <span className="truncate">{example.filename}</span>
             <ExternalLink size={11} className="shrink-0" />
           </Link>
+          {removal}
         </div>
       )}
     </div>
@@ -219,10 +250,12 @@ function DuplicateCard({
   picked: boolean;
   onPick: (picked: boolean) => void;
   /** The second argument is the sentence a person wrote (0026): what made you decide this. Optional */
-  onDecide: (action: "merge" | "keep", rationale?: string) => void;
+  onDecide: (action: "merge" | "keep", rationale?: string, name?: string) => void;
 }) {
   const reasonCode = item.reason?.split("|", 1)[0];
   const [why, setWhy] = useState("");
+  const namesDiffer =
+    item.left.name.toLowerCase() !== item.right.name.toLowerCase();
 
   return (
     <div className={cn("glass rounded-panel p-4", picked && "u-picked")}>
@@ -294,12 +327,26 @@ function DuplicateCard({
           disabled={busy || locked}
           onChange={(e) => setWhy(e.target.value)}
         />
-        <Button variant="primary" size="sm"
-          disabled={busy || locked}
-          onClick={() => onDecide("merge", why)}
-        >
-          {S.review.merge}
-        </Button>
+        {namesDiffer ? (
+          [item.left, item.right].map((side) => (
+            <Button
+              key={side.id}
+              variant="primary"
+              size="sm"
+              disabled={busy || locked}
+              onClick={() => onDecide("merge", why, side.name)}
+            >
+              {S.review.mergeAs(side.name)}
+            </Button>
+          ))
+        ) : (
+          <Button variant="primary" size="sm"
+            disabled={busy || locked}
+            onClick={() => onDecide("merge", why)}
+          >
+            {S.review.merge}
+          </Button>
+        )}
         <Button variant="secondary" size="sm"
           disabled={busy || locked}
           onClick={() => onDecide("keep", why)}
@@ -1511,11 +1558,13 @@ export function Review() {
       id,
       action,
       rationale,
+      name,
     }: {
       id: string;
       action: "merge" | "keep";
       rationale?: string;
-    }) => api.decideReview(kb!.id, id, action, rationale),
+      name?: string;
+    }) => api.decideReview(kb!.id, id, action, rationale, name),
     onSettled: invalidate,
   });
   // An answer from the agent (0025): goes through the human decision path, and becomes the precedent for the next round
@@ -2064,8 +2113,8 @@ export function Review() {
                         (decide.isPending && decide.variables?.id === item.id) ||
                         (batch.isPending && picked.has(item.id))
                       }
-                      onDecide={(action, rationale) =>
-                        decide.mutate({ id: item.id, action, rationale })
+                      onDecide={(action, rationale, name) =>
+                        decide.mutate({ id: item.id, action, rationale, name })
                       }
                     />
                   ))}

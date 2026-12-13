@@ -12,6 +12,7 @@
 
 use sqlx::PgPool;
 use utopia_core::models::{ReviewItem, ReviewSide};
+use utopia_store::resolution::{ReviewDecision, ReviewVerdict};
 use uuid::Uuid;
 
 struct Fixture {
@@ -21,6 +22,14 @@ struct Fixture {
     a: Uuid,
     b: Uuid,
     review: Uuid,
+}
+
+fn keep_decision(user_id: Uuid, rationale: Option<&str>) -> ReviewDecision<'_> {
+    ReviewDecision {
+        verdict: ReviewVerdict::Keep,
+        user_id,
+        rationale,
+    }
 }
 
 async fn seed(pool: &PgPool) -> anyhow::Result<Fixture> {
@@ -125,9 +134,10 @@ async fn a_decision_keeps_its_reason_and_the_precedent_carries_it() -> anyhow::R
         &pool,
         f.kb,
         f.review,
-        "keep",
-        f.user,
-        Some("  Acme Corp is the parent company; Acme is the product line  "),
+        &keep_decision(
+            f.user,
+            Some("  Acme Corp is the parent company; Acme is the product line  "),
+        ),
     )
     .await?;
     let stored: (String, Option<String>) =
@@ -208,8 +218,13 @@ async fn a_decision_keeps_its_reason_and_the_precedent_carries_it() -> anyhow::R
     .bind(f.b)
     .execute(&pool)
     .await?;
-    utopia_store::resolution::decide_review(&pool, f.kb, review2, "keep", f.user, Some("   "))
-        .await?;
+    utopia_store::resolution::decide_review(
+        &pool,
+        f.kb,
+        review2,
+        &keep_decision(f.user, Some("   ")),
+    )
+    .await?;
     let blank: Option<String> =
         sqlx::query_scalar("SELECT rationale FROM resolution_reviews WHERE id = $1")
             .bind(review2)

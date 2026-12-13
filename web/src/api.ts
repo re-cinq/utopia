@@ -2717,10 +2717,10 @@ export const api = {
       `/api/v1/kbs/${kbId}/review/pending/${pendingId}`,
       { method: "POST", body: JSON.stringify({ action }) },
     ),
-  decideReview: (kbId: string, reviewId: string, action: "merge" | "keep", rationale?: string) =>
+  decideReview: (kbId: string, reviewId: string, action: "merge" | "keep", rationale?: string, name?: string) =>
     request<{ ok: boolean }>(`/api/v1/kbs/${kbId}/review/${reviewId}`, {
       method: "POST",
-      body: JSON.stringify({ action, rationale: rationale || null }),
+      body: JSON.stringify({ action, rationale: rationale || null, name: name || null }),
     }),
   /** Take a position on one data-mapping convention (0011). Changing the status does not delete the row: rejection leaves a trace, and the next exploration round will not suggest it again */
   decideMapping: (
