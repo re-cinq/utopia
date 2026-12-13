@@ -21,6 +21,7 @@ pub mod exploration_runs;
 pub mod export;
 pub mod extraction_drops;
 pub mod governance;
+pub mod glossary;
 pub mod graph;
 pub mod implication_rules;
 pub mod jobs;
