@@ -2170,6 +2170,16 @@ pub async fn open_proposals(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<StoredP
     .await?)
 }
 
+/// How many open proposals the agent itself has put in front of people.
+pub async fn open_agent_proposals(pool: &PgPool, kb_id: Uuid) -> AppResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM ontology_proposals WHERE kb_id = $1 AND status = 'open' AND proposed_by = 'agent'",
+    )
+    .bind(kb_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// All ancestors of these classes (excluding themselves). Walks up `subClassOf`; multiple inheritance and diamonds are handled.
 ///
 /// Used to backfill the floor for candidates in chunk retrieval: vector retrieval favors leaf classes whose names literally appear in the text,
