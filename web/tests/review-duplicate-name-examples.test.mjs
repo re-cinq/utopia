@@ -209,6 +209,24 @@ test("Duplicate card hides primary title Laura's quote when the open title is cl
   assert.deepEqual(errors, []);
 });
 
+test("Duplicate card switches from primary title Laura's open quote to alias Laura app's quote when the alias is clicked", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, {
+    ...misheardTitle,
+    left: {
+      ...misheardTitle.left,
+      names: [
+        ...misheardTitle.left.names,
+        { fact_id: "f-laura-app", name: "Laura app", primary: false, example: lauraExample },
+      ],
+    },
+  });
+  await page.getByText(productExample.quote).waitFor();
+  await page.getByRole("button", { name: "Laura app", exact: true }).click();
+  await page.getByText(lauraExample.quote).waitFor();
+  await page.getByText(productExample.quote).waitFor({ state: "hidden" });
+  assert.deepEqual(errors, []);
+});
+
 test("Duplicate card posts merge with name Lore when Merge as Lore is clicked", { timeout: 45_000 }, async (t) => {
   const { page, errors, decisions } = await openReview(t, misheardName);
   await page.getByRole("button", { name: "Merge as Laura", exact: true }).waitFor();
