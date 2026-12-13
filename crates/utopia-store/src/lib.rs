@@ -20,6 +20,7 @@ pub mod execution_gate;
 pub mod exploration_runs;
 pub mod export;
 pub mod extraction_drops;
+pub mod glossary;
 pub mod governance;
 pub mod graph;
 pub mod implication_rules;

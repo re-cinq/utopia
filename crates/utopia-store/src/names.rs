@@ -12,6 +12,7 @@
 //! - Listing facts: `not_a_name` — in the entity panel, review cards, degree counts, and rules, a name does not count
 //!   as a "fact": it cannot pass as evidence, and it cannot inflate the count.
 
+use crate::glossary::is_misheard_alias;
 use crate::graph::{add_evidence, insert_value_fact, move_evidence, Validity};
 use crate::resolution::{fold_markdown_markers, normalize_name};
 use sqlx::PgPool;
@@ -80,6 +81,9 @@ pub async fn record(
     let name = normalize_name(name);
     let name = fold_markdown_markers(&name);
     if name.is_empty() {
+        return Ok(None);
+    }
+    if is_misheard_alias(pool, kb_id, entity_id, name).await? {
         return Ok(None);
     }
     let attr = ensure_known_as(pool, kb_id).await?;

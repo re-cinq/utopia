@@ -20,6 +20,7 @@ import {
   type RelationTypeView,
   type ConflictItem,
   type FactReviewItem,
+  type GlossaryTerm,
   type MergeLog,
   type NameExample,
   type PendingFactItem,
@@ -40,6 +41,7 @@ import {
   CARD_ACTIONS,
   Checkbox,
   Chip,
+  Field,
   GroupLabel,
   Input,
   LinkButton,
@@ -100,11 +102,20 @@ interface NameSelection {
   toggle: (factId: string) => void;
 }
 
+const sameName = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+
 function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] } & NameSelection) {
   const kbId = useKbId();
   const selected = names.find((name) => name.fact_id === selectedFactId);
   const example = selected?.example;
   const [armed, setArmed] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [note, setNote] = useState("");
+  const resetRemoval = () => {
+    setArmed(false);
+    setAsking(false);
+    setNote("");
+  };
   const queryClient = useQueryClient();
   const remove = useMutation({
     mutationFn: (factId: string) => api.rejectFact(kbId, factId),
@@ -115,19 +126,93 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
     },
     onError: (err: Error) => toast.error(err.message),
   });
+  const glossary = useQuery({ queryKey: ["glossary", kbId], queryFn: () => api.glossary(kbId) });
+  const primaryName = names.find((name) => name.primary)?.name;
+  const glossaryEntry = glossary.data?.find(
+    (entry) => primaryName !== undefined && sameName(entry.term, primaryName),
+  );
+  const removeAsMishearing = useMutation({
+    mutationFn: async ({
+      entry,
+      factId,
+      alias,
+    }: {
+      entry: Omit<GlossaryTerm, "id">;
+      factId: string;
+      alias: string;
+    }) => {
+      const known = entry.heard_as.some((heard) => sameName(heard, alias));
+      await api.saveGlossaryTerm(kbId, {
+        term: entry.term,
+        note: entry.note,
+        heard_as: known ? entry.heard_as : [...entry.heard_as, alias],
+      });
+      await api.rejectFact(kbId, factId);
+    },
+    onSuccess: () => {
+      resetRemoval();
+      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
+      queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
+      queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
+      toast.success(S.graph.nameRemoved);
+    },
+    onError: (err: Error) => toast.error(err.message),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["glossary", kbId] }),
+  });
+  const removalPending = remove.isPending || removeAsMishearing.isPending;
   const removal = selected && !selected.primary && (
-    <RemoveNameConfirm
-      armed={armed}
-      pending={remove.isPending}
-      armedClassName="mt-1 flex items-center gap-2 text-fine"
-      idleClassName="mt-1 text-fine"
-      onArm={() => setArmed(true)}
-      onCancel={() => setArmed(false)}
-      onConfirm={() => {
-        setArmed(false);
-        remove.mutate(selected.fact_id);
-      }}
-    />
+    <>
+      <RemoveNameConfirm
+        armed={armed}
+        pending={removalPending}
+        extra={
+          primaryName && glossary.isSuccess && (
+            <LinkButton
+              className="text-danger"
+              disabled={removalPending}
+              onClick={() => {
+                setArmed(false);
+                if (glossaryEntry) {
+                  removeAsMishearing.mutate({ entry: glossaryEntry, factId: selected.fact_id, alias: selected.name });
+                  return;
+                }
+                setAsking(true);
+              }}
+            >
+              {S.review.removeAsMishearing(primaryName)}
+            </LinkButton>
+          )
+        }
+        armedClassName="mt-1 flex items-center gap-2 text-fine"
+        idleClassName="mt-1 text-fine"
+        onArm={() => setArmed(true)}
+        onCancel={resetRemoval}
+        onConfirm={() => {
+          setArmed(false);
+          remove.mutate(selected.fact_id);
+        }}
+      />
+      {asking && primaryName && (
+        <div className="mt-1 flex items-end gap-2 text-fine">
+          <Field label={S.review.mishearingNote(primaryName)} htmlFor="mishearing-note">
+            <Input id="mishearing-note" size="sm" value={note} onChange={(e) => setNote(e.target.value)} />
+          </Field>
+          <Button
+            size="sm"
+            disabled={!note.trim() || removalPending}
+            onClick={() =>
+              removeAsMishearing.mutate({
+                entry: { term: primaryName, note: note.trim(), heard_as: [] },
+                factId: selected.fact_id,
+                alias: selected.name,
+              })
+            }
+          >
+            {S.review.saveAsMishearing}
+          </Button>
+        </div>
+      )}
+    </>
   );
   return (
     <div className="mb-2">
@@ -140,7 +225,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
             aria-pressed={name.fact_id === selectedFactId}
             title={S.review.nameExampleHint}
             onClick={() => {
-              setArmed(false);
+              resetRemoval();
               toggle(name.fact_id);
             }}
           >

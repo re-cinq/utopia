@@ -91,7 +91,11 @@ const duplicate = {
   ]),
 };
 
-async function openReview(t, item) {
+const loreGlossaryTerm = {
+  id: "g-1", term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Lord"],
+};
+
+async function openReview(t, item, { glossary = [loreGlossaryTerm], glossaryStatus = 200 } = {}) {
   const server = await createServer({
     root, configFile: false, plugins: [fixture],
     resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
@@ -107,6 +111,7 @@ async function openReview(t, item) {
   const errors = [];
   const decisions = [];
   const rejections = [];
+  const glossaryPuts = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/**", async (route) => {
     const { pathname } = new URL(route.request().url());
@@ -125,6 +130,14 @@ async function openReview(t, item) {
       rejections.push(pathname);
       return route.fulfill({ json: { ok: true } });
     }
+    if (pathname === "/api/v1/kbs/one/glossary") {
+      if (route.request().method() === "PUT") {
+        glossaryPuts.push(route.request().postDataJSON());
+        return route.fulfill({ json: { id: "g-1", ...route.request().postDataJSON() } });
+      }
+      if (glossaryStatus !== 200) return route.fulfill({ status: glossaryStatus, json: { error: "glossary unavailable" } });
+      return route.fulfill({ json: glossary });
+    }
     if (pathname === "/api/v1/kbs/one/review") {
       return route.fulfill({ json: { counts, queue: "duplicates", items: [item] } });
     }
@@ -132,7 +145,7 @@ async function openReview(t, item) {
   });
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
-  return { page, errors, decisions, rejections };
+  return { page, errors, decisions, rejections, glossaryPuts };
 }
 
 const productExample = {
@@ -190,7 +203,7 @@ test("Duplicate card posts merge with name Lore when Merge as Lore is clicked", 
   const { page, errors, decisions } = await openReview(t, misheardName);
   await page.getByRole("button", { name: "Merge as Laura", exact: true }).waitFor();
   await Promise.all([
-    page.waitForRequest((request) => request.method() === "POST"),
+    page.waitForResponse((response) => response.request().method() === "POST"),
     page.getByRole("button", { name: "Merge as Lore", exact: true }).click(),
   ]);
   assert.deepEqual(decisions, [
@@ -208,9 +221,55 @@ test("Duplicate card rejects fact f-law once when name law is removed and confir
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   assert.deepEqual(rejections, []);
   await Promise.all([
-    page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/reject")),
+    page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/reject")),
     page.getByRole("button", { name: "Remove", exact: true }).click(),
   ]);
   assert.deepEqual(rejections, ["/api/v1/kbs/one/facts/f-law/reject"]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card rejects f-laura and saves Lore's glossary entry with heard_as Lord and Laura when Laura is removed as a mishearing", { timeout: 45_000 }, async (t) => {
+  const { page, errors, rejections, glossaryPuts } = await openReview(t, duplicate);
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/reject")),
+    page.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith("/glossary")),
+    page.getByRole("button", { name: "Remove and add as a mishearing of Lore", exact: true }).click(),
+  ]);
+  assert.deepEqual(rejections, ["/api/v1/kbs/one/facts/f-laura/reject"]);
+  assert.deepEqual(glossaryPuts, [
+    { term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Lord", "Laura"] },
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card saves Lore's glossary entry with heard_as Laura then rejects f-laura when Laura is removed as a mishearing with an empty glossary", { timeout: 45_000 }, async (t) => {
+  const { page, errors, rejections, glossaryPuts } = await openReview(t, duplicate, { glossary: [] });
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await page.getByRole("button", { name: "Remove and add as a mishearing of Lore", exact: true }).click();
+  const note = page.getByRole("textbox", { name: "What Lore is" });
+  await note.fill("re-cinq's software factory platform");
+  assert.deepEqual(rejections, []);
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/reject")),
+    page.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith("/glossary")),
+    page.getByRole("button", { name: "Save as mishearing", exact: true }).click(),
+  ]);
+  assert.deepEqual(glossaryPuts, [
+    { term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Laura"] },
+  ]);
+  assert.deepEqual(rejections, ["/api/v1/kbs/one/facts/f-laura/reject"]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card offers no mishearing removal and sends no glossary PUT when Laura is removed while the glossary fails with 500", { timeout: 45_000 }, async (t) => {
+  const { page, errors, glossaryPuts } = await openReview(t, duplicate, { glossaryStatus: 500 });
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await page.getByText("Remove this name?").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Remove and add as a mishearing of Lore", exact: true }).count(), 0);
+  assert.deepEqual(glossaryPuts, []);
   assert.deepEqual(errors, []);
 });

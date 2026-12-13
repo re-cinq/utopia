@@ -2137,6 +2137,9 @@ export const en = {
     names: "Names it is known by",
     nameNoExample: "No source sentence for this name",
     nameExampleHint: "Select a name to see the sentence it was read from",
+    removeAsMishearing: (primary: string) => `Remove and add as a mishearing of ${primary}`,
+    mishearingNote: (primary: string) => `What ${primary} is`,
+    saveAsMishearing: "Save as mishearing",
     title: "Review",
     hint: "Duplicates & low-confidence facts",
     tabHistory: "History",
@@ -2521,6 +2524,15 @@ export const en = {
     title: "Knowledge base settings",
     general: "General",
     members: "Members",
+    glossary: "Glossary",
+    glossaryHint:
+      "Names and terms this base should get right, and how they tend to be misheard in transcripts.",
+    glossaryTerm: "Term",
+    glossaryNote: "What it is",
+    glossaryHeardAs: "Heard as",
+    glossaryHeardAsHint: "Separate the variants with commas.",
+    glossarySave: "Save",
+    glossaryRemove: (term: string) => `Remove ${term}`,
     materialize: "Materialize inferences",
     materializeNote:
       "Write facts the ontology entails into the ledger — transitive chains and symmetric pairs. " +

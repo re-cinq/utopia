@@ -10,6 +10,7 @@ pub(crate) mod documents_routes;
 mod edge_sets_routes;
 mod events_routes;
 mod export_routes;
+mod glossary_routes;
 mod google_drive_routes;
 mod graph_routes;
 mod jobs_routes;
@@ -569,6 +570,14 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/kbs/{id}/sources/{source_id}/rotate-token",
             post(sources_routes::rotate_token),
         )
+        .route(
+            "/kbs/{id}/glossary",
+            get(glossary_routes::list).put(glossary_routes::save),
+        )
+        .route(
+            "/kbs/{id}/glossary/{term_id}",
+            axum::routing::delete(glossary_routes::remove),
+        )
         .route("/kbs/{id}/review", get(review_routes::list))
         .route("/kbs/{id}/review/history", get(review_routes::history))
         .route("/kbs/{id}/review/summary", get(review_routes::summary))
@@ -734,6 +743,9 @@ mod token_ontology_tests;
 
 #[cfg(test)]
 mod token_export_tests;
+
+#[cfg(test)]
+mod glossary_routes_tests;
 
 #[cfg(test)]
 mod search_routes_tests;

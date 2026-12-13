@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { S } from "../i18n";
 import { LinkButton } from "../ui";
 
@@ -6,6 +7,8 @@ export function RemoveNameConfirm({
   pending,
   armedClassName,
   idleClassName,
+  ariaLabel,
+  extra,
   onArm,
   onCancel,
   onConfirm,
@@ -14,13 +17,20 @@ export function RemoveNameConfirm({
   pending: boolean;
   armedClassName?: string;
   idleClassName?: string;
+  ariaLabel?: string;
+  extra?: ReactNode;
   onArm: () => void;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
   if (!armed) {
     return (
-      <LinkButton className={idleClassName} disabled={pending} onClick={onArm}>
+      <LinkButton
+        className={idleClassName}
+        aria-label={ariaLabel}
+        disabled={pending}
+        onClick={onArm}
+      >
         {S.graph.removeName}
       </LinkButton>
     );
@@ -32,6 +42,7 @@ export function RemoveNameConfirm({
       <LinkButton className="text-danger" disabled={pending} onClick={onConfirm}>
         {S.graph.removeNameGo}
       </LinkButton>
+      {extra}
     </span>
   );
 }

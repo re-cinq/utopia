@@ -2,11 +2,12 @@
    (extraction settings, retention policy, library-level tokens...). Access control is enforced by the API (library admin to start).
    Rendering the sections mutually exclusive also fixes the stacking bug where dropdown popovers were covered by later glass cards (backdrop-filter forms its own stacking
    context). */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate } from "@tanstack/react-router";
 import {
   History as HistoryIcon,
+  BookText,
   Download,
   Lock,
   Plus,
@@ -16,6 +17,7 @@ import {
   Users,
 } from "lucide-react";
 import { api, type AuditEvent } from "../api";
+import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { LANG_NAMES, S } from "../i18n";
 import { toast } from "../toast";
 import {
@@ -65,7 +67,7 @@ function rolesFor(isOpen: boolean) {
   return isOpen ? KB_ROLES.filter((r) => r.value !== "viewer") : KB_ROLES;
 }
 
-type Section = "general" | "members" | "activity" | "danger";
+type Section = "general" | "members" | "glossary" | "activity" | "danger";
 
 /** Saving one settings card: **send only its own fields**. PATCH is already a partial update; sending the whole form
     along would let a rename overwrite someone else's just-changed toggle. Each of the four cards has its own
@@ -207,6 +209,7 @@ export function KbSettings() {
   }[] = [
     { key: "general", label: S.kbset.general, Icon: Settings2 },
     { key: "members", label: S.kbset.members, Icon: Users },
+    { key: "glossary", label: S.kbset.glossary, Icon: BookText },
     { key: "activity", label: S.kbset.activity, Icon: HistoryIcon },
     // The default library cannot be deleted, so the danger section does not appear at all. The entry only tints the icon with the warning color; the text matches
     // the other sections: this one just leads to the danger zone, and only the button that actually deletes the library uses the danger color
@@ -477,6 +480,8 @@ export function KbSettings() {
             <KbMembers kbId={kbId} isOpen={kb.data.visibility === "open"} />
           )}
 
+          {section === "glossary" && <KbGlossary kbId={kbId} />}
+
           {section === "activity" && <KbActivity kbId={kbId} />}
 
           {section === "danger" && (
@@ -678,6 +683,107 @@ export function KbActivity({ kbId }: { kbId: string }) {
           <Pager total={result.total} pageSize={AUDIT_PAGE} page={page} onPage={setPage} />
         )}
       </SettingsCard>
+    </div>
+  );
+}
+
+function KbGlossary({ kbId }: { kbId: string }) {
+  const queryClient = useQueryClient();
+  const terms = useQuery({
+    queryKey: ["glossary", kbId],
+    queryFn: () => api.glossary(kbId),
+  });
+  const [term, setTerm] = useState("");
+  const [note, setNote] = useState("");
+  const [heardAs, setHeardAs] = useState("");
+
+  const saving = useRef(false);
+  const save = useMutation({
+    mutationFn: () =>
+      api.saveGlossaryTerm(kbId, {
+        term,
+        note,
+        heard_as: heardAs
+          .split(",")
+          .map((alias) => alias.trim())
+          .filter(Boolean),
+      }),
+    onMutate: () => { saving.current = true; },
+    onSettled: () => { saving.current = false; },
+    onSuccess: () => {
+      setTerm("");
+      setNote("");
+      setHeardAs("");
+      queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
+    },
+  });
+  const [armedId, setArmedId] = useState<string | null>(null);
+  const remove = useMutation({
+    mutationFn: (id: string) => api.deleteGlossaryTerm(kbId, id),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["glossary", kbId] }),
+  });
+  const failure = save.error ?? remove.error;
+
+  return (
+    <div className="space-y-3">
+      <p className="text-body text-ink-2">{S.kbset.glossaryHint}</p>
+      <div className="glass rounded-panel px-6 py-4">
+        <Field label={S.kbset.glossaryTerm}>
+          <Input value={term} onChange={(e) => setTerm(e.target.value)} />
+        </Field>
+        <Field label={S.kbset.glossaryNote}>
+          <Input value={note} onChange={(e) => setNote(e.target.value)} />
+        </Field>
+        <Field label={S.kbset.glossaryHeardAs} hint={S.kbset.glossaryHeardAsHint}>
+          <Input value={heardAs} onChange={(e) => setHeardAs(e.target.value)} />
+        </Field>
+        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => { if (!saving.current) { remove.reset(); save.mutate(); } }}>
+          {S.kbset.glossarySave}
+        </Button>
+        {failure && (
+          <div role="alert" className="text-small text-danger">
+            {failure.message}
+          </div>
+        )}
+      </div>
+      {terms.isError && (
+        <div role="alert" className="text-small text-danger">
+          {terms.error.message}
+        </div>
+      )}
+      {terms.isPending && (
+        <p role="status" className="text-small text-ink-2">{S.nav.loading}</p>
+      )}
+      <div className="glass overflow-hidden rounded-panel">
+        <Table>
+          <TBody>
+            {(terms.data ?? []).map((entry) => (
+              <Tr key={entry.id}>
+                <Td>
+                  <div className="truncate text-body text-ink">{entry.term}</div>
+                  <div className="truncate text-small text-ink-2">{entry.note}</div>
+                </Td>
+                <Td>{entry.heard_as.join(", ")}</Td>
+                <Td>
+                  <RemoveNameConfirm
+                    armed={armedId === entry.id}
+                    pending={remove.isPending}
+                    ariaLabel={S.kbset.glossaryRemove(entry.term)}
+                    onArm={() => setArmedId(entry.id)}
+                    onCancel={() => setArmedId(null)}
+                    onConfirm={() => {
+                      setArmedId(null);
+                      save.reset();
+                      remove.mutate(entry.id);
+                    }}
+                  />
+                </Td>
+              </Tr>
+            ))}
+          </TBody>
+        </Table>
+      </div>
     </div>
   );
 }

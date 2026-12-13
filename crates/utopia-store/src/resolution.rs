@@ -460,6 +460,7 @@ async fn propose_by_name_vector(
         None => None,
     };
     let disjoint = declared_disjoint_from(pool, kb_id, type_id).await?;
+    let misheard = crate::glossary::misheard_partners(pool, kb_id, raw_name.trim()).await?;
     let mut seen: HashSet<Uuid> = r.reviews.iter().map(|v| v.other_id).collect();
     seen.insert(r.entity_id);
     seen.extend(exclude.iter().copied());
@@ -469,6 +470,9 @@ async fn propose_by_name_vector(
             break; // descending order: the rest are farther
         }
         if near.name.to_lowercase() == mention_name || !seen.insert(near.entity_id) {
+            continue;
+        }
+        if misheard.contains(&near.name.trim().to_lowercase()) {
             continue;
         }
         // Name vectors that differ by only one digit almost coincide, yet are almost never the same (see `numbers_differ`)

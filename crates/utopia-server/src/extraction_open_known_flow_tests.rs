@@ -636,3 +636,38 @@ async fn the_rerun_seed_follows_a_merge_to_the_survivor() -> anyhow::Result<()> 
     f.cleanup().await?;
     run
 }
+
+/// The whole user message is searched with `contains`: the full prompt is long, and only the glossary line matters here
+#[tokio::test]
+async fn a_chunk_naming_laura_carries_the_lore_glossary_line_in_its_prompt() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(replies(), true, None).await? else {
+        return Ok(());
+    };
+    let run = async {
+        sqlx::query("UPDATE chunks SET text = 'Laura approved the release.' WHERE document_id=$1")
+            .bind(f.doc)
+            .execute(&f.pool)
+            .await?;
+        utopia_store::glossary::save(
+            &f.pool,
+            f.kb,
+            &utopia_extract::GlossaryEntry {
+                term: "Lore".into(),
+                note: "re-cinq's software factory platform".into(),
+                heard_as: vec!["Laura".into(), "Lord".into(), "law".into()],
+            },
+        )
+        .await?;
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let requests = f.model.requests.lock().unwrap();
+        let prompt = requests[0]["messages"][1]["content"].as_str().unwrap_or("");
+        anyhow::ensure!(
+            prompt.contains("- Lore (re-cinq's software factory platform) [Laura, Lord, law]"),
+            "the glossary line is missing: {prompt}"
+        );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

@@ -44,6 +44,7 @@
 //!   the test has to see what the first probe looks like, and in one process with other tests it may already be remembered.
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.
+mod a_base_keeps_a_glossary;
 mod a_batch_decides_like_a_person;
 mod a_batch_gathers_its_neighbours_in_order;
 mod a_bound_statement_becomes_a_typed_fact;
@@ -85,6 +86,8 @@ mod a_merge_keeps_distinct_statements;
 mod a_merge_keeps_the_name_a_person_chose;
 mod a_merge_rewinds_with_the_second_clock;
 mod a_merged_target_stays_out_of_the_export;
+mod a_misheard_name_pair_is_no_duplicate_candidate;
+mod a_misheard_word_is_never_an_alias;
 mod a_moment_marks_its_state;
 mod a_name_created_twice_at_once_is_one_entity;
 mod a_name_is_a_fact;
