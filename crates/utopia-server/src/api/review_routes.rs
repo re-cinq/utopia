@@ -5,6 +5,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use utopia_core::models::Role;
+use utopia_store::resolution::{ReviewDecision, ReviewVerdict};
 use uuid::Uuid;
 
 use super::graph_routes::require_kb;
@@ -300,15 +301,12 @@ pub async fn decide(
     .await
     .ok()
     .flatten();
-    utopia_store::resolution::decide_review(
-        &state.pool,
-        kb_id,
-        review_id,
-        &body.action,
-        user.id,
-        body.rationale.as_deref(),
-    )
-    .await?;
+    let decision = ReviewDecision {
+        verdict: ReviewVerdict::from_action(&body.action)?,
+        user_id: user.id,
+        rationale: body.rationale.as_deref(),
+    };
+    utopia_store::resolution::decide_review(&state.pool, kb_id, review_id, &decision).await?;
     if let Some((l, r, score)) = snap {
         // The reason also goes into the ledger: precedents are read from here, not from resolution_reviews
         let _ = utopia_store::audit::record(
@@ -364,15 +362,13 @@ pub async fn agent_answer(
     );
     match (d.status.as_str(), body.action.as_str()) {
         ("proposed", act @ ("merge" | "keep")) => {
-            utopia_store::resolution::decide_review(
-                &state.pool,
-                kb_id,
-                d.target_id,
-                act,
-                user.id,
-                body.rationale.as_deref(),
-            )
-            .await?;
+            let decision = ReviewDecision {
+                verdict: ReviewVerdict::from_action(act)?,
+                user_id: user.id,
+                rationale: body.rationale.as_deref(),
+            };
+            utopia_store::resolution::decide_review(&state.pool, kb_id, d.target_id, &decision)
+                .await?;
             let status = if act == d.action {
                 "accepted"
             } else {

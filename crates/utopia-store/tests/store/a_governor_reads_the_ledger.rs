@@ -17,6 +17,7 @@
 use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use utopia_store::governance::{self, Gate, NewDecision};
+use utopia_store::resolution::{ReviewDecision, ReviewVerdict};
 use uuid::Uuid;
 
 struct Seed {
@@ -211,6 +212,14 @@ async fn teardown(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn keep_decision<'a>(user_id: Uuid) -> ReviewDecision<'a> {
+    ReviewDecision {
+        verdict: ReviewVerdict::Keep,
+        user_id,
+        rationale: None,
+    }
+}
+
 async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     // First in, first out
     let q = governance::queue(pool, s.kb, 10).await?;
@@ -395,7 +404,7 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     );
 
     // A person decided Zhang Wei 1 vs 2: the suggestion for Zhang Wei 2 vs 3 in the same cluster is invalidated and returns to the queue; Apple's is unaffected
-    utopia_store::resolution::decide_review(pool, s.kb, s.zw12, "keep", s.user, None).await?;
+    utopia_store::resolution::decide_review(pool, s.kb, s.zw12, &keep_decision(s.user)).await?;
     // A pair of entities decided by a person: no left or right; other pairs have none
     let zw = by_id(s.zw12);
     assert_eq!(
@@ -563,7 +572,7 @@ async fn run(pool: &PgPool, s: &Seed) -> anyhow::Result<()> {
     governance::lock(pool, s.kb, &[mercury.id]).await?;
     assert!(governance::locked_by_agent(pool, s.kb, mercury.id).await?);
     assert!(
-        utopia_store::resolution::decide_review(pool, s.kb, mercury.id, "keep", s.user, None)
+        utopia_store::resolution::decide_review(pool, s.kb, mercury.id, &keep_decision(s.user))
             .await
             .is_err(),
         "agent 正在裁的对，人裁不了"
