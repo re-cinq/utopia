@@ -83,6 +83,7 @@ export function DangerConfirm({
   confirmLabel,
   cancelLabel,
   busy,
+  error,
   onConfirm,
   onCancel,
   children,
@@ -94,6 +95,8 @@ export function DangerConfirm({
   confirmLabel: string;
   cancelLabel: string;
   busy?: boolean;
+  /** Failure of the confirmed operation, shown where the user is looking */
+  error?: string | null;
   onConfirm: () => void;
   onCancel: () => void;
   /** Supplementary control under the unlock box (the reason box in the merge dialog); absent by default */
@@ -137,6 +140,11 @@ export function DangerConfirm({
         />
       )}
       {children}
+      {error && (
+        <p role="alert" className="mt-3 text-small text-danger">
+          {error}
+        </p>
+      )}
     </Dialog>
   );
 }

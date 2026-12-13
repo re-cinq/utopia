@@ -174,7 +174,6 @@ export function KbSettings() {
       queryClient.invalidateQueries({ queryKey: ["kbs"] });
       navigate({ to: "/kb/$kbId/library", params: { kbId } });
     },
-    onError: (e) => setError((e as Error).message),
   });
 
   if (!kbId || kb.isPending) return <Loading>{S.nav.loading}</Loading>;
@@ -516,6 +515,7 @@ export function KbSettings() {
               confirmLabel={S.kbset.deleteBtn}
               cancelLabel={S.library.cancel}
               busy={removeKb.isPending}
+              error={removeKb.error?.message}
               onConfirm={() => removeKb.mutate()}
               onCancel={() => setConfirmingDelete(false)}
             />

@@ -105,6 +105,7 @@ export function Mappings() {
         offset: page * PAGE,
       }),
     enabled: !!kb,
+    placeholderData: (previous) => previous,
   });
 
   const refresh = () =>

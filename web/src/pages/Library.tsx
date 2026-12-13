@@ -1287,6 +1287,10 @@ function RunsPanel({ kbId, sourceId }: { kbId: string; sourceId: string }) {
     <div className="glass rounded-panel">
       {runs.isLoading ? (
         <div className="py-20 text-center text-body text-ink-2">{S.nav.loading}</div>
+      ) : runs.error ? (
+        <div role="alert" className="py-20 text-center text-small text-danger">
+          {runs.error.message}
+        </div>
       ) : list.length === 0 ? (
         <div className="py-20 text-center text-body text-ink-2">{S.library.noRuns}</div>
       ) : (

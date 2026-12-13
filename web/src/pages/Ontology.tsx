@@ -2763,6 +2763,10 @@ function ImportHistory({ kbId }: { kbId: string }) {
           the true case of never having imported, so the reader cannot tell which one they are seeing */}
       {history.isLoading ? (
         <p className="text-small text-ink-2">{S.nav.loading}</p>
+      ) : history.error ? (
+        <p role="alert" className="text-small text-danger">
+          {history.error.message}
+        </p>
       ) : !rows.length ? (
         <p className="text-small text-ink-2">{S.ontology.importNoHistory}</p>
       ) : (
