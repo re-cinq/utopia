@@ -1127,7 +1127,7 @@ export function EmptyState({
 
 /* ---------- Loading / Skeleton / Spinner / ErrorText ---------- */
 export function Loading({ children }: { children: ReactNode }) {
-  return <div className="p-8 text-body text-ink-2">{children}</div>;
+  return <div role="status" className="p-8 text-body text-ink-2">{children}</div>;
 }
 
 /** A skeleton bar. **Use it for things whose shape is known**: a title row, a color dot, a column of tree.

@@ -8,7 +8,7 @@
  *
  *  Styling follows the five rules in web/DESIGN.md: five font-size tiers, six spacing tiers, colours only via tokens, and controls and states
  *  always come from ui/. */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Play, Plus, Search, Trash2 } from "lucide-react";
 import {
@@ -436,9 +436,12 @@ export function RulesPanel({
     onError,
   });
 
+  const toggling = useRef(false);
   const toggle = useMutation({
     mutationFn: (r: BusinessRule) =>
       api.updateRule(kbId, r.id, { enabled: !r.enabled }),
+    onMutate: () => { toggling.current = true; },
+    onSettled: () => { toggling.current = false; },
     onSuccess: invalidate,
     onError,
   });
@@ -604,7 +607,8 @@ export function RulesPanel({
                     <Button
                       size="sm"
                       variant={r.enabled ? "secondary" : "ghost"}
-                      onClick={() => toggle.mutate(r)}
+                      disabled={toggle.isPending && toggle.variables?.id === r.id}
+                      onClick={() => { if (!toggling.current) toggle.mutate(r); }}
                       aria-pressed={r.enabled}
                     >
                       {r.enabled ? S.ontology.ruleEnabled : S.ontology.ruleDisabled}

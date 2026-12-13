@@ -1633,6 +1633,7 @@ export function Review() {
     queryKey: ["reviewHistory", kb?.id, page],
     queryFn: () => api.reviewHistory(kb!.id, page),
     enabled: !!kb && sel === "decisions",
+    placeholderData: (previous) => previous,
   });
 
   // Overview: pulled only when it is landed on; after every decision it is invalidated along with it. It counts exactly these things
@@ -2538,6 +2539,8 @@ export function Review() {
               {active === "decisions" &&
                 (history.isPending ? (
                   <p className="text-body text-ink-2">{S.nav.loading}</p>
+                ) : history.isError ? (
+                  <div role="alert" className="text-small text-danger">{(history.error as Error).message}</div>
                 ) : (history.data?.total ?? 0) === 0 ? (
                   <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
                     {S.review.decisionsEmpty}

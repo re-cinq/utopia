@@ -266,7 +266,7 @@ export function Ontology() {
   };
 
   if (!kb) return <Loading>{S.nav.loading}</Loading>;
-  if (data.isError) return <Loading>{(data.error as Error).message}</Loading>;
+  if (data.isError) return <div role="alert" className="p-8 text-body text-danger">{(data.error as Error).message}</div>;
 
   /* Even when the ontology has not arrived yet, **still build this page**.
      Previously a single `data.isPending` check swapped the whole page for one line of "Loading": a library with over nine hundred classes
