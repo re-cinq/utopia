@@ -83,7 +83,7 @@ pub async fn record(
     if name.is_empty() {
         return Ok(None);
     }
-    if is_misheard_alias(pool, kb_id, entity_id, &name).await? {
+    if is_misheard_alias(pool, kb_id, entity_id, name).await? {
         return Ok(None);
     }
     let attr = ensure_known_as(pool, kb_id).await?;
