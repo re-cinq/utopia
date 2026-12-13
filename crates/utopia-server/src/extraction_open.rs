@@ -1195,8 +1195,12 @@ async fn embed_pending_names(
         .into_iter()
         .map(|((fact, entity, _), vector)| (fact, entity, vector))
         .collect();
-    for batch in to_embed.chunks(NAME_EMBED_BATCH) {
-        let texts: Vec<String> = batch.iter().map(|(_, _, n)| n.clone()).collect();
+    let mut distinct: Vec<&String> = to_embed.iter().map(|(_, _, name)| name).collect();
+    distinct.sort();
+    distinct.dedup();
+    let mut embedded: HashMap<&String, Vec<f32>> = HashMap::new();
+    for batch in distinct.chunks(NAME_EMBED_BATCH) {
+        let texts: Vec<String> = batch.iter().map(|name| (*name).clone()).collect();
         let _permit = crate::llm_util::acquire_embed(state, settings).await;
         let vectors = client.embed(&texts).await?;
         if vectors.len() != batch.len() {
@@ -1206,14 +1210,13 @@ async fn embed_pending_names(
                 batch.len()
             );
         }
-        items.extend(
-            batch
-                .iter()
-                .map(|(f, e, _)| (*f, *e))
-                .zip(vectors)
-                .map(|((f, e), v)| (f, e, v)),
-        );
+        embedded.extend(batch.iter().copied().zip(vectors));
     }
+    items.extend(
+        to_embed
+            .iter()
+            .map(|(fact, entity, name)| (*fact, *entity, embedded[name].clone())),
+    );
     utopia_store::name_vectors::set(&state.pool, kb_id, &items).await?;
     Ok(items.len())
 }

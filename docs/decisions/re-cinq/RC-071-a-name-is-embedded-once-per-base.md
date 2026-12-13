@@ -42,3 +42,5 @@ Nothing changes for an identity name (it gets no vector, 0071) or for a base wit
 - `a_stored_vector_is_found_by_its_exact_name_text` (1).
 - `a_chunk_embeds_only_the_names_without_a_stored_vector` (2).
 - `the_embed_names_task_copies_a_stored_vector_to_a_pending_name_with_the_same_text` (3).
+- `the_embed_names_task_embeds_a_new_name_text_once_for_all_its_pending_facts` (3: several pending facts of one new text
+  are embedded in one call).

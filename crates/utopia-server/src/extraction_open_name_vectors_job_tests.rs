@@ -319,3 +319,60 @@ async fn the_embed_names_task_copies_a_stored_vector_to_a_pending_name_with_the_
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_embed_names_task_embeds_a_new_name_text_once_for_all_its_pending_facts(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = sqlx::PgPool::connect(&url).await?;
+    utopia_store::db::migrate(&pool).await?;
+    let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::raw_sql(&format!(
+        "INSERT INTO organizations(id,name) VALUES ('{org}','shared-new-text');
+         INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','shared-new-text');
+         INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','shared-new-text');
+         INSERT INTO entities(id,kb_id,canonical_name) VALUES
+           ('{first}','{kb}','Billing export'),('{second}','{kb}','Billing export');"
+    ))
+    .execute(&pool)
+    .await?;
+    let first_fact = record_name(&pool, kb, first, "Billing export").await?;
+    let second_fact = record_name(&pool, kb, second, "Billing export").await?;
+
+    let (base, received, server) = recording_embeddings_endpoint().await?;
+    let (state, settings, client, _dir) = embedding_state(&pool, ws, &base).await?;
+
+    embed_pending_names(&state, &settings, &client, kb).await?;
+
+    let stored_vector = |fact: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT embedding::text FROM name_vectors WHERE fact_id = $1",
+            )
+            .bind(fact)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    let first_vector = stored_vector(first_fact).await?;
+    let second_vector = stored_vector(second_fact).await?;
+    server.abort();
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    let sent = received.lock().unwrap().clone();
+    assert_eq!(
+        (sent, first_vector, second_vector),
+        (
+            vec!["Billing export".to_string()],
+            "[1,0,0,0]".to_string(),
+            "[1,0,0,0]".to_string()
+        )
+    );
+    Ok(())
+}
