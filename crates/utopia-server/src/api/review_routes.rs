@@ -1296,12 +1296,11 @@ pub async fn alignment_phrases(
     }
     let relation = match &property {
         None => None,
+        // By the key alone: the ontology listing counts the base's facts (RC-011), and this read is paged
         Some(key) => Some(
-            utopia_store::ontology::relation_type_views(&state.pool, kb_id)
+            utopia_store::ontology::relation_type_by_key(&state.pool, kb_id, key)
                 .await?
-                .into_iter()
-                .find(|p| &p.key == key)
-                .map(|p| p.id)
+                .map(|(id, _)| id)
                 .ok_or_else(|| {
                     utopia_core::AppError::invalid("unknown_property", "no property with that key")
                 })?,
@@ -1323,7 +1322,10 @@ pub async fn alignment_phrases(
 
 /// A write token can also decide (RC-070, on the terms of 0014 decision 6): the judgment is the token owner's, a
 /// person's, so no agent overwrites it, and the audit row names the token. A caller that writes a relation as edge
-/// sets (RC-055) unbinds the relation's phrase this way before its first set, and binds it again to go back
+/// sets (RC-055) unbinds the relation's phrase this way before its first set, and binds it again to go back.
+///
+/// One thing a session may do and a token may not: bind a phrase to a relation an edge set of the base holds
+/// (`422 relation_written_as_edges`). That is the rule RC-063 gives the ontology and the aligner
 pub async fn decide_alignment_phrase(
     State(state): State<AppState>,
     caller: SessionOrToken,
@@ -1345,11 +1347,9 @@ pub async fn decide_alignment_phrase(
     {
         None => None,
         Some(key) => {
-            let found = utopia_store::ontology::relation_type_views(&state.pool, kb_id)
+            let found = utopia_store::ontology::relation_type_by_key(&state.pool, kb_id, key)
                 .await?
-                .into_iter()
-                .find(|p| p.key == key)
-                .map(|p| (p.id, p.temporal == "state"))
+                .map(|(id, temporal)| (id, temporal == "state"))
                 .ok_or_else(|| {
                     utopia_core::AppError::invalid("unknown_property", "no property with that key")
                 })?;
@@ -1397,37 +1397,60 @@ pub async fn decide_alignment_phrase(
     // The decision and its recompute job are submitted together (0051). Recomputing here synchronously is **no longer** done: waiting for the materialisation lock holds a
     // connection from the pool, and the alignment that is already running may have read the last pass, and nobody there projects this decision. A job
     // is visible only after the decision is submitted, and the worker reads the current binding; what the screen waits on is the `review` / `graph` event
-    let job_id = utopia_store::phrase_bindings::decide_with_delivery(
-        &state.pool,
-        kb_id,
-        &sig,
-        utopia_store::phrase_bindings::Decision {
-            relation_type_id: property,
-            direction,
-            status: if property.is_some() { "bound" } else { "none" },
-            votes: &votes,
-            decided_by: "person",
-            basis: None,
-            marks,
-            marks_asked: false,
-        },
-    )
-    .await?
-    .ok_or_else(|| utopia_core::AppError::Conflict("the decision was not written".into()))?;
-    let _ = utopia_store::audit::record(
-        &state.pool,
-        Some(kb_id),
-        user.id,
-        "alignment.phrase_decided",
-        "phrase_binding",
-        Some(binding_id),
-        utopia_store::audit::via_token(
-            json!({ "phrase": sig.phrase, "property": req.property, "direction": direction,
-                    "marks": marks, "job_id": job_id }),
-            token_id,
-        ),
-    )
-    .await;
+    let decision = utopia_store::phrase_bindings::Decision {
+        relation_type_id: property,
+        direction,
+        status: if property.is_some() { "bound" } else { "none" },
+        votes: &votes,
+        decided_by: "person",
+        basis: None,
+        marks,
+        marks_asked: false,
+    };
+    let detail = json!({ "phrase": sig.phrase, "property": req.property, "direction": direction,
+                         "marks": marks });
+    let not_written = || utopia_core::AppError::Conflict("the decision was not written".into());
+    let job_id = match token_id {
+        // Through a token a service decides: it binds no phrase to a relation an edge set holds, and the audit row
+        // that names the token commits with the decision (RC-070)
+        Some(token_id) => utopia_store::phrase_bindings::decide_with_delivery_for_token(
+            &state.pool,
+            kb_id,
+            &sig,
+            decision,
+            utopia_store::phrase_bindings::TokenAudit {
+                actor_id: user.id,
+                token_id,
+                binding_id,
+                detail,
+            },
+        )
+        .await?
+        .ok_or_else(not_written)?,
+        None => {
+            let job_id = utopia_store::phrase_bindings::decide_with_delivery(
+                &state.pool,
+                kb_id,
+                &sig,
+                decision,
+            )
+            .await?
+            .ok_or_else(not_written)?;
+            let mut detail = detail;
+            detail["job_id"] = json!(job_id);
+            let _ = utopia_store::audit::record(
+                &state.pool,
+                Some(kb_id),
+                user.id,
+                "alignment.phrase_decided",
+                "phrase_binding",
+                Some(binding_id),
+                detail,
+            )
+            .await;
+            job_id
+        }
+    };
     state.emit_review(kb_id);
     // 202: accepted, the projection is on its way. Do not make up a typed: {added: 0}; that is not something this request knows
     Ok((

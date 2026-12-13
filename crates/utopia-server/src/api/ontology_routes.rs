@@ -261,11 +261,14 @@ pub async fn list_relation_facts_evidence(
     require_reader_kb(&state, &reader, kb_id).await?;
     let per = q.per.clamp(1, 100);
     let page = q.page.max(0);
-    let origin = match q.origin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // An origin given empty is not "no filter": answering every fact would read as the count the caller asked for
+    let origin = match q.origin.as_deref() {
         None => None,
-        Some(raw) => Some(utopia_store::graph::FactOrigin::parse(raw).ok_or_else(|| {
-            AppError::invalid("unknown_origin", "origin is statement or edge_set")
-        })?),
+        Some(raw) => Some(
+            utopia_store::graph::FactOrigin::parse(raw.trim()).ok_or_else(|| {
+                AppError::invalid("unknown_origin", "origin is statement or edge_set")
+            })?,
+        ),
     };
     let (rows, total) = utopia_store::graph::facts_by_predicate(
         &state.pool,

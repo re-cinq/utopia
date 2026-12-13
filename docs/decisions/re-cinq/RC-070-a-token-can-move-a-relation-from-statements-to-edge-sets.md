@@ -41,10 +41,33 @@ an agent or an ontology import never overwrites a person's judgment, so the unbi
   names this route as the caller's step. A second route would repeat the decision, its recompute job and its audit
   row for one of the two directions. A write token of an Editor already decides kind words and imports an ontology,
   which binds phrases; deciding one phrase is the same kind of act.
-- **What a token can now do that only a person at a screen could.** Two limits apply to a machine's judgment and not
-  to a person's, and a token's judgment is a person's: binding a signature above `BIND_AT_ONCE_LIMIT` (RC-054), and
-  binding a phrase to a relation an edge set holds (RC-063). Both stay possible through a token, as they are through
-  a session. They are heavy or self-defeating, not a way past the owner's role; see "Not decided here".
+
+**A token binds no phrase to a relation an edge set of the base holds.** A token's judgment is a person's, but a
+service holds the token, and RC-063 keeps a machine from this binding: it would project statements into the relation
+the sets write, and the next write of each set would be refused. Through a token the binding is refused with
+`422 relation_written_as_edges` and nothing is written. It is not turned into `none`, as a machine's is: the caller
+asked for a binding and has to learn that it did not get one. A session binds it as before, on purpose. A token's
+unbinding is never refused. A reviewer may loosen this; the safe rule is the default.
+
+- "Holds" is what RC-063 checks (`phrase_bindings::written_as_edges`): a row of `edge_set_members`, of a source of
+  the base, on a fact of the relation, whether that fact is live or voided. A set's rows go when the set is written
+  again without them or deleted, and with their source. So on the way back the phrase is bound after every set of the
+  relation was written again without it; a set whose rewrite or delete did not land keeps the relation held, and the
+  binding is refused until it has.
+- The check runs under the relation's lock (`edge_sets::lock_relation`) in the transaction of the judgment, as a
+  machine's does, so a first set and a token's binding do not both win.
+
+**A token's binding is not held to `BIND_AT_ONCE_LIMIT`** (RC-054). The limit counts every live statement under the
+signature, and a statement a source stopped stating stays live: closing it voids the row and writes a closed one
+(`temporal::close_superseded`). Only a deleted document or a rejection takes a statement out of the count. A relation
+drained by pushing its items again without it therefore keeps its full count, and the limit would refuse the way
+back for every signature that ever had more than 100,000 statements. The limit can come once it counts what a
+binding would project now.
+
+**The audit row commits with a token's decision.** For a token the row `alignment.phrase_decided` is written in the
+transaction of the judgment and its job (`decide_with_delivery_for_token`): it is what names the token, and written
+afterwards a failed write would leave a decision nobody can trace. A session's row is written after the commit, as
+before.
 
 ### Any token finds the judgments on a phrase or a property
 
@@ -54,7 +77,8 @@ an agent or an ontology import never overwrites a person's judgment, so the unbi
 unknown key is `422 unknown_property`. Each binding carries `id` (what the decision route takes), `phrase`,
 `subject_class`, `object_class`, `object_is_value`, `status`, `property`, `direction`, `marks`, `decided_by`,
 `decided_at`, `statement_count` and `reason` (`votes.reason`, for example `relation_written_as_edges`). `limit` is 1
-to 500, 100 by default.
+to 500, 100 by default. The phrase is folded by the chain a stored phrase went through (Postgres, then `normalize`),
+and the property is found by its key alone, without the ontology listing that counts the base's facts (RC-011).
 
 A signature keeps its id and its phrase when it is unbound, so the caller finds it by `property` before the
 unbinding and by `phrase` after it.
@@ -95,8 +119,8 @@ and not the size of `jobs`.
 - `origin=statement`: the facts a statement is projected into (a `typed_fact_sources` row).
 - `origin=edge_set`: the facts an edge set holds (an `edge_set_members` row, RC-055).
 
-It narrows the page and `total`. Without the parameter the answer is what it was; another value is
-`422 unknown_origin`.
+It narrows the page and `total`. Without the parameter the answer is what it was; another value, an empty one
+included, is `422 unknown_origin`.
 
 - **Why origin and not a source id.** Both conditions are one lookup per fact by `fact_id` (the primary key of
   `typed_fact_sources`, `edge_set_members_fact`), with no migration. A filter by source would be as cheap for edge
@@ -111,8 +135,8 @@ It narrows the page and `total`. Without the parameter the answer is what it was
 
 - The move of RC-055 can run as a job with one write token of an Editor: find by property, unbind, wait on the queue,
   check `origin=statement` is zero, write the sets.
-- Four routes now accept a token: one write, three reads (two new, one unchanged in who may call it). Every other
-  route of the review queue stays session-only.
+- Three routes changed who may call them: the phrase decision (a write token), and two new reads (any token). Every
+  other route of the review queue stays session-only.
 - No migration and no new index.
 
 ## Tests
@@ -122,6 +146,7 @@ It narrows the page and `total`. Without the parameter the answer is what it was
 - `a_write_token_of_an_editor_finds_a_bound_phrase_unbinds_it_and_binds_it_again`
 - `a_token_without_the_scope_the_role_or_the_base_decides_no_phrase` (read scope, a viewer's write token, a token
   listing another base, a token of another workspace, the binding reached through another base, a revoked token)
+- `a_token_binds_no_phrase_to_a_relation_an_edge_set_holds_and_a_session_may`
 - `a_read_token_of_a_viewer_reads_the_phrases_the_queue_and_the_facts_by_origin`
 - `a_token_of_another_base_or_another_workspace_gets_404_on_the_three_reads`
 - `the_phrase_read_needs_a_phrase_or_a_property_it_knows`
@@ -132,10 +157,19 @@ It narrows the page and `total`. Without the parameter the answer is what it was
 
 - `a_base_counts_its_due_scheduled_and_running_jobs_per_kind`
 
+`crates/utopia-store/tests/store/a_token_decides_where_a_phrase_binds.rs`:
+
+- `a_token_decision_whose_audit_row_cannot_be_written_is_not_made`
+- `a_binding_is_found_by_its_phrase_as_the_statement_spelled_it`
+- `a_property_is_found_by_its_key_in_its_own_base_only`
+
 ## Not decided here
 
-- Whether a token's binding should be held to a machine's limits (`BIND_AT_ONCE_LIMIT`, a relation an edge set
-  holds). Today it is a person's judgment in every respect.
+- A size limit on a token's binding (above), and whether a token should after all bind a relation an edge set holds.
+- The other routes a token writes through (kind words, sources, the ontology import, the export) still write their
+  audit row after the commit and ignore a failed write.
+- A binding adds typed rows, and a recompute that added rows queues the correction agent (`errata_review`), which
+  asks the model about documents of sources other than `statements`. That is so for a session's binding too.
 - Unbinding every signature of a relation in one call. The caller decides them one by one.
 - `GET /kbs/{kb}/readiness`, `GET /kbs/{kb}/jobs/{job_id}`, `GET /kbs/{kb}/jobs/failed` and the review queue itself
   stay session-only. Failed jobs are not in the queue answer: a recompute that failed for good shows as an empty

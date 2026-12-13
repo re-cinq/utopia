@@ -376,6 +376,74 @@ async fn a_token_without_the_scope_the_role_or_the_base_decides_no_phrase() -> a
     result
 }
 
+/// `covers` is held by an edge set of the base (the fixture's set `s`). RC-063 keeps the ontology and the aligner from
+/// binding a phrase to it; a token is held to the same rule, a person at a screen is not
+#[tokio::test]
+async fn a_token_binds_no_phrase_to_a_relation_an_edge_set_holds_and_a_session_may(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let token = f.token(f.editor, "write", None).await;
+        let to_covers = json!({ "property": "covers", "direction": "forward" });
+
+        let (status, body) = f.decide(f.kb, &token, to_covers.clone()).await?;
+        anyhow::ensure!(
+            status == StatusCode::UNPROCESSABLE_ENTITY
+                && body["code"] == "relation_written_as_edges",
+            "token: {status} {body}"
+        );
+        // Refused whole: the binding stands as it stood, no job, no audit row
+        anyhow::ensure!(
+            f.standing().await? == ("bound".into(), "ontology".into()),
+            "{:?}",
+            f.standing().await?
+        );
+        let (jobs, audited): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM jobs WHERE payload->>'kb_id' = $1::text),
+                    (SELECT count(*) FROM audit_events
+                      WHERE kb_id = $1 AND action = 'alignment.phrase_decided')",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        anyhow::ensure!((jobs, audited) == (0, 0), "jobs {jobs}, audit rows {audited}");
+
+        // A person at a screen binds it on purpose, as before
+        let session = crate::auth::issue_token(&f.state, f.editor)?;
+        let (status, body) = f.decide(f.kb, &session, to_covers.clone()).await?;
+        anyhow::ensure!(status == StatusCode::ACCEPTED, "session: {status} {body}");
+        let bound_to: Option<Uuid> =
+            sqlx::query_scalar("SELECT relation_type_id FROM phrase_bindings WHERE id = $1")
+                .bind(f.binding)
+                .fetch_one(&f.pool)
+                .await?;
+        anyhow::ensure!(bound_to == Some(f.covers), "{bound_to:?}");
+
+        // The token still unbinds it, whatever it is bound to
+        let (status, body) = f.unbind(&token).await?;
+        anyhow::ensure!(status == StatusCode::ACCEPTED, "unbind: {status} {body}");
+        anyhow::ensure!(
+            f.standing().await? == ("none".into(), "person".into()),
+            "{:?}",
+            f.standing().await?
+        );
+
+        // Once no set holds the relation, the token binds it: deleting the set takes its member rows along
+        sqlx::query("DELETE FROM edge_sets WHERE set_key = 's' AND source_id IN (SELECT id FROM sources WHERE kb_id = $1)")
+            .bind(f.kb)
+            .execute(&f.pool)
+            .await?;
+        let (status, body) = f.decide(f.kb, &token, to_covers).await?;
+        anyhow::ensure!(status == StatusCode::ACCEPTED, "after the set is gone: {status} {body}");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
 #[tokio::test]
 async fn a_read_token_of_a_viewer_reads_the_phrases_the_queue_and_the_facts_by_origin(
 ) -> anyhow::Result<()> {
@@ -562,11 +630,19 @@ async fn a_relation_facts_are_counted_and_listed_by_what_wrote_them() -> anyhow:
                 "{query}: {body}"
             );
         }
-        let (status, body) = f.get(&format!("{path}?origin=document"), &token).await?;
-        anyhow::ensure!(
-            status == StatusCode::UNPROCESSABLE_ENTITY && body["code"] == "unknown_origin",
-            "{status} {body}"
-        );
+        // An origin that names no writer is refused, an empty one too: it is not read as "every fact"
+        for query in [
+            "?origin=document",
+            "?origin=",
+            "?origin=%20",
+            "?per=1&origin=",
+        ] {
+            let (status, body) = f.get(&format!("{path}{query}"), &token).await?;
+            anyhow::ensure!(
+                status == StatusCode::UNPROCESSABLE_ENTITY && body["code"] == "unknown_origin",
+                "{query}: {status} {body}"
+            );
+        }
         anyhow::Ok(())
     }
     .await;

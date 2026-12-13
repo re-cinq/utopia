@@ -281,7 +281,19 @@ pub async fn find(
 ) -> AppResult<(Vec<BindingView>, i64)> {
     const WHERE: &str = "b.kb_id = $1 AND ($2::text IS NULL OR b.phrase = $2)
                          AND ($3::uuid IS NULL OR (b.status = 'bound' AND b.relation_type_id = $3))";
-    let phrase = phrase.map(normalize);
+    // The chain a stored phrase went through: Postgres folds it when the signature is read from the statements
+    // (`PHRASE_SQL`), then `normalize` when the judgment is written. Folding here only in Rust would miss a
+    // character the two lower differently (`İ` under a libc locale).
+    let phrase = match phrase {
+        None => None,
+        Some(raw) => {
+            let folded: String = sqlx::query_scalar(&format!("SELECT {}", phrase_sql("$1::text")))
+                .bind(raw)
+                .fetch_one(pool)
+                .await?;
+            Some(normalize(&folded))
+        }
+    };
     let rows = sqlx::query_as(&format!(
         "SELECT b.id, b.phrase, st.key AS subject_class, ot.key AS object_class, b.object_is_value,
                 b.status, CASE WHEN b.status = 'bound' THEN p.key END AS property,
@@ -602,7 +614,38 @@ pub async fn decide_with_delivery(
     sig: &PhraseSignature,
     d: Decision<'_>,
 ) -> AppResult<Option<i64>> {
-    decide_with_delivery_budget(pool, kb_id, sig, d, 3).await
+    decide_with_delivery_budget(pool, kb_id, sig, d, 3, None).await
+}
+
+/// Who decided through a token, for the audit row [`decide_with_delivery_for_token`] writes.
+pub struct TokenAudit {
+    /// The token's owner
+    pub actor_id: Uuid,
+    pub token_id: Uuid,
+    /// The binding the request named: the audit row's target
+    pub binding_id: Uuid,
+    /// What the audit row says of the decision; the job id and the token are added
+    pub detail: serde_json::Value,
+}
+
+/// [`decide_with_delivery`] for a judgment that arrives through a personal token (RC-070). It is its owner's, a
+/// person's, and is written as one, but a service holds the token, so two things differ.
+///
+/// **It binds no phrase to a relation an edge set of the base holds**, like the ontology and the aligner (RC-063).
+/// Such a binding is refused with [`RELATION_WRITTEN_AS_EDGES`] and nothing is written; it is not turned into
+/// `none`, since the caller asked for a binding and has to learn that it did not get one. The check runs under the
+/// relation's lock, in the judgment's transaction, as a machine's does. An unbinding is never refused.
+///
+/// **The audit row `alignment.phrase_decided` commits with the judgment and its job.** It is what says which token
+/// decided; written after the commit, a failed write would leave a decision nobody can trace to its token.
+pub async fn decide_with_delivery_for_token(
+    pool: &PgPool,
+    kb_id: Uuid,
+    sig: &PhraseSignature,
+    d: Decision<'_>,
+    audit: TokenAudit,
+) -> AppResult<Option<i64>> {
+    decide_with_delivery_budget(pool, kb_id, sig, d, 3, Some(audit)).await
 }
 
 /// The budget is its own parameter only so a test can check that a failed enqueue rolls back the judgment too: 0 is rejected by `enqueue`,
@@ -613,8 +656,17 @@ async fn decide_with_delivery_budget(
     sig: &PhraseSignature,
     d: Decision<'_>,
     max_attempts: i32,
+    token: Option<TokenAudit>,
 ) -> AppResult<Option<i64>> {
     let mut tx = pool.begin().await?;
+    if let (true, Some(relation)) = (token.is_some(), d.relation_type_id) {
+        if written_as_edges_locked(&mut tx, kb_id, relation).await? {
+            return Err(AppError::invalid(
+                RELATION_WRITTEN_AS_EDGES,
+                "an edge set of this base holds the relation; a token binds no phrase to it",
+            ));
+        }
+    }
     if !decide_on(&mut tx, kb_id, sig, d).await? {
         tx.rollback().await?;
         return Ok(None);
@@ -626,6 +678,27 @@ async fn decide_with_delivery_budget(
         max_attempts,
     )
     .await?;
+    if let Some(TokenAudit {
+        actor_id,
+        token_id,
+        binding_id,
+        mut detail,
+    }) = token
+    {
+        if let Some(fields) = detail.as_object_mut() {
+            fields.insert("job_id".into(), serde_json::json!(id));
+        }
+        crate::audit::record_on(
+            &mut tx,
+            Some(kb_id),
+            Some(actor_id),
+            "alignment.phrase_decided",
+            "phrase_binding",
+            Some(binding_id),
+            crate::audit::via_token(detail, Some(token_id)),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(Some(id))
 }

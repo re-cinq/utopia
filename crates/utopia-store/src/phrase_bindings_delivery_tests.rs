@@ -155,7 +155,7 @@ async fn an_enqueue_failure_takes_the_decision_with_it() -> anyhow::Result<()> {
     let run = async {
         // Budget 0 is rejected by enqueue: a real failure occurring after the judgment write
         assert!(
-            decide_with_delivery_budget(&pool, f.kb, &f.sig, bound(f.property), 0)
+            decide_with_delivery_budget(&pool, f.kb, &f.sig, bound(f.property), 0, None)
                 .await
                 .is_err()
         );
