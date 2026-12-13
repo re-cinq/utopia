@@ -1,4 +1,4 @@
-//! What a service needs to move a relation from statements to edge sets, with only a personal token (RC-070): find
+//! What a service needs to move a relation from statements to edge sets, with only a personal token (RC-071): find
 //! the judgments on a phrase, decide where the phrase binds, read what the base still has queued, and count a
 //! relation's facts by what wrote them. A token only narrows: the owner's role is the ceiling, scope and `kb_ids`
 //! press lower still, and a token of another workspace reaches nothing.

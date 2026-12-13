@@ -108,7 +108,7 @@ async fn entity_search_answers_504_read_timed_out_when_the_interactive_read_hits
     Ok(())
 }
 
-/// The three reads a service repeats while it moves a relation to edge sets (RC-070) go through the interactive pool:
+/// The three reads a service repeats while it moves a relation to edge sets (RC-071) go through the interactive pool:
 /// the base's queue, the judgments on a phrase, and a relation's facts by origin. Each is held up by a lock on a
 /// table only its own query reads; through the main pool it would wait for the lock and never answer here
 #[tokio::test]

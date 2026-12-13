@@ -1267,7 +1267,7 @@ pub struct AlignmentPhrasesQuery {
 }
 
 /// The judgments on a phrase, or the signatures bound to a property, each with the id the phrase decision takes
-/// (RC-070). The alignment queue lists only signatures that wait for a person; a caller that moves a relation
+/// (RC-071). The alignment queue lists only signatures that wait for a person; a caller that moves a relation
 /// from statements to edge sets (RC-055) has to find the ones that stand bound, and later the ones it unbound.
 ///
 /// A token reads it as it reads the ontology (0014 decision 7): any live token, Viewer on the base, and 404 for a
@@ -1321,7 +1321,7 @@ pub async fn alignment_phrases(
     Ok(Json(json!({ "bindings": bindings, "total": total })))
 }
 
-/// A write token can also decide (RC-070, on the terms of 0014 decision 6): the judgment is the token owner's, a
+/// A write token can also decide (RC-071, on the terms of 0014 decision 6): the judgment is the token owner's, a
 /// person's, so no agent overwrites it, and the audit row names the token. A caller that writes a relation as edge
 /// sets (RC-055) unbinds the relation's phrase this way before its first set, and binds it again to go back.
 ///
@@ -1413,7 +1413,7 @@ pub async fn decide_alignment_phrase(
     let not_written = || utopia_core::AppError::Conflict("the decision was not written".into());
     let job_id = match token_id {
         // Through a token a service decides: it binds no phrase to a relation an edge set holds, and the audit row
-        // that names the token commits with the decision (RC-070)
+        // that names the token commits with the decision (RC-071)
         Some(token_id) => utopia_store::phrase_bindings::decide_with_delivery_for_token(
             &state.pool,
             kb_id,

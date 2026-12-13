@@ -1,4 +1,4 @@
-//! What one base still has queued or running, per kind of job (RC-070). A job finds its base as the queue gauge
+//! What one base still has queued or running, per kind of job (RC-071). A job finds its base as the queue gauge
 //! places it; a queued job that is not due yet counts as scheduled; finished and failed jobs and other bases' jobs
 //! are left out. The test builds and removes its own base, and is skipped without `UTOPIA_DATABASE_URL`.
 

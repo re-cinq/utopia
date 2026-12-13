@@ -643,7 +643,7 @@ fn pending_by_kind_sql() -> String {
     )
 }
 
-/// The jobs one base still has queued or running, counted per kind (RC-070). A job is placed in its base by the
+/// The jobs one base still has queued or running, counted per kind (RC-071). A job is placed in its base by the
 /// rule [`queue_depth_by_base`] uses. Unlike that gauge it also counts a queued job whose `run_at` is still ahead
 /// (`scheduled`): for "is this base done" a retry that waits is work that is not done.
 ///
