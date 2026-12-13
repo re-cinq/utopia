@@ -47,7 +47,9 @@ pub static LARGE_BASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// of 100,000 new rows. Whether the connection was the same one decided whether CI hung. `ANALYZE` makes every plan
 /// that reads these tables be made again.
 pub async fn analyze_large_base(pool: &sqlx::PgPool) -> anyhow::Result<()> {
-    sqlx::query("ANALYZE facts, fact_evidence").execute(pool).await?;
+    sqlx::query("ANALYZE facts, fact_evidence")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
