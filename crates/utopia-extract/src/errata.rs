@@ -168,21 +168,52 @@ fn text_of(v: Option<&serde_json::Value>) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-/// Parse the errata reply. Each given fact gets one vote; extra or wrong ones are not counted; adds count only when all are answered
+/// Rows of a reply that is not valid JSON as a whole (damaged in the middle or cut off): every array after the `"a"` key's `[` that reads on its own
+fn salvage_rows(raw: &str) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    let Some(mut rest) = raw
+        .find('{')
+        .map(|start| &raw[start..])
+        .and_then(|text| text.split_once("\"a\""))
+        .and_then(|(_, after_key)| after_key.split_once('['))
+        .map(|(_, after_open)| after_open)
+    else {
+        return rows;
+    };
+    while let Some(open) = rest.find('[') {
+        rest = &rest[open..];
+        let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+        let skip = match stream.next() {
+            Some(Ok(row @ serde_json::Value::Array(_))) => {
+                rows.push(row);
+                stream.byte_offset()
+            }
+            _ => '['.len_utf8(),
+        };
+        rest = &rest[skip..];
+    }
+    rows
+}
+
+/// Parse the errata reply. Each given fact gets one vote; extra or wrong ones are not counted; adds count only when all are answered.
+/// A reply damaged in the middle or cut off still gives its complete rows; with no readable row it is an error
 pub fn parse_errata_response(
     raw: &str,
     facts: &[ErrataFact<'_>],
 ) -> Result<ErrataResponse, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(extract_json(raw)).map_err(|e| e.to_string())?;
-    let rows = v
-        .get("a")
-        .and_then(|x| x.as_array())
-        .ok_or_else(|| "no \"a\" array".to_string())?;
+    let rows = match serde_json::from_str::<serde_json::Value>(extract_json(raw)) {
+        Ok(mut reply) => match reply.get_mut("a").map(serde_json::Value::take) {
+            Some(serde_json::Value::Array(rows)) => rows,
+            _ => return Err("no \"a\" array".to_string()),
+        },
+        Err(e) => Some(salvage_rows(raw))
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| e.to_string())?,
+    };
     let mut out = ErrataResponse::default();
     let mut seen = std::collections::HashSet::new();
     let mut additions = Vec::new();
-    for row in rows {
+    for row in &rows {
         let Some(arr) = row.as_array() else {
             out.malformed += 1;
             continue;
@@ -279,7 +310,7 @@ pub fn build_confirm_messages(document: &str, facts: &[ErrataFact<'_>]) -> Vec<C
     ]
 }
 
-/// Reply to the second vote: which ids are judged not_stated. Unanswered or differently answered ids are not votes: retract needs both votes, so a missing vote keeps the fact
+/// Reply to the second vote: which ids are judged not_stated. Unanswered or differently answered ids are not votes: retract needs both votes, so a missing vote, or an unreadable reply, keeps the fact
 pub fn parse_confirm_response(
     raw: &str,
     ids: &[i64],
@@ -434,5 +465,19 @@ mod tests {
     fn no_array_is_an_error_not_an_empty_answer() {
         assert!(parse_errata_response("{}", &facts()).is_err());
         assert!(parse_errata_response("not json", &facts()).is_err());
+    }
+
+    #[test]
+    fn complete_rows_count_when_the_reply_is_damaged_in_the_middle_or_cut_off() {
+        let damaged_middle = r#"{"a":[[0,"keep"],[7,"retract","no closing quote,"q"],[1,"keep"]]}"#;
+        let cut_off = r#"{"a":[[0,"keep"],[1,"keep"],[null,"add",{"subject":"Acme","prop"#;
+        let answered = |raw| {
+            let r = parse_errata_response(raw, &facts()).unwrap();
+            r.verdicts.iter().map(|v| v.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (answered(damaged_middle), answered(cut_off)),
+            (vec![0, 1], vec![0, 1])
+        );
     }
 }
