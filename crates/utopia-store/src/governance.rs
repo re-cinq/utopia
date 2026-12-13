@@ -708,6 +708,17 @@ pub async fn cluster_of(
 /// The reason on a review the governor kept without asking the model: one side holds an identity name (RC-066).
 pub const KEPT_IDENTITY_NAME: &str = "identity_name";
 
+/// The reason on a review the governor kept without asking the model: a waiting name-vector pair under the floor (RC-070).
+pub const KEPT_VECTOR_FLOOR: &str = "vector_floor";
+
+/// RC-070: a name-vector pair whose score is under the floor and whose two names differ is kept apart unasked.
+fn vector_below_floor(reason: Option<&str>, left: &str, right: &str) -> bool {
+    utopia_core::review_reasons::name_vector_cosine(reason)
+        .and_then(|score| score.parse::<f32>().ok())
+        .is_some_and(|score| score < crate::name_vectors::SIM_FLOOR_DIFFERENT_NAMES)
+        && crate::names::names_differ_beyond_punctuation(left, right)
+}
+
 /// Of these entities, the ones that hold a live identity name (RC-065): one probe per entity.
 pub async fn identity_entities(
     pool: &PgPool,
@@ -726,18 +737,55 @@ pub async fn identity_entities(
 /// Whether the identity rule (RC-066) covers a pair with this reason: only the pairs the two recall channels queued
 /// that RC-065 closes. A pair held for a person (`escalate_…`, `proposed`), a type-drift review (0071 decision 3)
 /// and a same-name tie stay for whoever they were meant for.
-pub fn identity_rule_covers(reason: Option<&str>) -> bool {
+fn identity_rule_covers(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| r.starts_with("contains|"))
         || utopia_core::review_reasons::similarity_proposed(reason)
 }
 
-/// Keeps one pending pair apart by the identity rule and writes its ledger decision, in one statement: the pair is
-/// closed only while it is still pending, still carries a reason the rule covers and one side still holds an
-/// identity name, and never without its decision.
+/// RC-070: an identity name that ends with the other name is the same thing named in full, so the rule does not keep
+/// that pair apart; the model is asked instead.
+fn identity_side_ends_with_other(left: (&str, bool), right: (&str, bool)) -> bool {
+    (left.1 && crate::names::identity_name_ends_with(left.0, right.0))
+        || (right.1 && crate::names::identity_name_ends_with(right.0, left.0))
+}
+
+/// A rule that keeps a pair apart without asking the model: the reason stored on the review, and the ground given on the ledger decision.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct KeptByRule {
+    pub reason: &'static str,
+    pub why: &'static str,
+}
+
+/// The rule that keeps this pair apart, when one does. A side is its name and whether it holds an identity name.
+/// The identity rule (RC-066, narrowed by RC-070) comes before the vector floor (RC-070).
+pub fn rule_keeping_pair(
+    reason: Option<&str>,
+    left: (&str, bool),
+    right: (&str, bool),
+) -> Option<KeptByRule> {
+    if identity_rule_covers(reason)
+        && (left.1 || right.1)
+        && !identity_side_ends_with_other(left, right)
+    {
+        return Some(KeptByRule {
+            reason: KEPT_IDENTITY_NAME,
+            why: "kept by rule: a source treats one side's names as identifiers",
+        });
+    }
+    vector_below_floor(reason, left.0, right.0).then_some(KeptByRule {
+        reason: KEPT_VECTOR_FLOOR,
+        why: "kept by rule: a name-vector pair under the similarity floor with different names",
+    })
+}
+
+/// Keeps one pending pair apart by a rule and writes its ledger decision, in one statement: the pair is closed only
+/// while it is still pending and still meets the rule's own condition (`identity_name`: a covered reason and an
+/// identity side; `vector_floor`: a name-vector reason), and never without its decision.
 /// `None` = nothing was closed (a person ruled meanwhile, or the source no longer declares its names identities).
-pub async fn keep_identity_pair(
+pub async fn keep_pair_by_rule(
     pool: &PgPool,
     kb_id: Uuid,
+    kept_reason: &str,
     d: NewDecision<'_>,
 ) -> AppResult<Option<Uuid>> {
     let id = Uuid::now_v7();
@@ -746,9 +794,12 @@ pub async fn keep_identity_pair(
              UPDATE resolution_reviews rr
                 SET status = 'kept', reason = $14, decided_at = now()
               WHERE rr.id = $4 AND rr.kb_id = $2 AND rr.status = 'pending'
-                AND (rr.reason LIKE 'contains|%' OR rr.reason LIKE $15)
-                AND EXISTS (SELECT 1 FROM entities e
-                             WHERE e.id IN (rr.left_id, rr.right_id) AND {identity})
+                AND CASE $14
+                      WHEN '{floor}' THEN rr.reason LIKE $15
+                      ELSE (rr.reason LIKE 'contains|%' OR rr.reason LIKE $15)
+                           AND EXISTS (SELECT 1 FROM entities e
+                                        WHERE e.id IN (rr.left_id, rr.right_id) AND {identity})
+                    END
           RETURNING rr.id)
          INSERT INTO agent_decisions
             (id, kb_id, run_id, target_kind, target_id, action, confidence, reason,
@@ -756,6 +807,7 @@ pub async fn keep_identity_pair(
          SELECT $1, $2, $3, 'review', closed.id, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM closed
          RETURNING id",
         identity = crate::name_vectors::holds_identity_name("e"),
+        floor = KEPT_VECTOR_FLOOR,
     ))
     .bind(id)
     .bind(kb_id)
@@ -770,7 +822,7 @@ pub async fn keep_identity_pair(
     .bind(d.question)
     .bind(d.trace)
     .bind(d.calls)
-    .bind(KEPT_IDENTITY_NAME)
+    .bind(kept_reason)
     .bind(format!("{}%", utopia_core::review_reasons::NAME_VECTOR))
     .fetch_optional(pool)
     .await?;

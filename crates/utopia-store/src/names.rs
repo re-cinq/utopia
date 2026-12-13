@@ -375,6 +375,16 @@ pub async fn pair_shared_name(
     Ok(others.len())
 }
 
+/// Two names that differ beyond case and punctuation (RC-070 decision 4): `Node.js` and `nodejs` do not.
+pub fn names_differ_beyond_punctuation(a: &str, b: &str) -> bool {
+    fn letters_and_digits(name: &str) -> impl Iterator<Item = char> + '_ {
+        name.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+    }
+    !letters_and_digits(a).eq(letters_and_digits(b))
+}
+
 /// Both names carry numbers, and the numbers differ: recall does not pair them.
 ///
 /// Names that are close and differ only by one number are almost never the same thing: `migration 394` and `migration 395`,
@@ -439,6 +449,53 @@ const LATIN_WORD: &[(char, char)] = &[
 
 fn is_latin_word(c: char) -> bool {
     LATIN_WORD.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
+/// RC-070: whether `other` equals the last whole segments of an identity name, a GitHub blob URL read as `owner/repo:path`.
+pub fn identity_name_ends_with(identity: &str, other: &str) -> bool {
+    let identity = name_segments(identity);
+    let other = name_segments(other);
+    !other.is_empty() && other.len() < identity.len() && identity.ends_with(&other)
+}
+
+/// RC-070: the lowercased tails of an identity name that [`identity_name_ends_with`] accepts, for an exact name lookup.
+pub fn identity_name_ends(identity: &str) -> Vec<String> {
+    let lowered = identity.to_lowercase();
+    let readable = github_blob_as_repo_path(&lowered).unwrap_or(lowered);
+    let tails = readable
+        .match_indices(['/', ':', '#'])
+        .map(|(at, separator)| readable[at + separator.len()..].to_owned());
+    let last_segment = readable
+        .rsplit_once('#')
+        .map(|(_, tail)| format!("#{tail}"));
+    let mut ends: Vec<String> = tails
+        .chain(last_segment)
+        .filter(|end| identity_name_ends_with(identity, end))
+        .collect();
+    ends.sort();
+    ends.dedup();
+    ends
+}
+
+fn name_segments(name: &str) -> Vec<String> {
+    let lowered = name.to_lowercase();
+    let readable = github_blob_as_repo_path(&lowered).unwrap_or(lowered);
+    readable
+        .split(['/', ':', '#'])
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn github_blob_as_repo_path(name: &str) -> Option<String> {
+    let rest = name
+        .strip_prefix("https://github.com/")
+        .or_else(|| name.strip_prefix("http://github.com/"))?;
+    let parts: Vec<&str> = rest.splitn(5, '/').collect();
+    let [owner, repo, "blob", _sha, path] = parts[..] else {
+        return None;
+    };
+    Some(format!("{owner}/{repo}:{}", path.split('#').next()?))
 }
 
 /// When `shorter` is inside `longer`, and it starts or ends with a Latin character, that side must not touch a Latin word character (#1104).
@@ -620,7 +677,10 @@ impl NameExampleRow {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_at_word_edges, numbers_differ, word_edges_pattern, word_edges_sql};
+    use super::{
+        contains_at_word_edges, identity_name_ends_with, numbers_differ, word_edges_pattern,
+        word_edges_sql,
+    };
 
     /// (longer, shorter, whether it contains), shared by Rust and both SQL forms
     const WORD_EDGES: &[(&str, &str, bool)] = &[
@@ -703,6 +763,36 @@ mod tests {
             ("Sherlock Holmes", "Mr. Holmes"),
         ] {
             assert!(!numbers_differ(a, b), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn an_identity_name_ends_with_a_name_by_whole_segments() {
+        const LORE_PG: &str = "re-cinq/lore:libs/shared/src/outbound/db/pg-pool.ts";
+        const BLOB: &str = "https://github.com/re-cinq/lore/blob/85d151c9b39efa0f8d701a659638284daa6c946/apps/lore-api/src/app/http-server.ts";
+        let rows: [(&str, &str, bool); 15] = [
+            ("re-cinq/Otto:specs/x/spec.md#s:fr-105", "FR-105", true),
+            ("re-cinq/lore/commit/85d151c9b39efa0f8d701a659638284daa6c946", "85d151c9b39efa0f8d701a659638284daa6c946", true),
+            ("re-cinq/Otto/pull/1119", "#1119", true),
+            ("re-cinq/lore:apps/web/a.test.ts::returns 401 without a token", "returns 401 without a token", true),
+            (LORE_PG, "pg-pool.ts", true),
+            (LORE_PG, "db/pg-pool.ts", true),
+            (LORE_PG, "libs/shared/src/outbound/db/pg-pool.ts", true),
+            ("https://github.com/re-cinq/lore/blob/85d151c9b39efa0f8d701a659638284daa6c946/apps/lore-api/src/app/http-server.ts#L12-L20", "re-cinq/lore:apps/lore-api/src/app/http-server.ts", false),
+            (BLOB, "app/http-server.ts", true),
+            ("re-cinq/lore:apps/mcp-server/src/transport/api/api-types.ts", "types.ts", false),
+            ("re-cinq/lore:scripts/dev/ports.ts", "ports", false),
+            ("re-cinq/lore:runbooks/station-consolidation-cutover.md", "lore", false),
+            ("re-cinq/lore:a/b.ts", "re-cinq/lore:a/b.ts", false),
+            ("re-cinq/lore:a/b.ts", "", false),
+            ("re-cinq/lore:a/b.ts", "/", false),
+        ];
+        for (identity, other, want) in rows {
+            assert_eq!(
+                identity_name_ends_with(identity, other),
+                want,
+                "{identity} / {other}"
+            );
         }
     }
 }
