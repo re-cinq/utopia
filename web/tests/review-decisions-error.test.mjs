@@ -64,7 +64,6 @@ test("Decisions tier keeps page 1's Alpha row and shows no Loading text while pa
   await open(`/kb/one/review?queue=pending`);
   await page.getByRole("button", { name: "Decisions", exact: true }).click();
   await page.getByText("Alpha ≟ Beta").waitFor();
-  // The Pager's icon buttons have no accessible name; the chevron icon is the only handle on the next button
   const pageTwoRequest = page.waitForRequest((request) => new URL(request.url()).searchParams.get("page") === "1"
     && request.url().includes("/review/history"));
   await page.getByRole("button", { name: "Next page", exact: true }).click();

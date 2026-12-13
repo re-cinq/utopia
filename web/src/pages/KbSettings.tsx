@@ -4,6 +4,7 @@
    context). */
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePendingIds } from "../usePendingIds";
 import { useParams, useNavigate } from "@tanstack/react-router";
 import {
   History as HistoryIcon,
@@ -816,11 +817,13 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
     onError: (err: Error) => toast.error(err.message),
   });
   const remove = useMutation({
+    mutationKey: ["kb-member-remove", kbId],
     mutationFn: (userId: string) => api.removeKbMember(kbId, userId),
     onSuccess: invalidate,
     onError: (err: Error) => toast.error(err.message),
   });
   const removeOnce = useGuardedMutate(remove, (userId) => userId);
+  const removingMemberIds = usePendingIds<string>(["kb-member-remove", kbId], (userId) => userId);
 
 
   // On an open library, a `role=viewer` row is **equivalent to having no row**: read access is already available to everyone,
@@ -927,7 +930,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
                 <Td className="whitespace-nowrap text-right">
                   <LinkButton
                     tone="danger"
-                    disabled={remove.isPending && remove.variables === m.user_id}
+                    disabled={removingMemberIds.has(m.user_id)}
                     onClick={() => removeOnce(m.user_id)}
                   >
                     {S.kbset.remove}
