@@ -237,7 +237,51 @@ test("Duplicate card posts merge with name Lore when Merge as Lore is clicked", 
   assert.deepEqual(decisions, [
     {
       pathname: "/api/v1/kbs/one/review/pair-2",
-      body: { action: "merge", rationale: null, name: "Lore" },
+      body: { action: "merge", rationale: null, name: "Lore", misheard: false },
+    },
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+const mishearingLabel = "The name not kept is a mishearing (add it to the glossary)";
+
+test("Duplicate card posts merge with name Lore and misheard true when the mishearing box is ticked and the glossary has Lore", { timeout: 45_000 }, async (t) => {
+  const { page, errors, decisions } = await openReview(t, misheardName);
+  await page.getByRole("checkbox", { name: mishearingLabel }).check();
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "POST"),
+    page.getByRole("button", { name: "Merge as Lore", exact: true }).click(),
+  ]);
+  assert.deepEqual(decisions, [
+    {
+      pathname: "/api/v1/kbs/one/review/pair-2",
+      body: { action: "merge", rationale: null, name: "Lore", misheard: true },
+    },
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card posts merge with misheard true and glossary_note once the note is typed when the mishearing box is ticked and the glossary is empty", { timeout: 45_000 }, async (t) => {
+  const { page, errors, decisions } = await openReview(t, misheardName, { glossary: [] });
+  await page.getByRole("checkbox", { name: mishearingLabel }).check();
+  await page.getByRole("button", { name: "Merge as Lore", exact: true }).click();
+  const note = page.getByRole("textbox", { name: "What is Lore?" });
+  await note.fill("re-cinq's software factory platform");
+  assert.deepEqual(decisions, []);
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === "POST"),
+    page.getByRole("button", { name: "Add to glossary and merge", exact: true }).click(),
+  ]);
+  assert.deepEqual(decisions, [
+    {
+      pathname: "/api/v1/kbs/one/review/pair-2",
+      body: {
+        action: "merge",
+        rationale: null,
+        name: "Lore",
+        misheard: true,
+        glossary_note: "re-cinq's software factory platform",
+      },
     },
   ]);
   assert.deepEqual(errors, []);
@@ -289,6 +333,13 @@ test("Duplicate card saves Lore's glossary entry with heard_as Laura then reject
     { term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Laura"] },
   ]);
   assert.deepEqual(rejections, ["/api/v1/kbs/one/facts/f-laura/reject"]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card disables the mishearing box when the glossary fails with 500", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, misheardName, { glossaryStatus: 500 });
+  await page.getByRole("button", { name: "Merge as Lore", exact: true }).waitFor();
+  assert.equal(await page.getByRole("checkbox", { name: mishearingLabel }).isDisabled(), true);
   assert.deepEqual(errors, []);
 });
 
