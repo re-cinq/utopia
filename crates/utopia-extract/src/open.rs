@@ -311,7 +311,7 @@ fn glossary_block(glossary: &[GlossaryEntry], chunk_text: &str) -> String {
     }
     format!(
         "Terms of this knowledge base that speech-to-text often mishears. After each term, in brackets, are the words it gets written as:\n{}\n\n\
-         A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to \"n\". Everywhere else keep the word as written: a person's name, and the ordinary word (\"lower costs\", \"a lower level\", \"the law requires\", \"my lord\"). If the passage is not about this software, never write the term.\n",
+         A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to \"n\". Everywhere else keep the word as written: a person's name, and the ordinary word (\"lower costs\", \"a lower level\", \"the law requires\", \"my lord\"). If the passage is not about the thing or person a term names, never write that term.\n",
         lines.join("\n")
     )
 }
@@ -1349,7 +1349,7 @@ mod tests {
 Terms of this knowledge base that speech-to-text often mishears. After each term, in brackets, are the words it gets written as:\n\
 - Lore (re-cinq's software factory platform: assembly lines, plans, an MCP server, a knowledge base) [Laura, Lord, law, Lor, lower, Lorg, Loa, LoR]\n\
 \n\
-A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to \"n\". Everywhere else keep the word as written: a person's name, and the ordinary word (\"lower costs\", \"a lower level\", \"the law requires\", \"my lord\"). If the passage is not about this software, never write the term.\n\
+A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to \"n\". Everywhere else keep the word as written: a person's name, and the ordinary word (\"lower costs\", \"a lower level\", \"the law requires\", \"my lord\"). If the passage is not about the thing or person a term names, never write that term.\n\
 \nPassage:\n{passage}"
         );
         assert_eq!(msgs[1].content, expected);

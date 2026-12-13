@@ -42,7 +42,7 @@ The block's wording is the one tested below, word for word:
 Terms of this knowledge base that speech-to-text often mishears. After each term, in brackets, are the words it gets written as:
 - Lore (re-cinq's software factory platform: assembly lines, plans, an MCP server, a knowledge base) [Laura, Lord, law, Lor, lower, Lorg, Loa, LoR]
 
-A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to "n". Everywhere else keep the word as written: a person's name, and the ordinary word ("lower costs", "a lower level", "the law requires", "my lord"). If the passage is not about this software, never write the term.
+A bracketed word stands for the term only where the passage uses it as the name of that thing: it runs, is deployed, has features or pages, is worked on, or is a place where things are stored. Then write the term exactly as listed, and do not add the bracketed word to "n". Everywhere else keep the word as written: a person's name, and the ordinary word ("lower costs", "a lower level", "the law requires", "my lord"). If the passage is not about the thing or person a term names, never write that term.
 ```
 
 For an entry about a person, the description says who they are, and the same paragraph covers it.
@@ -70,10 +70,17 @@ Real chunks from production went through the exact prompt of `build_open_message
 - **Round 1** (35 chunks, a looser wording): every mishearing became Lore, against 2 without the block. Loredana and
   Floor (a real component) were never changed. But in a workshop that never talks about Lore, "a lower level
   platform" became Lore, and "lower figures" turned into a made-up "75 people working with Lore".
-- **Round 2** (90 chunks, the wording above): about 60 of 61 mishearings became Lore; "lower admin token" was the miss.
-  None of the ordinary uses changed: "lower than" ×3, "a lower level platform", "lower hanging fruits", "what the law
-  is telling", "Law of Demeter" ×2, "the law firm" ×2, "Oh my lord". A real person, "Laura Aron", stayed a person.
+- **Round 2** (90 chunks, a Lore entry only, the last sentence reading "If the passage is not about this software,
+  never write the term"): about 60 of 61 mishearings became Lore; "lower admin token" was the miss. None of the
+  ordinary uses changed: "lower than" ×3, "a lower level platform", "lower hanging fruits", "what the law is
+  telling", "Law of Demeter" ×2, "the law firm" ×2, "Oh my lord". A real person, "Laura Aron", stayed a person.
   Floor was never changed.
+- **Round 3** (the same 90 chunks, a Lore entry and a Loredana Moanga entry, the wording above): the Lore results
+  were the same as round 2, with the same one miss and no ordinary use changed. Round 2's last sentence would have
+  told the model never to correct a person's name, so it became the general one above. "Laurana" became Loredana
+  Moanga 7 times out of 9, as the entity itself; without the entry the model had only aliased it 5 times. The two
+  it left were "Laurana" in passages that do not say enough. The model still wrote `Loredana Moanga ~ Laura`
+  once, which decision 3 catches.
 
 ## Consequences
 
