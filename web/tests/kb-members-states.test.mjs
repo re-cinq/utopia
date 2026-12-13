@@ -71,3 +71,26 @@ test("Members records one DELETE for Ada when Remove is double-clicked while the
   assert.equal(deletes.length, 1);
   assert.deepEqual(errors, []);
 });
+
+test("Members keeps Bob's Remove enabled and records one DELETE each for Ada and Bob when Bob is removed while Ada's removal is pending", { timeout: 45_000 }, async (t) => {
+  const bob = { user_id: "u-3", email: "bob@example.com", display_name: "Bob", role: "editor" };
+  const { page, errors, deletes } = await openMembers(t, {
+    membersReply: (route) => route.fulfill({ json: { members: [otherMember, bob] } }),
+    removeDelayMs: 1_500,
+  });
+  await page.getByText("bob@example.com").waitFor();
+  const removeOf = (email) => page.getByRole("row").filter({ hasText: email }).getByRole("button", { name: "Remove", exact: true });
+  const removedUser = (userId) => page.waitForResponse((response) =>
+    response.request().method() === "DELETE" && response.url().endsWith(`/members/${userId}`));
+  const responses = Promise.all([removedUser("u-2"), removedUser("u-3")]);
+  await removeOf("ada@example.com").click();
+  await removeOf("ada@example.com").and(page.locator(":disabled")).waitFor();
+  assert.equal(await removeOf("bob@example.com").isEnabled(), true);
+  await removeOf("bob@example.com").click();
+  await responses;
+  assert.deepEqual(deletes.map((entry) => entry.pathname).sort(), [
+    "/api/v1/kbs/one/members/u-2",
+    "/api/v1/kbs/one/members/u-3",
+  ]);
+  assert.deepEqual(errors, []);
+});

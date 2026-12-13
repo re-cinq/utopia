@@ -820,7 +820,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
     onSuccess: invalidate,
     onError: (err: Error) => toast.error(err.message),
   });
-  const removeOnce = useGuardedMutate(remove);
+  const removeOnce = useGuardedMutate(remove, (userId) => userId);
 
 
   // On an open library, a `role=viewer` row is **equivalent to having no row**: read access is already available to everyone,

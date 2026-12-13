@@ -446,7 +446,7 @@ export function RulesPanel({
     onError,
   });
 
-  const toggleOnce = useGuardedMutate(toggle);
+  const toggleOnce = useGuardedMutate(toggle, (rule) => rule.id);
   const togglingRuleIds = usePendingIds(["rule-toggle", kbId], (rule: BusinessRule) => rule.id);
 
   const remove = useMutation({

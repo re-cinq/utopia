@@ -38,3 +38,34 @@ test("Rule toggle sends one update for Veteran rule when double-clicked while th
   ]);
   assert.equal(updates.length, 1);
 });
+
+test("Rule toggle sends rule-b's update when rule-b is toggled while rule-a's update is pending", { timeout: 45_000 }, async (t) => {
+  const { page, open } = await launchPage(t, entry);
+  const updates = [];
+  const ruleA = { ...rule, id: "rule-a", name: "Veteran rule" };
+  const ruleB = { ...rule, id: "rule-b", name: "Senior rule" };
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    const method = route.request().method();
+    if (pathname === "/api/v1/kbs/one/rules" && method === "GET") return route.fulfill({ json: { rules: [ruleA, ruleB] } });
+    if (/\/rules\/rule-[ab]$/.test(pathname) && method !== "GET") {
+      updates.push({ pathname, body: route.request().postDataJSON() });
+      await new Promise((resolve) => setTimeout(resolve, updateDelayMs));
+      return route.fulfill({ json: { ok: true } }).catch(() => {});
+    }
+    return route.fulfill({ json: {} });
+  });
+  await open(`/host/rules`);
+  const toggles = page.getByRole("button", { name: "On", exact: true });
+  await toggles.nth(1).waitFor();
+  const updated = (id) => page.waitForResponse((response) =>
+    response.url().endsWith(`/rules/${id}`) && response.request().method() !== "GET");
+  const responses = Promise.all([updated("rule-a"), updated("rule-b")]);
+  await toggles.nth(0).click();
+  await toggles.nth(1).click();
+  await responses;
+  assert.deepEqual(updates.map((update) => update.pathname).sort(), [
+    "/api/v1/kbs/one/rules/rule-a",
+    "/api/v1/kbs/one/rules/rule-b",
+  ]);
+});
