@@ -79,10 +79,13 @@ export function DuplicateReviewPager({
 const ym = (iso: string | null) => (iso ? iso.slice(0, 7) : null);
 
 /** `code` or `code|detail`. If it cannot be looked up, show it as-is: legacy rows still hold the old English prose */
-function usePendingIds(mutationKey: QueryKey): Set<string> {
+function usePendingIds<Variables = { id: string }>(
+  mutationKey: QueryKey,
+  selectId: (variables: Variables) => string = (variables) => (variables as { id: string }).id,
+): Set<string> {
   const pendingIds = useMutationState({
     filters: { mutationKey, status: "pending" },
-    select: (mutation) => (mutation.state.variables as { id: string }).id,
+    select: (mutation) => selectId(mutation.state.variables as Variables),
   });
   return new Set(pendingIds);
 }
@@ -1659,11 +1662,28 @@ export function Review() {
       rationale?: string;
       name?: string;
     }) => api.decideReview(kb!.id, id, action, rationale, name),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: invalidate,
   });
   const pendingDecisions = usePendingIds(["review-decide", kb?.id]);
+  const pendingAgentAnswers = usePendingIds(["review-agent-answer", kb?.id]);
+  const pendingConflicts = usePendingIds(["review-conflict", kb?.id]);
+  const pendingFactActions = usePendingIds(["review-fact", kb?.id]);
+  const pendingClosures = usePendingIds(["review-close-fact", kb?.id]);
+  const pendingPendingActions = usePendingIds(["review-pending", kb?.id]);
+  const pendingDefects = usePendingIds(["review-defect", kb?.id]);
+  const pendingErrata = usePendingIds(["review-errata", kb?.id]);
+  const pendingAlignmentPhrases = usePendingIds(["review-alignment-phrase", kb?.id]);
+  const pendingAlignmentRules = usePendingIds(["review-alignment-rule", kb?.id]);
+  const pendingKindWords = usePendingIds(
+    ["review-alignment-kind-word", kb?.id],
+    (variables: { kindWord: string }) => variables.kindWord,
+  );
+  const pendingViolations = usePendingIds(["review-violation", kb?.id]);
+  const pendingReverts = usePendingIds(["review-revert", kb?.id], (mergeId: string) => mergeId);
   // An answer from the agent (0025): goes through the human decision path, and becomes the precedent for the next round
   const agentAnswer = useMutation({
+    mutationKey: ["review-agent-answer", kb?.id],
     mutationFn: ({
       id,
       action,
@@ -1700,6 +1720,7 @@ export function Review() {
     },
   });
   const factAction = useMutation({
+    mutationKey: ["review-fact", kb?.id],
     mutationFn: ({
       id,
       action,
@@ -1710,12 +1731,14 @@ export function Review() {
       action === "confirm"
         ? api.confirmFact(kb!.id, id)
         : api.rejectFact(kb!.id, id),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: invalidate,
   });
   // Facts awaiting a nod (0015): confirming lands them in the ledger; rejecting is recorded in rejected_facts
   // Nodding is an action that writes the graph: a Viewer sees the proposal but not the buttons (same threshold as the server's Editor check)
   const canDecidePending = useCanDecide(kb?.id);
   const pendingAction = useMutation({
+    mutationKey: ["review-pending", kb?.id],
     mutationFn: ({
       id,
       action,
@@ -1723,12 +1746,14 @@ export function Review() {
       id: string;
       action: "confirm" | "reject";
     }) => api.decidePending(kb!.id, id, action),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: () => {
       invalidate();
       queryClient.invalidateQueries({ queryKey: ["pending", kb?.id] });
     },
   });
   const defectAction = useMutation({
+    mutationKey: ["review-defect", kb?.id],
     mutationFn: ({
       id,
       resolution,
@@ -1736,9 +1761,11 @@ export function Review() {
       id: string;
       resolution: "fixed" | "accepted";
     }) => api.decideDefect(kb!.id, id, resolution),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: invalidate,
   });
   const alignmentPhraseAction = useMutation({
+    mutationKey: ["review-alignment-phrase", kb?.id],
     mutationFn: ({
       id,
       property,
@@ -1758,12 +1785,15 @@ export function Review() {
     onSettled: invalidate,
   });
   const alignmentRuleAction = useMutation({
+    mutationKey: ["review-alignment-rule", kb?.id],
     mutationFn: ({ id, approve }: { id: string; approve: boolean }) =>
       api.decideAlignmentRule(kb!.id, id, approve),
     onSuccess: () => toast.success(S.review.alignmentRuleAccepted),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: invalidate,
   });
   const alignmentKindWordAction = useMutation({
+    mutationKey: ["review-alignment-kind-word", kb?.id],
     mutationFn: ({ kindWord, cls }: { kindWord: string; cls: string | null }) =>
       api.decideAlignmentKindWord(kb!.id, kindWord, cls),
     onError: (e) => toast.error(
@@ -1772,6 +1802,7 @@ export function Review() {
     onSettled: invalidate,
   });
   const errataAction = useMutation({
+    mutationKey: ["review-errata", kb?.id],
     mutationFn: ({ id, approve }: { id: string; approve: boolean }) =>
       api.decideErrata(kb!.id, id, approve),
     onSuccess: () => toast.success(S.review.errataDecided),
@@ -1779,6 +1810,7 @@ export function Review() {
     onSettled: invalidate,
   });
   const violationAction = useMutation({
+    mutationKey: ["review-violation", kb?.id],
     mutationFn: ({
       id,
       resolution,
@@ -1795,13 +1827,17 @@ export function Review() {
   // **Zero and zero are not the same**: with no axioms, say 'nothing to judge against', not 'no contradictions found'
   const runCheck = useMutation({
     mutationFn: () => api.runConsistencyCheck(kb!.id),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: invalidate,
   });
   const revert = useMutation({
+    mutationKey: ["review-revert", kb?.id],
     mutationFn: (mergeId: string) => api.revertMerge(kb!.id, mergeId),
+    onError: (err: Error) => toast.error(err.message),
     onSettled: invalidate,
   });
   const conflictAction = useMutation({
+    mutationKey: ["review-conflict", kb?.id],
     mutationFn: ({
       id,
       action,
@@ -1825,6 +1861,7 @@ export function Review() {
   });
 
   const closeFactAction = useMutation({
+    mutationKey: ["review-close-fact", kb?.id],
     mutationFn: ({
       id,
       validTo,
@@ -2223,8 +2260,7 @@ export function Review() {
                       key={c.id}
                       conflict={c}
                       busy={
-                        conflictAction.isPending &&
-                        conflictAction.variables?.id === c.id
+                        pendingConflicts.has(c.id)
                       }
                       onResolve={(action, closeAt, closeAtPrecision) =>
                         conflictAction.mutate({
@@ -2246,10 +2282,8 @@ export function Review() {
                       key={fact.id}
                       fact={fact}
                       busy={
-                        (factAction.isPending &&
-                          factAction.variables?.id === fact.id) ||
-                        (closeFactAction.isPending &&
-                          closeFactAction.variables?.id === fact.id)
+                        (pendingFactActions.has(fact.id)) ||
+                        (pendingClosures.has(fact.id))
                       }
                       onReject={() =>
                         factAction.mutate({ id: fact.id, action: "reject" })
@@ -2270,8 +2304,7 @@ export function Review() {
                       fact={fact}
                       canDecide={canDecidePending}
                       busy={
-                        pendingAction.isPending &&
-                        pendingAction.variables?.id === fact.id
+                        pendingPendingActions.has(fact.id)
                       }
                       onConfirm={() =>
                         pendingAction.mutate({ id: fact.id, action: "confirm" })
@@ -2291,8 +2324,7 @@ export function Review() {
                       key={fact.id}
                       fact={fact}
                       busy={
-                        factAction.isPending &&
-                        factAction.variables?.id === fact.id
+                        pendingFactActions.has(fact.id)
                       }
                       onConfirm={() =>
                         factAction.mutate({ id: fact.id, action: "confirm" })
@@ -2317,8 +2349,7 @@ export function Review() {
                       key={d.id}
                       defect={d}
                       busy={
-                        defectAction.isPending &&
-                        defectAction.variables?.id === d.id
+                        pendingDefects.has(d.id)
                       }
                       onDecide={(resolution) =>
                         defectAction.mutate({ id: d.id, resolution })
@@ -2339,7 +2370,7 @@ export function Review() {
                     <ErrataRow
                       key={item.id}
                       item={item}
-                      busy={errataAction.isPending && errataAction.variables?.id === item.id}
+                      busy={pendingErrata.has(item.id)}
                       onDecide={(approve) => errataAction.mutate({ id: item.id, approve })}
                     />
                   ))}
@@ -2360,8 +2391,7 @@ export function Review() {
                         item={item}
                         properties={ontology.data?.relation_types ?? []}
                         busy={
-                          alignmentPhraseAction.isPending &&
-                          alignmentPhraseAction.variables?.id === item.id
+                          pendingAlignmentPhrases.has(item.id)
                         }
                         onDecide={(property, direction, marks) =>
                           alignmentPhraseAction.mutate({ id: item.id, property, direction, marks })
@@ -2372,8 +2402,7 @@ export function Review() {
                         key={item.id}
                         item={item}
                         busy={
-                          alignmentRuleAction.isPending &&
-                          alignmentRuleAction.variables?.id === item.id
+                          pendingAlignmentRules.has(item.id)
                         }
                         onDecide={(approve) => alignmentRuleAction.mutate({ id: item.id, approve })}
                       />
@@ -2383,8 +2412,7 @@ export function Review() {
                         item={item}
                         classes={ontology.data?.entity_types ?? []}
                         busy={
-                          alignmentKindWordAction.isPending &&
-                          alignmentKindWordAction.variables?.kindWord === item.kind_word
+                          pendingKindWords.has(item.kind_word)
                         }
                         onDecide={(cls) =>
                           alignmentKindWordAction.mutate({ kindWord: item.kind_word, cls })
@@ -2443,8 +2471,7 @@ export function Review() {
                     <ViolationRow
                       violation={v}
                       busy={
-                        violationAction.isPending &&
-                        violationAction.variables?.id === v.id
+                        pendingViolations.has(v.id)
                       }
                       onDecide={(resolution, opts) =>
                         violationAction.mutate({ id: v.id, resolution, opts })
@@ -2481,7 +2508,7 @@ export function Review() {
                       <AgentRow
                         key={d.id}
                         d={d}
-                        busy={agentAnswer.isPending && agentAnswer.variables?.id === d.id}
+                        busy={pendingAgentAnswers.has(d.id)}
                         onAnswer={(action, rationale) =>
                           agentAnswer.mutate({ id: d.id, action, rationale })
                         }
@@ -2501,7 +2528,7 @@ export function Review() {
                       <MergeRow
                         key={m.id}
                         merge={m}
-                        busy={revert.isPending && revert.variables === m.id}
+                        busy={pendingReverts.has(m.id)}
                         onRevert={() => revert.mutate(m.id)}
                       />
                     ))}
