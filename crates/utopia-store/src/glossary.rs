@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use sqlx::PgPool;
-use utopia_core::AppResult;
+use utopia_core::{AppError, AppResult};
 use utopia_extract::GlossaryEntry;
 use uuid::Uuid;
 
@@ -32,18 +32,47 @@ pub async fn save(pool: &PgPool, kb_id: Uuid, entry: &GlossaryEntry) -> AppResul
     Ok(id)
 }
 
-/// The base's entries, ordered by term without regard to case.
-pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<GlossaryEntry>> {
-    let rows: Vec<(String, String, Vec<String>)> = sqlx::query_as(
-        "SELECT term, note, heard_as FROM glossary_terms WHERE kb_id = $1 ORDER BY lower(term)",
+/// An entry as the base keeps it, with the id a caller removes it by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlossaryTerm {
+    pub id: Uuid,
+    pub entry: GlossaryEntry,
+}
+
+/// The base's entries with their ids, ordered by term without regard to case.
+pub async fn list_terms(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<GlossaryTerm>> {
+    let rows: Vec<(Uuid, String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT id, term, note, heard_as FROM glossary_terms WHERE kb_id = $1 ORDER BY lower(term)",
     )
     .bind(kb_id)
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(term, note, heard_as)| GlossaryEntry { term, note, heard_as })
+        .map(|(id, term, note, heard_as)| GlossaryTerm {
+            id,
+            entry: GlossaryEntry { term, note, heard_as },
+        })
         .collect())
+}
+
+/// The base's entries, ordered by term without regard to case.
+pub async fn list(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<GlossaryEntry>> {
+    let terms = list_terms(pool, kb_id).await?;
+    Ok(terms.into_iter().map(|term| term.entry).collect())
+}
+
+/// Removes an entry of this base; NotFound when the base has no such entry.
+pub async fn delete(pool: &PgPool, kb_id: Uuid, term_id: Uuid) -> AppResult<()> {
+    let removed = sqlx::query("DELETE FROM glossary_terms WHERE kb_id = $1 AND id = $2")
+        .bind(kb_id)
+        .bind(term_id)
+        .execute(pool)
+        .await?;
+    match removed.rows_affected() {
+        0 => Err(AppError::NotFound),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `name` is a word the base's glossary says speech-to-text mishears, and not the entry's own term or the entity's own name.
