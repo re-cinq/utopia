@@ -63,9 +63,9 @@ that is a heard-as form and an entity named by its term, in either direction.
 **5. The duplicates card can add to the glossary.** Removing an alias offers "remove and add as a mishearing of
 <primary name>", which adds the word to that term's entry and creates the entry if there is none.
 
-**6. Nothing is extracted again on its own.** A glossary change applies to extractions from then on. After a save,
-the page lists the entities that carry a term's heard-as forms, so a person can merge or rename them with the card's
-tools. Re-extracting old documents stays a separate, manual step.
+**6. Nothing is extracted again on its own.** A glossary change applies to extractions from then on. Entities that
+already carry a heard-as name surface on the duplicates card, where a person merges them under the term's name and
+removes the misheard aliases. Re-extracting old documents stays a separate, manual step.
 
 ## How it was checked before it was built
 
@@ -111,3 +111,4 @@ Real chunks from production went through the exact prompt of `build_open_message
   arrived as text.
 - Proposing glossary entries automatically, for example from merges people made.
 - Re-extracting the documents a new entry affects.
+- A list, after a save, of the entities that carry a term's heard-as forms.
