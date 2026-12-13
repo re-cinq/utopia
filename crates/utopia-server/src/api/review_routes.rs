@@ -1298,7 +1298,7 @@ pub async fn alignment_phrases(
         None => None,
         // By the key alone: the ontology listing counts the base's facts (RC-011), and this read is paged
         Some(key) => Some(
-            utopia_store::ontology::relation_type_by_key(&state.pool, kb_id, key)
+            utopia_store::ontology::relation_type_by_key(&state.interactive_pool, kb_id, key)
                 .await?
                 .map(|(id, _)| id)
                 .ok_or_else(|| {
@@ -1308,8 +1308,9 @@ pub async fn alignment_phrases(
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
+    // A read a service repeats: on the read pool, with its statement timeout (`504 timed_out`)
     let (bindings, total) = utopia_store::phrase_bindings::find(
-        &state.pool,
+        &state.interactive_pool,
         kb_id,
         phrase.as_deref(),
         relation,

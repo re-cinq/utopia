@@ -72,14 +72,18 @@ pub async fn job_in_kb(
 /// documents being parsed or extracted, and a job id says nothing about the jobs that job queues after itself.
 ///
 /// A token reads it as it reads the graph (0014 decision 7): any live token, Viewer on the base, and 404 for a base
-/// its `kb_ids` leave out. The answer holds kinds and counts, no payload and no error text.
+/// its `kb_ids` leave out. The answer holds kinds and counts, no payload and no error text. The role is checked on the
+/// main pool, as every route's is; the count runs on the read pool.
 pub async fn queue_in_kb(
     State(state): State<AppState>,
     reader: SessionOrToken,
     Path(kb_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_reader_kb(&state, &reader, kb_id).await?;
-    let kinds = utopia_store::jobs::pending_by_kind(&state.pool, kb_id).await?;
+    // On the read pool: the query passes over the pending jobs of every base, and callers ask again and again while
+    // a backlog lasts. On the main pool they would take connections from the workers they wait for. Past the pool's
+    // statement timeout the answer is `504 timed_out`: ask again later
+    let kinds = utopia_store::jobs::pending_by_kind(&state.interactive_pool, kb_id).await?;
     let sum = |count: fn(&utopia_store::jobs::PendingKind) -> i64| -> i64 {
         kinds.iter().map(count).sum()
     };

@@ -131,6 +131,23 @@ included, is `422 unknown_origin`.
   total, and they are not meant to: `origin=statement` at zero says the recompute has retired the relation's
   statement-made rows, whatever the edge sets hold.
 
+### The three reads run on the read pool
+
+The queue read, the phrase read and the facts read narrowed by `origin` go through the interactive pool
+(`AppState::interactive_pool`): few connections, and a statement timeout the server enforces. A service asks them
+again and again while a backlog lasts, and on the main pool each question would take a connection from the workers
+it waits for. Past the timeout, or when the pool frees no connection in time, the answer is `504` with the code
+`timed_out`: ask again later. The role check stays on the main pool, as every route's does, and the facts read
+without `origin` stays where it was.
+
+### The count by origin and the write check are not the same condition
+
+`origin=edge_set` counts **live** facts of the relation that a member row stands on. The check that refuses a
+token's binding (`relation_written_as_edges`) asks for **any** member row on a fact of the relation, live or voided.
+A person who voids an edge fact by hand (a rejection) leaves its member row, so the count can be 0 while the binding
+is still refused. The caller's rule covers it: refused, push again, which writes the set again or deletes it and
+takes the member row along, then bind.
+
 ## Consequences
 
 - The move of RC-055 can run as a job with one write token of an Editor: find by property, unbind, wait on the queue,

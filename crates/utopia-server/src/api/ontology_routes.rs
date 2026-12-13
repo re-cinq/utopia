@@ -270,15 +270,16 @@ pub async fn list_relation_facts_evidence(
             })?,
         ),
     };
-    let (rows, total) = utopia_store::graph::facts_by_predicate(
-        &state.pool,
-        kb_id,
-        type_id,
-        origin,
-        per,
-        page * per,
-    )
-    .await?;
+    // Narrowed by origin it is what a service polls while a relation moves (RC-070): that read goes through the read
+    // pool and its statement timeout. Without the parameter it stays where it was, for the relation panel
+    let pool = if origin.is_some() {
+        &state.interactive_pool
+    } else {
+        &state.pool
+    };
+    let (rows, total) =
+        utopia_store::graph::facts_by_predicate(pool, kb_id, type_id, origin, per, page * per)
+            .await?;
     let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
     let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
     let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
