@@ -171,6 +171,7 @@ export function EntityHistory({ kbId, entityId }: { kbId: string; entityId: stri
   const q = useQuery({
     queryKey: ["entityHistory", kbId, entityId, page],
     queryFn: () => api.entityHistory(kbId, entityId, page, PER),
+    placeholderData: (previous) => previous,
   });
 
   const total = q.data?.total ?? 0;

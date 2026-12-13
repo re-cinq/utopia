@@ -777,6 +777,7 @@ export function Pager({
       </span>
       <button
         onClick={() => onPage(safe - 1)}
+        aria-label={S.library.previousPage}
         disabled={safe === 0}
         className="u-btn u-btn-ghost h-7 w-7 grid place-items-center"
       >
@@ -784,6 +785,7 @@ export function Pager({
       </button>
       <button
         onClick={() => onPage(safe + 1)}
+        aria-label={S.library.nextPage}
         disabled={safe >= pageCount - 1}
         className="u-btn u-btn-ghost h-7 w-7 grid place-items-center"
       >
@@ -1127,7 +1129,7 @@ export function EmptyState({
 
 /* ---------- Loading / Skeleton / Spinner / ErrorText ---------- */
 export function Loading({ children }: { children: ReactNode }) {
-  return <div className="p-8 text-body text-ink-2">{children}</div>;
+  return <div role="status" className="p-8 text-body text-ink-2">{children}</div>;
 }
 
 /** A skeleton bar. **Use it for things whose shape is known**: a title row, a color dot, a column of tree.

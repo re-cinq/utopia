@@ -15,6 +15,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRouter, createRootRoute, createRoute, RouterProvider, Outlet } from '@tanstack/react-router';
 import { Review } from '/src/pages/Review.tsx';
 import { docSearch } from '/src/quotes.ts';
+import { ToastHost } from '/src/toast.tsx';
 const parent = createRootRoute({ component: Outlet });
 const app = createRoute({ getParentRoute: () => parent, id: 'app', component: Outlet });
 const kb = createRoute({ getParentRoute: () => app, path: '/kb/$kbId', component: Outlet });
@@ -26,7 +27,7 @@ const doc = createRoute({ getParentRoute: () => kb, path: 'doc/$docId',
 const router = createRouter({ routeTree: parent.addChildren([app.addChildren([kb.addChildren([review, doc])])]) });
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
 createRoot(document.getElementById('root')).render(
-  React.createElement(QueryClientProvider, { client }, React.createElement(RouterProvider, { router })),
+  React.createElement(QueryClientProvider, { client }, React.createElement(RouterProvider, { router }), React.createElement(ToastHost)),
 );
 `;
 const fixture = {
@@ -95,7 +96,7 @@ const loreGlossaryTerm = {
   id: "g-1", term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Lord"],
 };
 
-async function openReview(t, item, { glossary = [loreGlossaryTerm], glossaryStatus = 200 } = {}) {
+async function openReview(t, item, { glossary = [loreGlossaryTerm], glossaryStatus = 200, items = [item], decideDelayMs = 0, decideRefusal = null } = {}) {
   const server = await createServer({
     root, configFile: false, plugins: [fixture],
     resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
@@ -124,6 +125,8 @@ async function openReview(t, item, { glossary = [loreGlossaryTerm], glossaryStat
     if (pathname === "/api/v1/kbs/one/readiness") return route.fulfill({ json: {} });
     if (route.request().method() === "POST" && pathname.startsWith("/api/v1/kbs/one/review/")) {
       decisions.push({ pathname, body: route.request().postDataJSON() });
+      if (decideDelayMs) await new Promise((resolve) => setTimeout(resolve, decideDelayMs));
+      if (decideRefusal) return route.fulfill({ status: 409, json: decideRefusal });
       return route.fulfill({ json: { ok: true } });
     }
     if (route.request().method() === "POST" && /^\/api\/v1\/kbs\/one\/facts\/[^/]+\/reject$/.test(pathname)) {
@@ -139,7 +142,7 @@ async function openReview(t, item, { glossary = [loreGlossaryTerm], glossaryStat
       return route.fulfill({ json: glossary });
     }
     if (pathname === "/api/v1/kbs/one/review") {
-      return route.fulfill({ json: { counts, queue: "duplicates", items: [item] } });
+      return route.fulfill({ json: { counts, queue: "duplicates", items } });
     }
     return route.fulfill({ json: {} });
   });
@@ -271,5 +274,47 @@ test("Duplicate card offers no mishearing removal and sends no glossary PUT when
   await page.getByText("Remove this name?").waitFor();
   assert.equal(await page.getByRole("button", { name: "Remove and add as a mishearing of Lore", exact: true }).count(), 0);
   assert.deepEqual(glossaryPuts, []);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card pair-1 stays disabled and decided once when pair-2 is merged while pair-1 is still pending", { timeout: 45_000 }, async (t) => {
+  const { page, errors, decisions } = await openReview(t, duplicate, {
+    items: [duplicate, misheardTitle], decideDelayMs: 1_500,
+  });
+  const cardOf = (name) => page.locator("div.glass").filter({ hasText: name })
+    .filter({ has: page.getByRole("button", { name: "Keep separate", exact: true }) }).last();
+  const pairOne = cardOf("Lore project");
+  const pairTwo = cardOf("Lore product");
+  await pairTwo.waitFor();
+  const decidedPair = (id) => page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url().endsWith(`/review/${id}`));
+  const responses = Promise.all([decidedPair("pair-1"), decidedPair("pair-2")]);
+  await pairOne.getByRole("button", { name: "Merge as Lore", exact: true }).click();
+  await pairTwo.getByRole("button", { name: "Merge as Laura", exact: true }).click();
+  await page.waitForFunction(() => [...document.querySelectorAll("button")]
+    .filter((button) => /^Merge as (Laura|Lore product)$/.test(button.textContent.trim()))
+    .every((button) => button.disabled));
+  assert.deepEqual(
+    [
+      await pairOne.getByRole("button", { name: "Merge as Lore", exact: true }).isDisabled(),
+      await pairOne.getByRole("button", { name: "Merge as Lore project", exact: true }).isDisabled(),
+      await pairOne.getByRole("button", { name: "Keep separate", exact: true }).isDisabled(),
+    ],
+    [true, true, true],
+  );
+  await responses;
+  assert.deepEqual(decisions.map((decision) => decision.pathname).sort(), [
+    "/api/v1/kbs/one/review/pair-1",
+    "/api/v1/kbs/one/review/pair-2",
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card shows This pair was already decided when Keep separate is refused with 409 review_decided", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, duplicate, {
+    decideRefusal: { error: "This pair was already decided", code: "review_decided" },
+  });
+  await page.getByRole("button", { name: "Keep separate", exact: true }).click();
+  await page.getByText("This pair was already decided", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 });

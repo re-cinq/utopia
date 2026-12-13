@@ -2,8 +2,9 @@
    (extraction settings, retention policy, library-level tokens...). Access control is enforced by the API (library admin to start).
    Rendering the sections mutually exclusive also fixes the stacking bug where dropdown popovers were covered by later glass cards (backdrop-filter forms its own stacking
    context). */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePendingIds } from "../usePendingIds";
 import { useParams, useNavigate } from "@tanstack/react-router";
 import {
   History as HistoryIcon,
@@ -20,6 +21,7 @@ import { api, type AuditEvent } from "../api";
 import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { LANG_NAMES, S } from "../i18n";
 import { toast } from "../toast";
+import { useGuardedMutate } from "../useGuardedMutate";
 import {
   Button,
   Checkbox,
@@ -174,7 +176,6 @@ export function KbSettings() {
       queryClient.invalidateQueries({ queryKey: ["kbs"] });
       navigate({ to: "/kb/$kbId/library", params: { kbId } });
     },
-    onError: (e) => setError((e as Error).message),
   });
 
   if (!kbId || kb.isPending) return <Loading>{S.nav.loading}</Loading>;
@@ -516,6 +517,7 @@ export function KbSettings() {
               confirmLabel={S.kbset.deleteBtn}
               cancelLabel={S.library.cancel}
               busy={removeKb.isPending}
+              error={removeKb.error?.message}
               onConfirm={() => removeKb.mutate()}
               onCancel={() => setConfirmingDelete(false)}
             />
@@ -697,7 +699,6 @@ function KbGlossary({ kbId }: { kbId: string }) {
   const [note, setNote] = useState("");
   const [heardAs, setHeardAs] = useState("");
 
-  const saving = useRef(false);
   const save = useMutation({
     mutationFn: () =>
       api.saveGlossaryTerm(kbId, {
@@ -708,8 +709,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
           .map((alias) => alias.trim())
           .filter(Boolean),
       }),
-    onMutate: () => { saving.current = true; },
-    onSettled: () => { saving.current = false; },
+    onMutate: () => remove.reset(),
     onSuccess: () => {
       setTerm("");
       setNote("");
@@ -717,6 +717,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
       queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
     },
   });
+  const saveOnce = useGuardedMutate(save);
   const [armedId, setArmedId] = useState<string | null>(null);
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteGlossaryTerm(kbId, id),
@@ -738,7 +739,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
         <Field label={S.kbset.glossaryHeardAs} hint={S.kbset.glossaryHeardAsHint}>
           <Input value={heardAs} onChange={(e) => setHeardAs(e.target.value)} />
         </Field>
-        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => { if (!saving.current) { remove.reset(); save.mutate(); } }}>
+        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => saveOnce()}>
           {S.kbset.glossarySave}
         </Button>
         {failure && (
@@ -813,11 +814,17 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
       setAddUserId("");
       invalidate();
     },
+    onError: (err: Error) => toast.error(err.message),
   });
   const remove = useMutation({
+    mutationKey: ["kb-member-remove", kbId],
     mutationFn: (userId: string) => api.removeKbMember(kbId, userId),
     onSuccess: invalidate,
+    onError: (err: Error) => toast.error(err.message),
   });
+  const removeOnce = useGuardedMutate(remove, (userId) => userId);
+  const removingMemberIds = usePendingIds<string>(["kb-member-remove", kbId], (userId) => userId);
+
 
   // On an open library, a `role=viewer` row is **equivalent to having no row**: read access is already available to everyone,
   // and the record grants nothing. So the list keeps only people who actually have write access.
@@ -839,8 +846,6 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
         m.display_name.toLowerCase().includes(q) ||
         m.email.toLowerCase().includes(q),
     );
-
-  if (members.isError) return null;
 
   return (
     <div className="space-y-3">
@@ -877,6 +882,15 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
       </div>
 
       {/* One table, each column's width fixed: role and action each sit in their own column, not drifting with name length */}
+      {members.isError && (
+        <div role="alert" className="text-small text-danger">
+          {members.error.message}
+        </div>
+      )}
+      {members.isPending && (
+        <p role="status" className="text-small text-ink-2">{S.nav.loading}</p>
+      )}
+      {members.isSuccess && (
       <div className="glass overflow-hidden rounded-panel">
         <Table>
           <THead>
@@ -914,7 +928,11 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
                   )}
                 </Td>
                 <Td className="whitespace-nowrap text-right">
-                  <LinkButton tone="danger" onClick={() => remove.mutate(m.user_id)}>
+                  <LinkButton
+                    tone="danger"
+                    disabled={removingMemberIds.has(m.user_id)}
+                    onClick={() => removeOnce(m.user_id)}
+                  >
                     {S.kbset.remove}
                   </LinkButton>
                 </Td>
@@ -933,6 +951,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
           </p>
         )}
       </div>
+      )}
 
     {/* Add an existing account to this library. **The picker also stays resident in the dialog**: when no one can be added,
         it says so itself (SearchSelect has a noMatches empty state); the control disappearing would read as 'broken' */}

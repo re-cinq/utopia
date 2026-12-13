@@ -808,6 +808,8 @@ export const zh: Strings = {
     deleteSourceHint: "文档会保留，并移入「上传」。",
     newSourceTitle: "新建来源",
     iconLabel: "图标",
+    previousPage: "上一页",
+    nextPage: "下一页",
     pageOf: (from: number, to: number, total: number) =>
       `${from}–${to} / 共 ${total}`,
     syncHistory: "历史",
