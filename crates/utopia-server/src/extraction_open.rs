@@ -111,6 +111,7 @@ async fn call_and_parse_one_chunk(
     chunk: &ChunkForExtract,
     opening: Option<&str>,
     known: &[KnownEntity],
+    glossary: &[utopia_extract::GlossaryEntry],
     pushed: bool,
     carried_entities: &HashMap<String, Uuid>,
     unextracted: &mut Vec<(i32, String)>,
@@ -124,7 +125,7 @@ async fn call_and_parse_one_chunk(
             _ => anyhow::bail!("Chat model not configured; cannot extract"),
         };
         let messages =
-            utopia_extract::open::build_open_messages(filename, known, opening, &[], &chunk.text);
+            utopia_extract::open::build_open_messages(filename, known, opening, glossary, &chunk.text);
         // Temperature 0: verbatim copying should not depend on sampling. When the endpoint defaults to 1.0, two replies for the same chunk differ in density by three times
         let reply = match chat_retrying_rate_limits_at(
             state,
@@ -1319,6 +1320,7 @@ pub(crate) async fn run_open(
     // between chunks: the scope of a date is read from the headings in its own chunk's text, which still holds when chunks are extracted in parallel (#588)
     let mut time_entries: Vec<utopia_extract::time::TimeEntry> = Vec::new();
     let mut extracted_chunks: Vec<Uuid> = Vec::new();
+    let glossary = utopia_store::glossary::list(pool, kb_id).await?;
     for chunk in chunks.iter() {
         // If taken over, exit quietly (re-extraction bumps the epoch): the check comes before calling the model
         if utopia_store::documents::extract_epoch(pool, document_id).await? != my_epoch {
@@ -1366,6 +1368,7 @@ pub(crate) async fn run_open(
             chunk,
             opening,
             shown,
+            &glossary,
             pushed,
             &carried_entities.by_key,
             &mut unextracted,
