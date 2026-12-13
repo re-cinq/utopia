@@ -241,6 +241,78 @@ pub async fn signature_of(
     .await?)
 }
 
+/// One signature's judgment as a caller outside the alignment queue reads it (RC-070): the id the phrase decision
+/// takes, the signature, and what it stands bound to.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct BindingView {
+    pub id: Uuid,
+    pub phrase: String,
+    /// Key of the subject's class; none while its category word is bound to no class
+    pub subject_class: Option<String>,
+    pub object_class: Option<String>,
+    pub object_is_value: bool,
+    /// bound / none / undecided
+    pub status: String,
+    /// Key of the property the signature is bound to; none unless `status` is `bound`
+    pub property: Option<String>,
+    /// forward / reverse; none unless `status` is `bound`
+    pub direction: Option<String>,
+    pub marks: Option<String>,
+    /// agent / person / ontology
+    pub decided_by: String,
+    pub decided_at: DateTime<Utc>,
+    /// Live statements under the signature when it was judged
+    pub statement_count: i32,
+    /// Why a machine's judgment did not bind (`votes.reason`): `too_many_statements`, `no_longer_declared`,
+    /// `relation_written_as_edges`
+    pub reason: Option<String>,
+}
+
+/// The judgments of a base, narrowed to one phrase, to the signatures bound to one property, or to both (RC-070).
+/// `phrase` is normalized as a judgment's is; a signature a person unbound keeps its phrase and its id, so it is
+/// found again by its phrase. Ordered by phrase and id; the second value is the count before paging.
+pub async fn find(
+    pool: &PgPool,
+    kb_id: Uuid,
+    phrase: Option<&str>,
+    relation_type_id: Option<Uuid>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<BindingView>, i64)> {
+    const WHERE: &str = "b.kb_id = $1 AND ($2::text IS NULL OR b.phrase = $2)
+                         AND ($3::uuid IS NULL OR (b.status = 'bound' AND b.relation_type_id = $3))";
+    let phrase = phrase.map(normalize);
+    let rows = sqlx::query_as(&format!(
+        "SELECT b.id, b.phrase, st.key AS subject_class, ot.key AS object_class, b.object_is_value,
+                b.status, CASE WHEN b.status = 'bound' THEN p.key END AS property,
+                CASE WHEN b.status = 'bound' THEN b.direction END AS direction, b.marks,
+                b.decided_by, b.decided_at, b.statement_count, b.votes->>'reason' AS reason
+           FROM phrase_bindings b
+      LEFT JOIN entity_types st ON st.id = b.subject_type_id
+      LEFT JOIN entity_types ot ON ot.id = b.object_type_id
+      LEFT JOIN relation_types p ON p.id = b.relation_type_id
+          WHERE {WHERE}
+          ORDER BY b.phrase, b.id
+          LIMIT $4 OFFSET $5"
+    ))
+    .bind(kb_id)
+    .bind(&phrase)
+    .bind(relation_type_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let total = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM phrase_bindings b WHERE {WHERE}"
+    ))
+    .bind(kb_id)
+    .bind(&phrase)
+    .bind(relation_type_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, total))
+}
+
 /// What a signature was judged to be.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Binding {

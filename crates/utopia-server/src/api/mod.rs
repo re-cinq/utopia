@@ -186,6 +186,7 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/kbs/{id}/export", get(export_routes::export))
         // Failed tasks back to the queue (#216): Editor within the database, admin globally
         .route("/kbs/{id}/jobs/failed", get(jobs_routes::failed_in_kb))
+        .route("/kbs/{id}/jobs/queue", get(jobs_routes::queue_in_kb))
         .route("/kbs/{id}/jobs/requeue", post(jobs_routes::requeue_in_kb))
         .route("/jobs/requeue", post(jobs_routes::requeue_all))
         // A task's status (0051): after a person has signed the phrase and gotten a job id, they come here to ask whether it has finished
@@ -598,6 +599,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/kbs/{id}/review/{review_id}", post(review_routes::decide))
         // Alignment queue (#725): the class of attribute and direction, and category words, which a person signs off on
         .route(
+            "/kbs/{id}/review/alignment/phrases",
+            get(review_routes::alignment_phrases),
+        )
+        .route(
             "/kbs/{id}/review/alignment/phrases/{binding_id}",
             post(review_routes::decide_alignment_phrase),
         )
@@ -743,6 +748,9 @@ mod token_ontology_tests;
 
 #[cfg(test)]
 mod token_export_tests;
+
+#[cfg(test)]
+mod token_edge_switch_tests;
 
 #[cfg(test)]
 mod glossary_routes_tests;

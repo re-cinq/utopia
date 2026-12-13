@@ -13,8 +13,9 @@ use utopia_core::models::Role;
 use utopia_store::jobs::RequeueScope;
 use uuid::Uuid;
 
+use super::documents_routes::require_reader_kb;
 use super::graph_routes::require_kb;
-use crate::auth::AuthUser;
+use crate::auth::{AuthUser, SessionOrToken};
 use crate::error::ApiResult;
 use crate::state::AppState;
 
@@ -64,6 +65,30 @@ pub async fn job_in_kb(
         .await?
         .ok_or(utopia_core::AppError::NotFound)?;
     Ok(Json(json!({ "job": job })))
+}
+
+/// What the base still has queued or running, per kind of job (RC-070). A caller that changed something and waits
+/// for the base to settle (a phrase decision's recompute, a re-attestation) asks here: `readiness` counts only
+/// documents being parsed or extracted, and a job id says nothing about the jobs that job queues after itself.
+///
+/// A token reads it as it reads the graph (0014 decision 7): any live token, Viewer on the base, and 404 for a base
+/// its `kb_ids` leave out. The answer holds kinds and counts, no payload and no error text.
+pub async fn queue_in_kb(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path(kb_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let kinds = utopia_store::jobs::pending_by_kind(&state.pool, kb_id).await?;
+    let sum = |count: fn(&utopia_store::jobs::PendingKind) -> i64| -> i64 {
+        kinds.iter().map(count).sum()
+    };
+    Ok(Json(json!({
+        "queued": sum(|k| k.queued),
+        "scheduled": sum(|k| k.scheduled),
+        "running": sum(|k| k.running),
+        "kinds": kinds,
+    })))
 }
 
 pub async fn requeue_in_kb(

@@ -247,6 +247,9 @@ pub struct RelationFactsQuery {
     pub page: i64,
     #[serde(default = "default_per")]
     pub per: i64,
+    /// `statement` or `edge_set`: only the facts that writer holds (RC-070). Absent = every fact of the relation
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 pub async fn list_relation_facts_evidence(
@@ -258,9 +261,21 @@ pub async fn list_relation_facts_evidence(
     require_reader_kb(&state, &reader, kb_id).await?;
     let per = q.per.clamp(1, 100);
     let page = q.page.max(0);
-    let (rows, total) =
-        utopia_store::graph::facts_by_predicate(&state.pool, kb_id, type_id, per, page * per)
-            .await?;
+    let origin = match q.origin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(utopia_store::graph::FactOrigin::parse(raw).ok_or_else(|| {
+            AppError::invalid("unknown_origin", "origin is statement or edge_set")
+        })?),
+    };
+    let (rows, total) = utopia_store::graph::facts_by_predicate(
+        &state.pool,
+        kb_id,
+        type_id,
+        origin,
+        per,
+        page * per,
+    )
+    .await?;
     let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
     let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
     let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =

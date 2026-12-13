@@ -45,6 +45,7 @@
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.
 mod a_base_keeps_a_glossary;
+mod a_base_says_what_it_still_has_queued;
 mod a_batch_decides_like_a_person;
 mod a_batch_gathers_its_neighbours_in_order;
 mod a_bound_statement_becomes_a_typed_fact;

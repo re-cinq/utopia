@@ -8,6 +8,7 @@ use utopia_core::models::Role;
 use utopia_store::resolution::{ReviewDecision, ReviewVerdict};
 use uuid::Uuid;
 
+use super::documents_routes::require_reader_kb;
 use super::graph_routes::require_kb;
 use crate::auth::{AuthUser, SessionOrToken};
 use crate::error::ApiResult;
@@ -1251,12 +1252,87 @@ pub async fn decide_alignment_rule(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct AlignmentPhrasesQuery {
+    /// The phrase of the signatures to find, in any case and spacing
+    #[serde(default)]
+    pub phrase: Option<String>,
+    /// Key of a property: only the signatures bound to it now
+    #[serde(default)]
+    pub property: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+/// The judgments on a phrase, or the signatures bound to a property, each with the id the phrase decision takes
+/// (RC-070). The alignment queue lists only signatures that wait for a person; a caller that moves a relation
+/// from statements to edge sets (RC-055) has to find the ones that stand bound, and later the ones it unbound.
+///
+/// A token reads it as it reads the ontology (0014 decision 7): any live token, Viewer on the base, and 404 for a
+/// base its `kb_ids` leave out. One of the two filters is required, so the answer is about one phrase or one property.
+pub async fn alignment_phrases(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path(kb_id): Path<Uuid>,
+    Query(q): Query<AlignmentPhrasesQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let given = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let (phrase, property) = (given(&q.phrase), given(&q.property));
+    if phrase.is_none() && property.is_none() {
+        return Err(utopia_core::AppError::invalid(
+            "filter_required",
+            "give a phrase, a property, or both",
+        )
+        .into());
+    }
+    let relation = match &property {
+        None => None,
+        Some(key) => Some(
+            utopia_store::ontology::relation_type_views(&state.pool, kb_id)
+                .await?
+                .into_iter()
+                .find(|p| &p.key == key)
+                .map(|p| p.id)
+                .ok_or_else(|| {
+                    utopia_core::AppError::invalid("unknown_property", "no property with that key")
+                })?,
+        ),
+    };
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let (bindings, total) = utopia_store::phrase_bindings::find(
+        &state.pool,
+        kb_id,
+        phrase.as_deref(),
+        relation,
+        limit,
+        offset,
+    )
+    .await?;
+    Ok(Json(json!({ "bindings": bindings, "total": total })))
+}
+
+/// A write token can also decide (RC-070, on the terms of 0014 decision 6): the judgment is the token owner's, a
+/// person's, so no agent overwrites it, and the audit row names the token. A caller that writes a relation as edge
+/// sets (RC-055) unbinds the relation's phrase this way before its first set, and binds it again to go back
 pub async fn decide_alignment_phrase(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: SessionOrToken,
     Path((kb_id, binding_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<DecideAlignmentPhraseReq>,
 ) -> ApiResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
+    caller.require_write(Some(kb_id))?;
+    let token_id = caller.token_id();
+    let user = caller.user;
     require_kb(&state, &user, kb_id, Role::Editor).await?;
     let sig = utopia_store::phrase_bindings::signature_of(&state.pool, kb_id, binding_id)
         .await?
@@ -1345,8 +1421,11 @@ pub async fn decide_alignment_phrase(
         "alignment.phrase_decided",
         "phrase_binding",
         Some(binding_id),
-        json!({ "phrase": sig.phrase, "property": req.property, "direction": direction,
-                "marks": marks, "job_id": job_id }),
+        utopia_store::audit::via_token(
+            json!({ "phrase": sig.phrase, "property": req.property, "direction": direction,
+                    "marks": marks, "job_id": job_id }),
+            token_id,
+        ),
     )
     .await;
     state.emit_review(kb_id);
