@@ -57,7 +57,12 @@ test:
 - holds `utopia_store::test_db::LARGE_BASE` for its whole run, so these tests run one after the
   other, and
 - cleans up with `utopia_store::test_db::delete_large_organization(org)`, which runs `ANALYZE facts`
-  first, instead of its own `DELETE FROM organizations`.
+  first, instead of its own `DELETE FROM organizations`, and
+- calls `utopia_store::test_db::analyze_large_base(pool)` right after it writes the large number of
+  rows, before it reads or writes them again. A plan Postgres made earlier on the same pooled
+  connection, for a nearly empty table, is otherwise used again: a trigger on `fact_evidence` then
+  scanned all of `facts` once per new row, and the test hung whenever the pool handed it the same
+  connection twice.
 
 The `test` job stops after 40 minutes (it takes about 10). When it does, the log names each test
 that ran for over 60 seconds: start there.
