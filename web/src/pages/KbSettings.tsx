@@ -738,7 +738,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
         <Field label={S.kbset.glossaryHeardAs} hint={S.kbset.glossaryHeardAsHint}>
           <Input value={heardAs} onChange={(e) => setHeardAs(e.target.value)} />
         </Field>
-        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => { if (!saving.current) save.mutate(); }}>
+        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => { if (!saving.current) { remove.reset(); save.mutate(); } }}>
           {S.kbset.glossarySave}
         </Button>
         {failure && (
@@ -774,6 +774,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
                     onCancel={() => setArmedId(null)}
                     onConfirm={() => {
                       setArmedId(null);
+                      save.reset();
                       remove.mutate(entry.id);
                     }}
                   />

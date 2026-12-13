@@ -8,7 +8,7 @@ use utopia_extract::GlossaryEntry;
 use uuid::Uuid;
 
 /// Saves an entry; a term already there in any case is updated and takes the new spelling.
-pub async fn save(pool: &PgPool, kb_id: Uuid, entry: &GlossaryEntry) -> AppResult<Uuid> {
+pub async fn save(pool: &PgPool, kb_id: Uuid, entry: &GlossaryEntry) -> AppResult<GlossaryTerm> {
     if entry.term.trim().is_empty() {
         return Err(AppError::invalid(
             "glossary_term_blank",
@@ -21,18 +21,19 @@ pub async fn save(pool: &PgPool, kb_id: Uuid, entry: &GlossaryEntry) -> AppResul
             "A glossary entry needs a note saying what the term is",
         ));
     }
+    let mut seen = HashSet::from([entry.term.trim().to_lowercase()]);
     let heard_as: Vec<&str> = entry
         .heard_as
         .iter()
         .map(|word| word.trim())
-        .filter(|word| !word.is_empty())
+        .filter(|word| !word.is_empty() && seen.insert(word.to_lowercase()))
         .collect();
-    let (id,) = sqlx::query_as(
+    let (id, term, note, heard_as): (Uuid, String, String, Vec<String>) = sqlx::query_as(
         "INSERT INTO glossary_terms (id, kb_id, term, note, heard_as)
          VALUES ($1, $2, btrim($3), btrim($4), $5)
          ON CONFLICT (kb_id, lower(term)) DO UPDATE
          SET term = EXCLUDED.term, note = EXCLUDED.note, heard_as = EXCLUDED.heard_as, updated_at = now()
-         RETURNING id",
+         RETURNING id, term, note, heard_as",
     )
     .bind(Uuid::now_v7())
     .bind(kb_id)
@@ -41,7 +42,14 @@ pub async fn save(pool: &PgPool, kb_id: Uuid, entry: &GlossaryEntry) -> AppResul
     .bind(&heard_as)
     .fetch_one(pool)
     .await?;
-    Ok(id)
+    Ok(GlossaryTerm {
+        id,
+        entry: GlossaryEntry {
+            term,
+            note,
+            heard_as,
+        },
+    })
 }
 
 /// An entry as the base keeps it, with the id a caller removes it by.

@@ -1,7 +1,6 @@
 //! The glossary of a base: what speech-to-text mishears, listed, saved and removed over HTTP (RC-069).
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use utopia_core::models::Role;
@@ -62,16 +61,16 @@ pub async fn save(
         note: body.note,
         heard_as: body.heard_as,
     };
-    let id = utopia_store::glossary::save(&state.pool, kb_id, &entry).await?;
-    Ok(Json(GlossaryTerm { id, entry }.into()))
+    let stored = utopia_store::glossary::save(&state.pool, kb_id, &entry).await?;
+    Ok(Json(stored.into()))
 }
 
 pub async fn remove(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path((kb_id, term_id)): Path<(Uuid, Uuid)>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
     utopia_store::glossary::delete(&state.pool, kb_id, term_id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(serde_json::json!({ "ok": true })))
 }

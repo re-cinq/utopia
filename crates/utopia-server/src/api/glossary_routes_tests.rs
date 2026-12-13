@@ -74,9 +74,19 @@ impl Fixture {
         session: &str,
         body: Option<&Value>,
     ) -> anyhow::Result<(StatusCode, Value)> {
+        self.send_to("", method, session, body).await
+    }
+
+    async fn send_to(
+        &self,
+        suffix: &str,
+        method: Method,
+        session: &str,
+        body: Option<&Value>,
+    ) -> anyhow::Result<(StatusCode, Value)> {
         let request = Request::builder()
             .method(method)
-            .uri(format!("/api/v1/kbs/{}/glossary", self.kb))
+            .uri(format!("/api/v1/kbs/{}/glossary{suffix}", self.kb))
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {session}"))
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))?;
@@ -159,5 +169,67 @@ async fn forbids_a_viewer_saving_an_entry_with_403() -> anyhow::Result<()> {
         .send(Method::PUT, &fx.viewer_session, Some(&entry))
         .await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    fx.cleanup().await
+}
+
+#[tokio::test]
+async fn answers_ok_true_and_lists_nothing_when_an_editor_removes_lore() -> anyhow::Result<()> {
+    let Some(fx) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let entry = json!({
+        "term": "Lore",
+        "note": "re-cinq's software factory platform",
+        "heard_as": ["Laura"]
+    });
+    let (status, saved) = fx
+        .send(Method::PUT, &fx.editor_session, Some(&entry))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let (status, removed) = fx
+        .send_to(
+            &format!("/{}", saved["id"].as_str().unwrap_or_default()),
+            Method::DELETE,
+            &fx.editor_session,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed, json!({"ok": true}));
+
+    let (_, listed) = fx.send(Method::GET, &fx.editor_session, None).await?;
+    assert_eq!(listed, json!([]));
+    fx.cleanup().await
+}
+
+#[tokio::test]
+async fn answers_the_normalized_entry_when_an_editor_saves_padded_lore_with_duplicate_heard_as(
+) -> anyhow::Result<()> {
+    let Some(fx) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let entry = json!({
+        "term": "  Lore ",
+        "note": " re-cinq's software factory platform ",
+        "heard_as": [" Laura", "laura", "Lore", "", "Lord"]
+    });
+    let expected = json!({
+        "term": "Lore",
+        "note": "re-cinq's software factory platform",
+        "heard_as": ["Laura", "Lord"]
+    });
+    let (status, mut saved) = fx
+        .send(Method::PUT, &fx.editor_session, Some(&entry))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    saved.as_object_mut().map(|fields| fields.remove("id"));
+    assert_eq!(saved, expected);
+
+    let (_, mut listed) = fx.send(Method::GET, &fx.editor_session, None).await?;
+    for item in listed.as_array_mut().into_iter().flatten() {
+        item.as_object_mut().map(|fields| fields.remove("id"));
+    }
+    assert_eq!(listed, json!([expected]));
     fx.cleanup().await
 }

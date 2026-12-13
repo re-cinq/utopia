@@ -90,7 +90,7 @@ async function openGlossary(t, entries, { saveRefusal, saveDelayMs = 0 } = {}) {
     }
     if (method === "DELETE" && pathname.startsWith("/api/v1/kbs/one/glossary/")) {
       deletes.push({ method, pathname });
-      return route.fulfill({ status: 204 });
+      return route.fulfill({ json: { ok: true } });
     }
     return route.fulfill({ status: 404, json: { error: `unexpected ${method} ${pathname}` } });
   });
@@ -126,8 +126,10 @@ test("Glossary row Lore sends one DELETE for g-1 when removal is confirmed", { t
   await page.getByRole("button", { name: "Remove Lore" }).click();
   await Promise.all([
     page.waitForRequest((request) => request.method() === "DELETE"),
+    page.waitForResponse((response) => response.request().method() === "DELETE"),
     page.getByRole("button", { name: "Remove", exact: true }).click(),
   ]);
+  assert.equal(await page.getByRole("alert").count(), 0);
   assert.deepEqual(deletes, [{ method: "DELETE", pathname: "/api/v1/kbs/one/glossary/g-1" }]);
   assert.deepEqual(errors, []);
 });
