@@ -38,6 +38,21 @@ pub fn url() -> Option<String> {
 /// it guesses over, and each test slows the others' insert and cleanup. Holding the lock runs them one after the other.
 pub static LARGE_BASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Takes statistics of `facts` and `fact_evidence` after a test wrote a very large number of rows into them, before
+/// the next statement reads them.
+///
+/// Statistics from before the write make the planner expect a handful of rows. Worse, a plan already made on the
+/// same pooled connection is used again: the triggers on `fact_evidence` planned their lookup into `facts` for the
+/// one row of an earlier write, and with a nearly empty `facts` that lookup is a sequential scan, repeated for each
+/// of 100,000 new rows. Whether the connection was the same one decided whether CI hung. `ANALYZE` makes every plan
+/// that reads these tables be made again.
+pub async fn analyze_large_base(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    sqlx::query("ANALYZE facts, fact_evidence")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Deletes an organization whose base holds a very large number of statements, for the cleanup of a test that holds
 /// [`LARGE_BASE`].
 ///

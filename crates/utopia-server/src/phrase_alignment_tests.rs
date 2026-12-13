@@ -1860,7 +1860,9 @@ async fn the_size_limit_counts_the_statements_the_aligner_does_not_judge() -> an
         .bind(phrase_bindings::BIND_AT_ONCE_LIMIT)
         .execute(&f.pool)
         .await?;
+        utopia_store::test_db::analyze_large_base(&f.pool).await?;
         let source = f.evidence_from("statements").await?;
+        utopia_store::test_db::analyze_large_base(&f.pool).await?;
         sqlx::query(
             "DELETE FROM fact_evidence fe USING documents d
               WHERE d.id = fe.document_id AND d.source_id = $1
