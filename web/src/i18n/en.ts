@@ -2134,6 +2134,9 @@ export const en = {
     newConn: "Register a new connection",
   },
   review: {
+    names: "Names it is known by",
+    nameNoExample: "No source sentence for this name",
+    nameExampleHint: "Select a name to see the sentence it was read from",
     title: "Review",
     hint: "Duplicates & low-confidence facts",
     tabHistory: "History",

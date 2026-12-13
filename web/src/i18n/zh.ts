@@ -1868,6 +1868,9 @@ export const zh: Strings = {
     newConn: "登记新连接",
   },
   review: {
+    names: "已知名称",
+    nameNoExample: "这个名称没有来源句子",
+    nameExampleHint: "选择一个名称，查看它出自的句子",
     title: "审阅",
     hint: "重复项与低置信度事实",
     tabHistory: "历史",

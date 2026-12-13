@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { createServer } from "vite";
+
+// Run with the optional Chromium setup used by chat-pagination.test.mjs.
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.CHAT_PLAYWRIGHT_PATH || "playwright-core");
+const root = fileURLToPath(new URL("../", import.meta.url));
+const entry = `
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createRouter, createRootRoute, createRoute, RouterProvider, Outlet } from '@tanstack/react-router';
+import { Review } from '/src/pages/Review.tsx';
+import { docSearch } from '/src/quotes.ts';
+const parent = createRootRoute({ component: Outlet });
+const app = createRoute({ getParentRoute: () => parent, id: 'app', component: Outlet });
+const kb = createRoute({ getParentRoute: () => app, path: '/kb/$kbId', component: Outlet });
+const review = createRoute({ getParentRoute: () => kb, path: 'review',
+  validateSearch: (s) => ({ queue: typeof s.queue === 'string' ? s.queue : undefined,
+    item: typeof s.item === 'string' ? s.item : undefined }), component: Review });
+const doc = createRoute({ getParentRoute: () => kb, path: 'doc/$docId',
+  validateSearch: docSearch, component: () => null });
+const router = createRouter({ routeTree: parent.addChildren([app.addChildren([kb.addChildren([review, doc])])]) });
+const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+createRoot(document.getElementById('root')).render(
+  React.createElement(QueryClientProvider, { client }, React.createElement(RouterProvider, { router })),
+);
+`;
+const fixture = {
+  name: "review-ui-fixture",
+  enforce: "pre",
+  resolveId(id) {
+    if (id === "/review-ui-entry.js") return "\0review-ui-entry";
+  },
+  load(id) {
+    if (id === "\0review-ui-entry") return entry;
+  },
+  configureServer(server) {
+    server.middlewares.use(async (req, res, next) => {
+      if (!req.url?.startsWith("/kb/")) return next();
+      try {
+        res.setHeader("content-type", "text/html");
+        res.end(await server.transformIndexHtml(req.url,
+          '<html><body><div id="root"></div><script type="module" src="/review-ui-entry.js"></script></body></html>'));
+      } catch (error) {
+        next(error);
+      }
+    });
+  },
+};
+
+const counts = {
+  pending: 0, duplicates: 1, duplicates_same_type: 1, duplicates_type_conflict: 0, conflicts: 0,
+  unconfirmed: 0, lowconf: 0, mappings: 0, violations: 0, defects: 0, alignment: 0, errata: 0,
+  merges: 0, agent: 0, agent_rows: 0, agent_running: false, agent_queue: 0,
+};
+const lauraExample = {
+  quote: "Bogdan Szabo: I will look at what's missing from Laura so we can do another release.",
+  filename: "Agentic PDLC & Factory – Daily 2.vtt",
+  document_id: "doc-daily-2",
+  chunk_id: "chunk-17",
+};
+const side = (id, name, names) => ({
+  id, name, type_label: "Project", color: "#4f46e5", disambiguator: null, degree: 4, top_facts: [], names,
+});
+const duplicate = {
+  id: "pair-1",
+  score: 0.91,
+  reason: null,
+  stage: "human",
+  created_at: "2026-12-01T00:00:00Z",
+  proposal: null,
+  left: side("lore", "Lore", [
+    { fact_id: "f-lore", name: "Lore", primary: true, example: null },
+    { fact_id: "f-laura", name: "Laura", primary: false, example: lauraExample },
+    {
+      fact_id: "f-law", name: "law", primary: false,
+      example: {
+        quote: "Alice Example: The law pipeline needs one more review before we ship.",
+        filename: "Planning – Weekly 3.vtt",
+        document_id: "doc-weekly-3",
+        chunk_id: "chunk-5",
+      },
+    },
+  ]),
+  right: side("lore-project", "Lore project", [
+    { fact_id: "f-lore-project", name: "Lore project", primary: true, example: null },
+  ]),
+};
+
+async function openReview(t, item) {
+  const server = await createServer({
+    root, configFile: false, plugins: [fixture],
+    resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
+    optimizeDeps: { include: ["react/jsx-dev-runtime"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const browser = await chromium.launch({ executablePath: process.env.CHAT_CHROMIUM_PATH || undefined, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8_000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/v1/auth/me") return route.fulfill({ json: { id: "user", is_admin: true } });
+    if (pathname === "/api/v1/workspaces") return route.fulfill({ json: [{ id: "ws", name: "Workspace" }] });
+    if (pathname === "/api/v1/workspaces/ws/kbs") return route.fulfill({ json: [
+      { id: "one", name: "one", workspace_id: "ws", my_role: "owner" },
+    ] });
+    if (pathname === "/api/v1/kbs/one") return route.fulfill({ json: { id: "one", name: "one", workspace_id: "ws", my_role: "owner" } });
+    if (pathname === "/api/v1/kbs/one/readiness") return route.fulfill({ json: {} });
+    if (pathname === "/api/v1/kbs/one/review") {
+      return route.fulfill({ json: { counts, queue: "duplicates", items: [item] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
+  return { page, errors };
+}
+
+const productExample = {
+  quote: "Ludwig Pfann: And Laura is running there, and you can attach a repo.",
+  filename: "Lore introduction(1).docx",
+  document_id: "doc-intro",
+  chunk_id: "chunk-3",
+};
+const misheardTitle = {
+  ...duplicate,
+  id: "pair-2",
+  left: {
+    ...side("laura", "Laura", [
+      { fact_id: "f-laura-title", name: "Laura", primary: true, example: productExample },
+    ]),
+    type_label: "SoftwareApplication",
+  },
+  right: side("lore-product", "Lore product", [
+    { fact_id: "f-lore-product", name: "Lore product", primary: true, example: null },
+  ]),
+};
+
+test("Duplicate card shows Laura's quote and passage link when its name chip is activated", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, duplicate);
+  await page.getByText("Lore project", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByText(lauraExample.quote).waitFor();
+  const passage = page.getByRole("link", { name: /Agentic PDLC & Factory – Daily 2\.vtt/ });
+  const href = new URL(await passage.getAttribute("href"), "http://localhost");
+  assert.equal(href.pathname, "/kb/one/doc/doc-daily-2");
+  assert.equal(href.searchParams.get("chunk"), "chunk-17");
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card shows the quote and passage link of primary title Laura when the title is activated", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, misheardTitle);
+  await page.getByText("Lore product", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByText(productExample.quote).waitFor();
+  const passage = page.getByRole("link", { name: /Lore introduction\(1\)\.docx/ });
+  const href = new URL(await passage.getAttribute("href"), "http://localhost");
+  assert.equal(href.pathname, "/kb/one/doc/doc-intro");
+  assert.equal(href.searchParams.get("chunk"), "chunk-3");
+  assert.deepEqual(errors, []);
+});

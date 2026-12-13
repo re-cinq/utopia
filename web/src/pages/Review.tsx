@@ -1,9 +1,9 @@
 import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
 import { useEffect, useState } from "react";
-import { LayoutDashboard } from "lucide-react";
+import { ExternalLink, LayoutDashboard } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   api,
   type AgentDecision,
@@ -20,6 +20,7 @@ import {
   type ConflictItem,
   type FactReviewItem,
   type MergeLog,
+  type NameExample,
   type PendingFactItem,
   type ReviewHistoryEvent,
   type ReviewItem,
@@ -92,7 +93,57 @@ function dateRange(from: string | null, to: string | null): string | null {
   return `${ym(from) ?? "…"} → ${ym(to) ?? S.review.ongoing}`;
 }
 
+interface NameSelection {
+  selectedFactId: string | null;
+  toggle: (factId: string) => void;
+}
+
+function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] } & NameSelection) {
+  const kbId = useKbId();
+  const selected = names.find((name) => name.fact_id === selectedFactId);
+  const example = selected?.example;
+  return (
+    <div className="mb-2">
+      <div className="flex flex-wrap items-center gap-1" aria-label={S.review.names}>
+        {names.filter((name) => !name.primary).map((name) => (
+          <Button
+            key={name.fact_id}
+            size="sm"
+            variant={name.fact_id === selectedFactId ? "primary" : "secondary"}
+            aria-pressed={name.fact_id === selectedFactId}
+            title={S.review.nameExampleHint}
+            onClick={() => toggle(name.fact_id)}
+          >
+            {name.name}
+          </Button>
+        ))}
+      </div>
+      {selected && !example && (
+        <p className="mt-1 text-fine text-ink-2">{S.review.nameNoExample}</p>
+      )}
+      {example && (
+        <div className="mt-1 rounded-cell bg-surface px-2 py-2 text-small text-ink-2">
+          <div className="whitespace-pre-wrap italic text-ink">{`“${example.quote}”`}</div>
+          <Link
+            to="/kb/$kbId/doc/$docId"
+            params={{ kbId, docId: example.document_id }}
+            search={{ chunk: example.chunk_id, quote: example.quote }}
+            className="u-hover-ink mt-2 inline-flex min-w-0 items-center gap-1 text-fine text-ink-2"
+          >
+            <span className="truncate">{example.filename}</span>
+            <ExternalLink size={11} className="shrink-0" />
+          </Link>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SideCard({ side }: { side: ReviewSide }) {
+  const [selectedFactId, setSelectedFactId] = useState<string | null>(null);
+  const toggle = (factId: string) =>
+    setSelectedFactId((current) => (current === factId ? null : factId));
+  const primaryWithExample = side.names.find((name) => name.primary && name.example);
   return (
     <div className="flex-1 min-w-0">
       {/* **Write only the name, without the color dot.** The color dot is a marker on the canvas: a screen there holds dozens of nodes,
@@ -100,9 +151,21 @@ function SideCard({ side }: { side: ReviewSide }) {
           is written in plain text ('Organization · 5 facts'); saying it again would be redundant,
           and it would push the name a fair way to the right. */}
       <div className="mb-1 flex items-center gap-2">
-        <span className="truncate text-body font-medium text-ink">
-          {side.name}
-        </span>
+        {primaryWithExample ? (
+          <Button
+            variant="ghost"
+            aria-pressed={primaryWithExample.fact_id === selectedFactId}
+            title={S.review.nameExampleHint}
+            className="h-auto min-w-0 justify-start p-0 text-body font-medium text-ink"
+            onClick={() => toggle(primaryWithExample.fact_id)}
+          >
+            <span className="truncate">{side.name}</span>
+          </Button>
+        ) : (
+          <span className="truncate text-body font-medium text-ink">
+            {side.name}
+          </span>
+        )}
         {side.disambiguator && (
           <span className="text-small text-ink-2 truncate">
             · {side.disambiguator}
@@ -113,6 +176,7 @@ function SideCard({ side }: { side: ReviewSide }) {
         {side.type_label ?? S.graph.untyped} ·{" "}
         {S.review.factsCount(side.degree)}
       </div>
+      <NameExamples names={side.names} selectedFactId={selectedFactId} toggle={toggle} />
       {side.top_facts.length > 0 ? (
         <ul className="space-y-1">
           {side.top_facts.map((f, i) => (
