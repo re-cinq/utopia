@@ -20,7 +20,6 @@ import {
   type RelationTypeView,
   type ConflictItem,
   type FactReviewItem,
-  type GlossaryTerm,
   type MergeLog,
   type NameExample,
   type PendingFactItem,
@@ -41,6 +40,7 @@ import {
   CARD_ACTIONS,
   Checkbox,
   Chip,
+  Field,
   GroupLabel,
   Input,
   LinkButton,
@@ -106,6 +106,13 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
   const selected = names.find((name) => name.fact_id === selectedFactId);
   const example = selected?.example;
   const [armed, setArmed] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [note, setNote] = useState("");
+  const resetRemoval = () => {
+    setArmed(false);
+    setAsking(false);
+    setNote("");
+  };
   const queryClient = useQueryClient();
   const remove = useMutation({
     mutationFn: (factId: string) => api.rejectFact(kbId, factId),
@@ -122,7 +129,15 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
     (entry) => entry.term.toLowerCase() === primaryName?.toLowerCase(),
   );
   const removeAsMishearing = useMutation({
-    mutationFn: async ({ entry, factId, alias }: { entry: GlossaryTerm; factId: string; alias: string }) => {
+    mutationFn: async ({
+      entry,
+      factId,
+      alias,
+    }: {
+      entry: { term: string; note: string; heard_as: string[] };
+      factId: string;
+      alias: string;
+    }) => {
       const known = entry.heard_as.some((heard) => heard.toLowerCase() === alias.toLowerCase());
       await api.saveGlossaryTerm(kbId, {
         term: entry.term,
@@ -132,6 +147,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       await api.rejectFact(kbId, factId);
     },
     onSuccess: () => {
+      resetRemoval();
       queryClient.invalidateQueries({ queryKey: ["review", kbId] });
       queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
       queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
@@ -139,18 +155,24 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
     },
     onError: (err: Error) => toast.error(err.message),
   });
+  const removalPending = remove.isPending || removeAsMishearing.isPending;
   const removal = selected && !selected.primary && (
+    <>
     <RemoveNameConfirm
       armed={armed}
-      pending={remove.isPending || removeAsMishearing.isPending}
+      pending={removalPending}
       extra={
-        glossaryEntry && primaryName && (
+        primaryName && (
           <LinkButton
             className="text-danger"
-            disabled={remove.isPending || removeAsMishearing.isPending}
+            disabled={removalPending}
             onClick={() => {
               setArmed(false);
-              removeAsMishearing.mutate({ entry: glossaryEntry, factId: selected.fact_id, alias: selected.name });
+              if (glossaryEntry) {
+                removeAsMishearing.mutate({ entry: glossaryEntry, factId: selected.fact_id, alias: selected.name });
+                return;
+              }
+              setAsking(true);
             }}
           >
             {S.review.removeAsMishearing(primaryName)}
@@ -160,12 +182,33 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       armedClassName="mt-1 flex items-center gap-2 text-fine"
       idleClassName="mt-1 text-fine"
       onArm={() => setArmed(true)}
-      onCancel={() => setArmed(false)}
+      onCancel={resetRemoval}
       onConfirm={() => {
         setArmed(false);
         remove.mutate(selected.fact_id);
       }}
     />
+    {asking && primaryName && (
+      <div className="mt-1 flex items-end gap-2 text-fine">
+        <Field label={S.review.mishearingNote(primaryName)} htmlFor="mishearing-note">
+          <Input id="mishearing-note" size="sm" value={note} onChange={(e) => setNote(e.target.value)} />
+        </Field>
+        <Button
+          size="sm"
+          disabled={!note.trim() || removalPending}
+          onClick={() =>
+            removeAsMishearing.mutate({
+              entry: { term: primaryName, note: note.trim(), heard_as: [] },
+              factId: selected.fact_id,
+              alias: selected.name,
+            })
+          }
+        >
+          {S.review.saveAsMishearing}
+        </Button>
+      </div>
+    )}
+    </>
   );
   return (
     <div className="mb-2">
@@ -178,7 +221,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
             aria-pressed={name.fact_id === selectedFactId}
             title={S.review.nameExampleHint}
             onClick={() => {
-              setArmed(false);
+              resetRemoval();
               toggle(name.fact_id);
             }}
           >
