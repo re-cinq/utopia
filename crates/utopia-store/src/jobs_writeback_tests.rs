@@ -73,8 +73,10 @@ async fn a_refused_write_retries_the_computed_result() -> anyhow::Result<()> {
 
     let result: anyhow::Result<()> = async {
         // The sequence is not rolled back with the rejected write transaction, so the count proves the first write really failed.
-        sqlx::raw_sql(&format!(
-            "CREATE SEQUENCE {object_name};
+        crate::test_db::change_jobs_schema(
+            &pool,
+            &format!(
+                "CREATE SEQUENCE {object_name};
              CREATE FUNCTION {object_name}() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
                  IF nextval('{object_name}') = 1 THEN
@@ -86,10 +88,10 @@ async fn a_refused_write_retries_the_computed_result() -> anyhow::Result<()> {
              FOR EACH ROW WHEN (OLD.id = {id} AND OLD.kind = '{kind}'
                                 AND OLD.status = 'running' AND NEW.status = 'done')
              EXECUTE FUNCTION {object_name}();",
-            id = job.id,
-            kind = job.kind,
-        ))
-        .execute(&pool)
+                id = job.id,
+                kind = job.kind,
+            ),
+        )
         .await?;
 
         tokio::time::timeout(
@@ -112,12 +114,14 @@ async fn a_refused_write_retries_the_computed_result() -> anyhow::Result<()> {
     }
     .await;
 
-    let dropped = sqlx::raw_sql(&format!(
-        "DROP TRIGGER IF EXISTS {object_name} ON jobs;
+    let dropped = crate::test_db::change_jobs_schema(
+        &pool,
+        &format!(
+            "DROP TRIGGER IF EXISTS {object_name} ON jobs;
          DROP FUNCTION IF EXISTS {object_name}();
          DROP SEQUENCE IF EXISTS {object_name};"
-    ))
-    .execute(&pool)
+        ),
+    )
     .await;
     let removed = remove(&pool, job.id).await;
     pool.close().await;

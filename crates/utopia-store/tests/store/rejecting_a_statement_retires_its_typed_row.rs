@@ -106,7 +106,9 @@ async fn rejecting_still_succeeds_when_the_recompute_cannot_be_queued() -> anyho
     let [org, ws, kb, class, who, place, fact] = std::array::from_fn(|_| Uuid::now_v7());
     let guard = format!("reject_without_queue_{}", kb.simple());
     let run = async {
-        sqlx::raw_sql(&format!(
+        utopia_store::test_db::change_jobs_schema(
+            &pool,
+            &format!(
             "INSERT INTO organizations(id,name) VALUES ('{org}','reject-no-queue');
              INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','reject-no-queue');
              INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','reject-no-queue');
@@ -123,8 +125,8 @@ async fn rejecting_still_succeeds_when_the_recompute_cannot_be_queued() -> anyho
              CREATE TRIGGER {guard} BEFORE INSERT ON jobs
                FOR EACH ROW EXECUTE FUNCTION {guard}();",
             kind = phrase_bindings::MATERIALIZE_KIND,
-        ))
-        .execute(&pool)
+            ),
+        )
         .await?;
 
         graph::reject_fact(&pool, kb, fact).await?;
@@ -153,10 +155,10 @@ async fn rejecting_still_succeeds_when_the_recompute_cannot_be_queued() -> anyho
         anyhow::Ok(())
     }
     .await;
-    sqlx::raw_sql(&format!(
-        "DROP TRIGGER IF EXISTS {guard} ON jobs; DROP FUNCTION IF EXISTS {guard}();"
-    ))
-    .execute(&pool)
+    utopia_store::test_db::change_jobs_schema(
+        &pool,
+        &format!("DROP TRIGGER IF EXISTS {guard} ON jobs; DROP FUNCTION IF EXISTS {guard}();"),
+    )
     .await?;
     sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
         .bind(kb)

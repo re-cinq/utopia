@@ -179,8 +179,7 @@ impl Fixture {
         } else {
             format!("DROP TRIGGER IF EXISTS {guard} ON jobs; DROP FUNCTION IF EXISTS {guard}();")
         };
-        sqlx::raw_sql(&sql).execute(&self.pool).await?;
-        Ok(())
+        utopia_store::test_db::change_jobs_schema(&self.pool, &sql).await
     }
 }
 
