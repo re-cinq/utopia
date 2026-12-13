@@ -190,15 +190,40 @@ test("Duplicate card shows Laura's quote and passage link when its name chip is 
   assert.deepEqual(errors, []);
 });
 
-test("Duplicate card shows the quote and passage link of primary title Laura when the title is activated", { timeout: 45_000 }, async (t) => {
+test("Duplicate card shows primary title Laura's quote and passage link without a click", { timeout: 45_000 }, async (t) => {
   const { page, errors } = await openReview(t, misheardTitle);
   await page.getByText("Lore product", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Laura", exact: true }).click();
   await page.getByText(productExample.quote).waitFor();
   const passage = page.getByRole("link", { name: /Lore introduction\(1\)\.docx/ });
   const href = new URL(await passage.getAttribute("href"), "http://localhost");
   assert.equal(href.pathname, "/kb/one/doc/doc-intro");
   assert.equal(href.searchParams.get("chunk"), "chunk-3");
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card hides primary title Laura's quote when the open title is clicked", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, misheardTitle);
+  await page.getByText(productExample.quote).waitFor();
+  await page.getByRole("button", { name: "Laura", exact: true }).click();
+  await page.getByText(productExample.quote).waitFor({ state: "hidden" });
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card switches from primary title Laura's open quote to alias Laura app's quote when the alias is clicked", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, {
+    ...misheardTitle,
+    left: {
+      ...misheardTitle.left,
+      names: [
+        ...misheardTitle.left.names,
+        { fact_id: "f-laura-app", name: "Laura app", primary: false, example: lauraExample },
+      ],
+    },
+  });
+  await page.getByText(productExample.quote).waitFor();
+  await page.getByRole("button", { name: "Laura app", exact: true }).click();
+  await page.getByText(lauraExample.quote).waitFor();
+  await page.getByText(productExample.quote).waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
 });
 
