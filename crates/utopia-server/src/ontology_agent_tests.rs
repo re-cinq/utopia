@@ -471,6 +471,32 @@ async fn a_base_with_200_open_agent_proposals_asks_the_model_nothing_until_one_i
 }
 
 #[tokio::test]
+async fn asking_the_agent_to_propose_is_refused_with_409_while_200_agent_proposals_are_open(
+) -> anyhow::Result<()> {
+    let Some(f) = Fx::new(Vec::new()).await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO ontology_proposals(id,kb_id,section,key,payload,proposed_by,status)
+         SELECT gen_random_uuid(), $1, 'relation_types', 'backlog_' || n, '{}'::jsonb, 'agent', 'open'
+         FROM generate_series(1, 200) AS n",
+    )
+    .bind(f.kb)
+    .execute(&f.pool)
+    .await?;
+    let (status, body) = f.post("/ontology/propose", json!({})).await?;
+    assert_eq!(
+        (status, body["code"].clone(), f.queued().await?),
+        (
+            StatusCode::CONFLICT,
+            json!("proposals_waiting"),
+            Vec::<String>::new()
+        )
+    );
+    f.cleanup().await
+}
+
+#[tokio::test]
 async fn cancelling_an_ontology_round_returns_its_lock() -> anyhow::Result<()> {
     let Some(f) = Fx::new(vec![json!({"p":[],"existing":[]})]).await? else {
         return Ok(());

@@ -183,6 +183,8 @@ export const en = {
     alignment_busy: "Something else is updating the same items. Nothing was saved; try again shortly.",
     proposal_stale:
       "Nothing in this proposal is left to adopt: each of its phrases or kind words is decided differently by a person or no longer appears in any statement. Reject it to clear it.",
+    proposals_waiting:
+      "The agent waits until people decide its open proposals. Accept or reject some of them first.",
   },
   /** Extra machine detail (such as the cron parser's own words) is appended after the wording */
   errDetail: (msg: string, detail: string) => `${msg} (${detail})`,

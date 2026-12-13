@@ -165,6 +165,7 @@ export const zh: Strings = {
     alignment_busy: "另一项操作正在改同样的内容，这次什么都没保存，请稍后再试。",
     proposal_stale:
       "这条提案已经没有可采纳的了：它的每个短语或类别词要么已由人另行判定，要么已不在任何陈述里。拒绝它就能清掉。",
+    proposals_waiting: "智能体会等人们处理完它的待定提案后再继续。请先接受或拒绝其中一些。",
   },
   errDetail: (msg: string, detail: string) => `${msg}（${detail}）`,
   toast: {

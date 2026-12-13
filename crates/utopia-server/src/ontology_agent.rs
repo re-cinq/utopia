@@ -130,6 +130,14 @@ struct Merged {
     serves: Vec<Uuid>,
 }
 
+pub(crate) async fn proposals_wait_for_people(
+    pool: &sqlx::PgPool,
+    kb_id: Uuid,
+) -> utopia_core::error::AppResult<bool> {
+    let open_proposals = utopia_store::ontology::open_agent_proposals(pool, kb_id).await?;
+    Ok(open_proposals >= OPEN_PROPOSALS_LIMIT)
+}
+
 async fn propose_locked(
     state: &AppState,
     kb: &utopia_core::models::KnowledgeBase,
@@ -139,9 +147,8 @@ async fn propose_locked(
 ) -> anyhow::Result<()> {
     let kb_id = kb.id;
     let pool = &state.pool;
-    let open_proposals = utopia_store::ontology::open_agent_proposals(pool, kb_id).await?;
-    if open_proposals >= OPEN_PROPOSALS_LIMIT {
-        tracing::info!(%kb_id, open_proposals, "ontology agent waits for open proposals to be decided");
+    if proposals_wait_for_people(pool, kb_id).await? {
+        tracing::info!(%kb_id, "ontology agent waits for open proposals to be decided");
         return Ok(());
     }
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;

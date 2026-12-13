@@ -231,6 +231,13 @@ pub async fn propose(
     Json(req): Json<ProposeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Editor).await?;
+    if ontology_agent::proposals_wait_for_people(&state.pool, kb_id).await? {
+        return Err(AppError::CodedConflict {
+            code: "proposals_waiting",
+            message: "The agent waits until people decide its open proposals. Accept or reject some of them first.".into(),
+        }
+        .into());
+    }
     let payload = if req.glossary.as_deref() == Some("full") {
         json!({ "kb_id": kb_id, "glossary": "full" })
     } else {

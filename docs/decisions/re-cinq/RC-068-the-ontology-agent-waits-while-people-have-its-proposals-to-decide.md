@@ -22,6 +22,10 @@ people have decided enough of them to bring the count under 200, the next trigge
 
 Proposals made by `suggest`, and proposals already adopted or rejected, do not count.
 
+While the base is at the limit, `POST /kbs/{id}/ontology/propose` (the "Ask the agent" button) queues nothing and answers
+409 with the code `proposals_waiting`, so the page tells the person to decide the open proposals first instead of
+showing the agent at work.
+
 ## Consequences
 
 - On a base where nobody reviews proposals, the agent stops after its first 200. A base whose people work through
