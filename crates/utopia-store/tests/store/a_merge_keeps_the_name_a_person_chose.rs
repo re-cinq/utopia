@@ -63,7 +63,15 @@ async fn seed_laura_and_lore(pool: &PgPool) -> anyhow::Result<(Pair, Uuid)> {
     .bind(lore)
     .execute(pool)
     .await?;
-    Ok((Pair { org, kb, review, user }, laura))
+    Ok((
+        Pair {
+            org,
+            kb,
+            review,
+            user,
+        },
+        laura,
+    ))
 }
 
 async fn clean_up(pool: &PgPool, pair: &Pair) -> anyhow::Result<()> {
@@ -89,7 +97,9 @@ async fn merging_the_bigger_laura_with_lore_named_lore_leaves_one_entity_called_
 
     let run = async {
         let decision = ReviewDecision {
-            verdict: ReviewVerdict::Merge { name: Some("Lore".into()) },
+            verdict: ReviewVerdict::Merge {
+                name: Some("Lore".into()),
+            },
             user_id: pair.user,
             rationale: None,
         };
@@ -128,7 +138,9 @@ async fn merging_laura_with_lore_named_lorem_is_refused_and_leaves_both_live_and
 
     let run = async {
         let decision = ReviewDecision {
-            verdict: ReviewVerdict::Merge { name: Some("Lorem".into()) },
+            verdict: ReviewVerdict::Merge {
+                name: Some("Lorem".into()),
+            },
             user_id: pair.user,
             rationale: None,
         };
@@ -147,12 +159,21 @@ async fn merging_laura_with_lore_named_lorem_is_refused_and_leaves_both_live_and
                 .fetch_one(&pool)
                 .await?;
         assert!(
-            matches!(outcome, Err(utopia_core::AppError::Invalid { code: "review_name_unknown", .. })),
+            matches!(
+                outcome,
+                Err(utopia_core::AppError::Invalid {
+                    code: "review_name_unknown",
+                    ..
+                })
+            ),
             "{outcome:?}"
         );
         assert_eq!(
             (live, status),
-            (vec!["Laura".to_string(), "Lore".to_string()], "pending".to_string())
+            (
+                vec!["Laura".to_string(), "Lore".to_string()],
+                "pending".to_string()
+            )
         );
         anyhow::Ok(())
     }

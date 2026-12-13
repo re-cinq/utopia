@@ -5,7 +5,12 @@ use utopia_store::{graph, names};
 use uuid::Uuid;
 
 async fn seed_lore_also_heard_as_law(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
-    let (org, ws, kb, lore) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (org, ws, kb, lore) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
     sqlx::query("INSERT INTO organizations (id, name) VALUES ($1, 'primary-name-test')")
         .bind(org)
         .execute(pool)
@@ -63,7 +68,10 @@ async fn rejecting_the_fact_holding_lore_is_refused_while_rejecting_law_drops_it
         assert!(
             matches!(
                 primary_outcome,
-                Err(utopia_core::AppError::Invalid { code: "primary_name_kept", .. })
+                Err(utopia_core::AppError::Invalid {
+                    code: "primary_name_kept",
+                    ..
+                })
             ),
             "{primary_outcome:?}"
         );
@@ -73,7 +81,13 @@ async fn rejecting_the_fact_holding_lore_is_refused_while_rejecting_law_drops_it
     }
     .await;
 
-    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1").bind(kb).execute(&pool).await?;
-    sqlx::query("DELETE FROM organizations WHERE id = $1").bind(org).execute(&pool).await?;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
     run
 }
