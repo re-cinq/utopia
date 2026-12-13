@@ -813,10 +813,15 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
       setAddUserId("");
       invalidate();
     },
+    onError: (err: Error) => toast.error(err.message),
   });
+  const removing = useRef(false);
   const remove = useMutation({
     mutationFn: (userId: string) => api.removeKbMember(kbId, userId),
+    onMutate: () => { removing.current = true; },
+    onSettled: () => { removing.current = false; },
     onSuccess: invalidate,
+    onError: (err: Error) => toast.error(err.message),
   });
 
   // On an open library, a `role=viewer` row is **equivalent to having no row**: read access is already available to everyone,
@@ -839,8 +844,6 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
         m.display_name.toLowerCase().includes(q) ||
         m.email.toLowerCase().includes(q),
     );
-
-  if (members.isError) return null;
 
   return (
     <div className="space-y-3">
@@ -877,6 +880,15 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
       </div>
 
       {/* One table, each column's width fixed: role and action each sit in their own column, not drifting with name length */}
+      {members.isError && (
+        <div role="alert" className="text-small text-danger">
+          {members.error.message}
+        </div>
+      )}
+      {members.isPending && (
+        <p role="status" className="text-small text-ink-2">{S.nav.loading}</p>
+      )}
+      {members.isSuccess && (
       <div className="glass overflow-hidden rounded-panel">
         <Table>
           <THead>
@@ -914,7 +926,11 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
                   )}
                 </Td>
                 <Td className="whitespace-nowrap text-right">
-                  <LinkButton tone="danger" onClick={() => remove.mutate(m.user_id)}>
+                  <LinkButton
+                    tone="danger"
+                    disabled={remove.isPending && remove.variables === m.user_id}
+                    onClick={() => { if (!removing.current) remove.mutate(m.user_id); }}
+                  >
                     {S.kbset.remove}
                   </LinkButton>
                 </Td>
@@ -933,6 +949,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
           </p>
         )}
       </div>
+      )}
 
     {/* Add an existing account to this library. **The picker also stays resident in the dialog**: when no one can be added,
         it says so itself (SearchSelect has a noMatches empty state); the control disappearing would read as 'broken' */}
