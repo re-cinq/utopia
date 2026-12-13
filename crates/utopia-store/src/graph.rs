@@ -2478,6 +2478,25 @@ pub async fn confirm_fact(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResul
 /// Invalidate first, then queue: the other way round, recomputation could finish before the invalidation commits and read the statement as still alive. If already queued, nothing is repeated.
 /// A failed queue is only logged: the invalidation has already committed, and an error here would make a retry of this rejection return 404, while the next reconciliation would recompute anyway
 pub async fn reject_fact(pool: &PgPool, kb_id: Uuid, fact_id: Uuid) -> AppResult<()> {
+    let holds_primary_name: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM facts f
+             JOIN relation_types r ON r.id = f.predicate_id
+             JOIN entities e ON e.id = f.subject_id
+             WHERE f.id = $1 AND f.kb_id = $2 AND r.builtin AND r.key = $3
+               AND lower(f.object_value->>'value') = lower(e.canonical_name))",
+    )
+    .bind(fact_id)
+    .bind(kb_id)
+    .bind(crate::names::KNOWN_AS)
+    .fetch_one(pool)
+    .await?;
+    if holds_primary_name {
+        return Err(AppError::invalid(
+            "primary_name_kept",
+            "The primary name stays; rename the entity instead",
+        ));
+    }
     if !crate::temporal::retract(pool, kb_id, fact_id).await? {
         return Err(AppError::NotFound);
     }
