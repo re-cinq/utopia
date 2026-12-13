@@ -1,4 +1,4 @@
-# RC-071 · A token can move a relation from statements to edge sets
+# RC-072 · A token can move a relation from statements to edge sets
 
 > re:cinq fork only. Status: proposed 2026-12-13. Upstream: not yet proposed.
 

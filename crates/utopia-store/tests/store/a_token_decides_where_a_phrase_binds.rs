@@ -1,4 +1,4 @@
-//! A phrase decision that arrives through a personal token (RC-071): its audit row commits with it, and the read
+//! A phrase decision that arrives through a personal token (RC-072): its audit row commits with it, and the read
 //! that finds a binding by its phrase folds the phrase the way a stored one was folded. Each test builds and removes
 //! its own base, and is skipped without `UTOPIA_DATABASE_URL`.
 

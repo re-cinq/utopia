@@ -2175,7 +2175,7 @@ pub async fn instance_facts(
     Ok(rows)
 }
 
-/// Which of a relation's facts to read, by what wrote them (RC-071).
+/// Which of a relation's facts to read, by what wrote them (RC-072).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactOrigin {
     /// A statement is projected into the fact: it has a `typed_fact_sources` row

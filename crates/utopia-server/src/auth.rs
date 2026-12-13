@@ -186,7 +186,7 @@ impl FromRequestParts<AppState> for AuthUser {
 /// Closing facts a source no longer states (`close-unconfirmed`, the fork's RC-004): the client that pushes statements
 /// has only the token.
 ///
-/// Moving a relation from statements to edge sets (the fork's RC-071): deciding where a phrase binds takes a write
+/// Moving a relation from statements to edge sets (the fork's RC-072): deciding where a phrase binds takes a write
 /// token as deciding a kind word does, and any token reads the judgments on one phrase or property and the base's
 /// queued and running jobs per kind. The service that does the move has only the token.
 ///

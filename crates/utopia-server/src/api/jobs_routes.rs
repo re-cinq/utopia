@@ -67,7 +67,7 @@ pub async fn job_in_kb(
     Ok(Json(json!({ "job": job })))
 }
 
-/// What the base still has queued or running, per kind of job (RC-071). A caller that changed something and waits
+/// What the base still has queued or running, per kind of job (RC-072). A caller that changed something and waits
 /// for the base to settle (a phrase decision's recompute, a re-attestation) asks here: `readiness` counts only
 /// documents being parsed or extracted, and a job id says nothing about the jobs that job queues after itself.
 ///

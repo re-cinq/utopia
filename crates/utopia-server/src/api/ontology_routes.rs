@@ -247,7 +247,7 @@ pub struct RelationFactsQuery {
     pub page: i64,
     #[serde(default = "default_per")]
     pub per: i64,
-    /// `statement` or `edge_set`: only the facts that writer holds (RC-071). Absent = every fact of the relation
+    /// `statement` or `edge_set`: only the facts that writer holds (RC-072). Absent = every fact of the relation
     #[serde(default)]
     pub origin: Option<String>,
 }
@@ -270,7 +270,7 @@ pub async fn list_relation_facts_evidence(
             })?,
         ),
     };
-    // Narrowed by origin it is what a service polls while a relation moves (RC-071): that read goes through the read
+    // Narrowed by origin it is what a service polls while a relation moves (RC-072): that read goes through the read
     // pool and its statement timeout. Without the parameter it stays where it was, for the relation panel
     let pool = if origin.is_some() {
         &state.interactive_pool

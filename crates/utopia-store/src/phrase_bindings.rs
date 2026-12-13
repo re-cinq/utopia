@@ -241,7 +241,7 @@ pub async fn signature_of(
     .await?)
 }
 
-/// One signature's judgment as a caller outside the alignment queue reads it (RC-071): the id the phrase decision
+/// One signature's judgment as a caller outside the alignment queue reads it (RC-072): the id the phrase decision
 /// takes, the signature, and what it stands bound to.
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct BindingView {
@@ -268,7 +268,7 @@ pub struct BindingView {
     pub reason: Option<String>,
 }
 
-/// The judgments of a base, narrowed to one phrase, to the signatures bound to one property, or to both (RC-071).
+/// The judgments of a base, narrowed to one phrase, to the signatures bound to one property, or to both (RC-072).
 /// `phrase` is normalized as a judgment's is; a signature a person unbound keeps its phrase and its id, so it is
 /// found again by its phrase. Ordered by phrase and id; the second value is the count before paging.
 pub async fn find(
@@ -628,7 +628,7 @@ pub struct TokenAudit {
     pub detail: serde_json::Value,
 }
 
-/// [`decide_with_delivery`] for a judgment that arrives through a personal token (RC-071). It is its owner's, a
+/// [`decide_with_delivery`] for a judgment that arrives through a personal token (RC-072). It is its owner's, a
 /// person's, and is written as one, but a service holds the token, so two things differ.
 ///
 /// **It binds no phrase to a relation an edge set of the base holds**, like the ontology and the aligner (RC-063).
