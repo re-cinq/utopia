@@ -30,6 +30,11 @@ base). Entries cover things and people alike: `Lore (re-cinq's software factory 
 `Loredana Moanga (a person on the team) [Laurana]`. The description is required, because the model decides from it
 whether a word in a passage means the term.
 
+Anyone who can read the base can read its glossary, and an editor can change it
+(`GET/PUT /kbs/{id}/glossary`, `DELETE /kbs/{id}/glossary/{term_id}`). That is one step below the base's other
+settings, which need an admin: the duplicates card writes entries (decision 5), and every review action there is an
+editor's.
+
 **2. Extraction reads the entries a passage needs.** `build_open_messages` gets the glossary entries whose term or
 heard-as form appears in the passage, matched case-insensitively at word edges. It puts them in a block between the
 known entities and `Passage:`. A passage with none of those words gets today's prompt unchanged. This narrows "no
@@ -53,7 +58,7 @@ prompt tells the model not to write these as other names, but the model still wr
 in the test. One such alias is enough for exact-name recall to pull every later "Laura" into that entity.
 
 **4. Name-vector recall skips what the glossary settled.** `propose_by_name_vector` proposes no pair between a name
-that is a heard-as form and an entity named by its term.
+that is a heard-as form and an entity named by its term, in either direction.
 
 **5. The duplicates card can add to the glossary.** Removing an alias offers "remove and add as a mishearing of
 <primary name>", which adds the word to that term's entry and creates the entry if there is none.

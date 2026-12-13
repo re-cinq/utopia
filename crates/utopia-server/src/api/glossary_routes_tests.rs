@@ -15,6 +15,7 @@ struct Fixture {
     org: Uuid,
     kb: Uuid,
     editor_session: String,
+    viewer_session: String,
     _dir: tempfile::TempDir,
 }
 
@@ -25,7 +26,8 @@ impl Fixture {
         };
         let pool = sqlx::PgPool::connect(&url).await?;
         utopia_store::db::migrate(&pool).await?;
-        let (org, ws, kb, editor) = (
+        let (org, ws, kb, editor, viewer) = (
+            Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -36,8 +38,11 @@ impl Fixture {
              INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','glossary-route');
              INSERT INTO users(id,org_id,email,display_name,password_hash)
                  VALUES ('{editor}','{org}','{editor}@glossary.test','editor','unused');
+             INSERT INTO users(id,org_id,email,display_name,password_hash)
+                 VALUES ('{viewer}','{org}','{viewer}@glossary.test','viewer','unused');
              INSERT INTO knowledge_bases(id,workspace_id,name) VALUES ('{kb}','{ws}','speech');
-             INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{editor}','editor');"
+             INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{editor}','editor');
+             INSERT INTO kb_members(kb_id,user_id,role) VALUES ('{kb}','{viewer}','viewer');"
         ))
         .execute(&pool)
         .await?;
@@ -51,12 +56,14 @@ impl Fixture {
         )?);
         let state = AppState::new(pool.clone(), &cfg, search, "test-only".into());
         let editor_session = crate::auth::issue_token(&state, editor)?;
+        let viewer_session = crate::auth::issue_token(&state, viewer)?;
         Ok(Some(Self {
             app: super::router(state, &cfg),
             pool,
             org,
             kb,
             editor_session,
+            viewer_session,
             _dir: dir,
         }))
     }
@@ -115,5 +122,40 @@ async fn lists_the_entry_an_editor_saved() -> anyhow::Result<()> {
     }
     assert_eq!(without_ids, json!([entry]));
     assert!(listed[0]["id"].as_str().is_some_and(|id| id.parse::<Uuid>().is_ok()));
+    fx.cleanup().await
+}
+
+#[tokio::test]
+async fn rejects_a_blank_term_as_unprocessable_glossary_term_blank() -> anyhow::Result<()> {
+    let Some(fx) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let entry = json!({
+        "term": "  ",
+        "note": "re-cinq's software factory platform",
+        "heard_as": ["Laura"]
+    });
+    let (status, answer) = fx
+        .send(Method::PUT, &fx.editor_session, Some(&entry))
+        .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["code"], "glossary_term_blank", "{answer}");
+    fx.cleanup().await
+}
+
+#[tokio::test]
+async fn forbids_a_viewer_saving_an_entry_with_403() -> anyhow::Result<()> {
+    let Some(fx) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let entry = json!({
+        "term": "Lore",
+        "note": "re-cinq's software factory platform",
+        "heard_as": ["Laura"]
+    });
+    let (status, answer) = fx
+        .send(Method::PUT, &fx.viewer_session, Some(&entry))
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
     fx.cleanup().await
 }
