@@ -1,3 +1,4 @@
+import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import type { ReactNode } from "react";
 import { fmtObjectValue } from "../objectValue";
 import {
@@ -3320,35 +3321,20 @@ function NameSection({
                     {n.canonical && <span>{S.graph.shownName}</span>}
                     {until && <span className="u-num">{S.graph.nameUntil(until)}</span>}
                     {n.evidence_count > 0 && <span>{S.graph.sources(n.evidence_count)}</span>}
-                    {!n.canonical &&
-                      (armed === n.fact_id ? (
-                        /* The question and its two targets expand in place: within one row there is no other layout to switch to, and the question
-                           must share a row with the name it asks about, otherwise "which one to remove" would have to be remembered */
-                        <span className="ml-auto flex items-center gap-2 text-fine">
-                          <span className="text-ink-2">{S.graph.removeNameAsk}</span>
-                          <LinkButton onClick={() => setArmed(null)}>
-                            {S.graph.removeNameCancel}
-                          </LinkButton>
-                          <LinkButton
-                            className="text-danger"
-                            disabled={remove.isPending}
-                            onClick={() => {
-                              setArmed(null);
-                              remove.mutate(n.fact_id);
-                            }}
-                          >
-                            {S.graph.removeNameGo}
-                          </LinkButton>
-                        </span>
-                      ) : (
-                        <LinkButton
-                          className={cn(REVEAL, "ml-auto text-fine")}
-                          disabled={remove.isPending}
-                          onClick={() => setArmed(n.fact_id)}
-                        >
-                          {S.graph.removeName}
-                        </LinkButton>
-                      ))}
+                    {!n.canonical && (
+                      <RemoveNameConfirm
+                        armed={armed === n.fact_id}
+                        pending={remove.isPending}
+                        armedClassName="ml-auto flex items-center gap-2 text-fine"
+                        idleClassName={cn(REVEAL, "ml-auto text-fine")}
+                        onArm={() => setArmed(n.fact_id)}
+                        onCancel={() => setArmed(null)}
+                        onConfirm={() => {
+                          setArmed(null);
+                          remove.mutate(n.fact_id);
+                        }}
+                      />
+                    )}
                   </span>
                 </span>
               </div>

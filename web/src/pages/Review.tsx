@@ -28,6 +28,7 @@ import {
   type ReviewSide,
   type ViolationResolution,
 } from "../api";
+import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { fmtTime, parseDateInput } from "../time";
 import { PendingFactRow, useCanDecide } from "./PendingFacts";
 import { ReviewOverview } from "./ReviewOverview";
@@ -103,6 +104,31 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
   const kbId = useKbId();
   const selected = names.find((name) => name.fact_id === selectedFactId);
   const example = selected?.example;
+  const [armed, setArmed] = useState(false);
+  const queryClient = useQueryClient();
+  const remove = useMutation({
+    mutationFn: (factId: string) => api.rejectFact(kbId, factId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
+      queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
+      toast.success(S.graph.nameRemoved);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const removal = selected && !selected.primary && (
+    <RemoveNameConfirm
+      armed={armed}
+      pending={remove.isPending}
+      armedClassName="mt-1 flex items-center gap-2 text-fine"
+      idleClassName="mt-1 text-fine"
+      onArm={() => setArmed(true)}
+      onCancel={() => setArmed(false)}
+      onConfirm={() => {
+        setArmed(false);
+        remove.mutate(selected.fact_id);
+      }}
+    />
+  );
   return (
     <div className="mb-2">
       <div className="flex flex-wrap items-center gap-1" aria-label={S.review.names}>
@@ -113,7 +139,10 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
             variant={name.fact_id === selectedFactId ? "primary" : "secondary"}
             aria-pressed={name.fact_id === selectedFactId}
             title={S.review.nameExampleHint}
-            onClick={() => toggle(name.fact_id)}
+            onClick={() => {
+              setArmed(false);
+              toggle(name.fact_id);
+            }}
           >
             {name.name}
           </Button>
@@ -122,6 +151,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       {selected && !example && (
         <p className="mt-1 text-fine text-ink-2">{S.review.nameNoExample}</p>
       )}
+      {!example && removal}
       {example && (
         <div className="mt-1 rounded-cell bg-surface px-2 py-2 text-small text-ink-2">
           <div className="whitespace-pre-wrap italic text-ink">{`“${example.quote}”`}</div>
@@ -134,6 +164,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
             <span className="truncate">{example.filename}</span>
             <ExternalLink size={11} className="shrink-0" />
           </Link>
+          {removal}
         </div>
       )}
     </div>

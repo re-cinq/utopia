@@ -106,6 +106,7 @@ async function openReview(t, item) {
   page.setDefaultTimeout(8_000);
   const errors = [];
   const decisions = [];
+  const rejections = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/**", async (route) => {
     const { pathname } = new URL(route.request().url());
@@ -120,6 +121,10 @@ async function openReview(t, item) {
       decisions.push({ pathname, body: route.request().postDataJSON() });
       return route.fulfill({ json: { ok: true } });
     }
+    if (route.request().method() === "POST" && /^\/api\/v1\/kbs\/one\/facts\/[^/]+\/reject$/.test(pathname)) {
+      rejections.push(pathname);
+      return route.fulfill({ json: { ok: true } });
+    }
     if (pathname === "/api/v1/kbs/one/review") {
       return route.fulfill({ json: { counts, queue: "duplicates", items: [item] } });
     }
@@ -127,7 +132,7 @@ async function openReview(t, item) {
   });
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/review?queue=duplicates`);
-  return { page, errors, decisions };
+  return { page, errors, decisions, rejections };
 }
 
 const productExample = {
@@ -194,5 +199,18 @@ test("Duplicate card posts merge with name Lore when Merge as Lore is clicked", 
       body: { action: "merge", rationale: null, name: "Lore" },
     },
   ]);
+  assert.deepEqual(errors, []);
+});
+
+test("Duplicate card rejects fact f-law once when name law is removed and confirmed", { timeout: 45_000 }, async (t) => {
+  const { page, errors, rejections } = await openReview(t, duplicate);
+  await page.getByRole("button", { name: "law", exact: true }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  assert.deepEqual(rejections, []);
+  await Promise.all([
+    page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/reject")),
+    page.getByRole("button", { name: "Remove", exact: true }).click(),
+  ]);
+  assert.deepEqual(rejections, ["/api/v1/kbs/one/facts/f-law/reject"]);
   assert.deepEqual(errors, []);
 });
