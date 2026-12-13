@@ -6,6 +6,7 @@ export function RemoveNameConfirm({
   pending,
   armedClassName,
   idleClassName,
+  ariaLabel,
   onArm,
   onCancel,
   onConfirm,
@@ -14,13 +15,19 @@ export function RemoveNameConfirm({
   pending: boolean;
   armedClassName?: string;
   idleClassName?: string;
+  ariaLabel?: string;
   onArm: () => void;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
   if (!armed) {
     return (
-      <LinkButton className={idleClassName} disabled={pending} onClick={onArm}>
+      <LinkButton
+        className={idleClassName}
+        aria-label={ariaLabel}
+        disabled={pending}
+        onClick={onArm}
+      >
         {S.graph.removeName}
       </LinkButton>
     );

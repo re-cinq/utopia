@@ -2217,6 +2217,7 @@ export const zh: Strings = {
     glossaryHeardAs: "常被听成",
     glossaryHeardAsHint: "多个写法用逗号分隔。",
     glossarySave: "保存",
+    glossaryRemove: (term: string) => `移除${term}`,
     materialize: "物化推理",
     materializeNote:
       "把本体蕴含的事实写进账本——传递链与对称对。它们带派生标记、单列一段，背后的声明要是错了，撤掉只要一下。",

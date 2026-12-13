@@ -55,7 +55,7 @@ const kbDetail = {
   ontology_lang: "en", my_role: "owner",
 };
 
-async function openGlossary(t, entries) {
+async function openGlossary(t, entries, { saveRefusal } = {}) {
   const server = await createServer({
     root, configFile: false, plugins: [fixture],
     resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
@@ -70,6 +70,7 @@ async function openGlossary(t, entries) {
   page.setDefaultTimeout(8_000);
   const errors = [];
   const saves = [];
+  const deletes = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/**", async (route) => {
     const { pathname } = new URL(route.request().url());
@@ -83,12 +84,17 @@ async function openGlossary(t, entries) {
     if (pathname === "/api/v1/kbs/one/glossary" && method === "PUT") {
       const body = route.request().postDataJSON();
       saves.push({ method, pathname, body });
+      if (saveRefusal) return route.fulfill({ status: 422, json: saveRefusal });
       return route.fulfill({ json: { id: "entry-1", ...body } });
+    }
+    if (method === "DELETE" && pathname.startsWith("/api/v1/kbs/one/glossary/")) {
+      deletes.push({ method, pathname });
+      return route.fulfill({ status: 204 });
     }
     return route.fulfill({ status: 404, json: { error: `unexpected ${method} ${pathname}` } });
   });
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/kb/one/settings`);
-  return { page, errors, saves };
+  return { page, errors, saves, deletes };
 }
 
 test("Glossary tab sends one PUT with heard_as Laura and Lord when Lore is saved", { timeout: 45_000 }, async (t) => {
@@ -109,4 +115,29 @@ test("Glossary tab sends one PUT with heard_as Laura and Lord when Lore is saved
     },
   ]);
   assert.deepEqual(errors, []);
+});
+
+test("Glossary row Lore sends one DELETE for g-1 when removal is confirmed", { timeout: 45_000 }, async (t) => {
+  const lore = { id: "g-1", term: "Lore", note: "re-cinq's software factory platform", heard_as: ["Laura", "Lord"] };
+  const { page, errors, deletes } = await openGlossary(t, [lore]);
+  await page.getByRole("button", { name: "Glossary", exact: true }).click();
+  await page.getByText("Laura, Lord").waitFor();
+  await page.getByRole("button", { name: "Remove Lore" }).click();
+  await Promise.all([
+    page.waitForRequest((request) => request.method() === "DELETE"),
+    page.getByRole("button", { name: "Remove", exact: true }).click(),
+  ]);
+  assert.deepEqual(deletes, [{ method: "DELETE", pathname: "/api/v1/kbs/one/glossary/g-1" }]);
+  assert.deepEqual(errors, []);
+});
+
+test("Glossary shows the server's blank-note refusal and keeps Lore in Term when the note is spaces", { timeout: 45_000 }, async (t) => {
+  const message = "A glossary entry needs a note saying what the term is";
+  const { page } = await openGlossary(t, [], { saveRefusal: { error: message, code: "glossary_note_blank" } });
+  await page.getByRole("button", { name: "Glossary", exact: true }).click();
+  await page.getByRole("textbox", { name: "Term", exact: true }).fill("Lore");
+  await page.getByRole("textbox", { name: "What it is", exact: true }).fill("   ");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByRole("alert").getByText(message).waitFor();
+  assert.equal(await page.getByRole("textbox", { name: "Term", exact: true }).inputValue(), "Lore");
 });

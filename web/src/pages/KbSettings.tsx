@@ -17,6 +17,7 @@ import {
   Users,
 } from "lucide-react";
 import { api, type AuditEvent } from "../api";
+import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { LANG_NAMES, S } from "../i18n";
 import { toast } from "../toast";
 import {
@@ -713,6 +714,13 @@ function KbGlossary({ kbId }: { kbId: string }) {
       queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
     },
   });
+  const [armedId, setArmedId] = useState<string | null>(null);
+  const remove = useMutation({
+    mutationFn: (id: string) => api.deleteGlossaryTerm(kbId, id),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: ["glossary", kbId] }),
+  });
+  const failure = save.error ?? remove.error;
 
   return (
     <div className="space-y-3">
@@ -730,6 +738,11 @@ function KbGlossary({ kbId }: { kbId: string }) {
         <Button variant="primary" size="sm" onClick={() => save.mutate()}>
           {S.kbset.glossarySave}
         </Button>
+        {failure && (
+          <div role="alert" className="text-small text-danger">
+            {failure.message}
+          </div>
+        )}
       </div>
       <div className="glass overflow-hidden rounded-panel">
         <Table>
@@ -741,6 +754,19 @@ function KbGlossary({ kbId }: { kbId: string }) {
                   <div className="truncate text-small text-ink-2">{entry.note}</div>
                 </Td>
                 <Td>{entry.heard_as.join(", ")}</Td>
+                <Td>
+                  <RemoveNameConfirm
+                    armed={armedId === entry.id}
+                    pending={remove.isPending}
+                    ariaLabel={S.kbset.glossaryRemove(entry.term)}
+                    onArm={() => setArmedId(entry.id)}
+                    onCancel={() => setArmedId(null)}
+                    onConfirm={() => {
+                      setArmedId(null);
+                      remove.mutate(entry.id);
+                    }}
+                  />
+                </Td>
               </Tr>
             ))}
           </TBody>

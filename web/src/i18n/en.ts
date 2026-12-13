@@ -2529,6 +2529,7 @@ export const en = {
     glossaryHeardAs: "Heard as",
     glossaryHeardAsHint: "Separate the variants with commas.",
     glossarySave: "Save",
+    glossaryRemove: (term: string) => `Remove ${term}`,
     materialize: "Materialize inferences",
     materializeNote:
       "Write facts the ontology entails into the ledger — transitive chains and symmetric pairs. " +
