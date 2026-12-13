@@ -86,6 +86,18 @@ impl Look {
         }
     }
 
+    /// One side holds an identity name: its source says the name is one thing, so the pair is kept apart unasked (RC-066)
+    fn from_identity_rule() -> Self {
+        Look {
+            same: Some(false),
+            conf: 1.0,
+            why: Some("kept by rule: a source treats one side's names as identifiers".into()),
+            question: None,
+            trace: Vec::new(),
+            calls: 0,
+        }
+    }
+
     /// Layer one did not decide: no verdict, or confidence below the threshold
     fn uncertain(&self) -> bool {
         self.same.is_none() || self.conf < AUTO_CONF
@@ -162,6 +174,8 @@ struct Cluster {
     precedents: Vec<Precedents>,
     pairs: Vec<utopia_extract::AdjudicationPair>,
     looks: Vec<Option<Look>>,
+    /// Pairs kept by rule, not by a view of the model: one side holds an identity name (RC-066)
+    by_rule: Vec<bool>,
 }
 
 /// Round after round until the queue is empty, the switch is off, or the round count is used up. Returns true = round count used up with backlog left
@@ -231,24 +245,41 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                 .zip(&precedents)
                 .map(|(item, p)| pair_of(item, p))
                 .collect();
+            let sides: Vec<Uuid> = items.iter().flat_map(|i| [i.left.id, i.right.id]).collect();
+            let identity = gov::identity_entities(pool, &sides).await?;
             let mut looks = Vec::with_capacity(items.len());
+            let mut by_rule = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let prior = gov::decided_before(pool, kb_id, item.left.id, item.right.id).await?;
-                looks.push(
-                    gov::settled_by_people(
-                        &item.left.name,
-                        &item.right.name,
+                // A person's ruling on this pair comes first; then the rule; the model is asked about the rest
+                let people = gov::settled_by_people(
+                    &item.left.name,
+                    &item.right.name,
+                    &precedents[idx],
+                    prior,
+                )
+                .map(Look::from_people);
+                // What blocks the governor from acting by itself blocks the rule too: a reverted merge of
+                // either name, or people who ruled both ways on this pair (0025 decision 4)
+                let ruled = people.is_none()
+                    && gov::identity_rule_covers(item.reason.as_deref())
+                    && (identity.contains(&item.left.id) || identity.contains(&item.right.id))
+                    && gov::gate(
+                        Some(false),
+                        1.0,
+                        false,
+                        gov::NameShape::Unrelated,
                         &precedents[idx],
-                        prior,
-                    )
-                    .map(Look::from_people),
-                );
+                    ) == Gate::Apply;
+                looks.push(people.or_else(|| ruled.then(Look::from_identity_rule)));
+                by_rule.push(ruled);
             }
             round.push(Cluster {
                 items,
                 precedents,
                 pairs,
                 looks,
+                by_rule,
             });
         }
 
@@ -267,7 +298,8 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
         for (ci, c) in round.iter().enumerate() {
             for (idx, look) in c.looks.iter().enumerate() {
                 if let Some(look) = look {
-                    if wants_second_look(&c.items[idx], &c.precedents[idx], look) {
+                    if !c.by_rule[idx] && wants_second_look(&c.items[idx], &c.precedents[idx], look)
+                    {
                         second.push((ci, idx));
                     }
                 }
@@ -295,7 +327,11 @@ async fn rounds(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
                 let look = c.looks[idx]
                     .take()
                     .unwrap_or_else(|| Look::from_batch(None, 0.0, None));
-                apply(ctx, &c.items[idx], &c.precedents[idx], look).await?;
+                if c.by_rule[idx] {
+                    keep_by_rule(ctx, &c.items[idx], &c.precedents[idx], &look).await?;
+                } else {
+                    apply(ctx, &c.items[idx], &c.precedents[idx], look).await?;
+                }
             }
         }
         state.emit_review(kb_id);
@@ -638,6 +674,39 @@ async fn apply(ctx: &Ctx<'_>, item: &ReviewItem, p: &Precedents, look: Look) -> 
             utopia_store::resolution::escalate_review(pool, item.id, "proposed").await?;
             gov::record(pool, kb_id, decision("proposed", None)).await?;
         }
+    }
+    Ok(())
+}
+
+/// Closes a pair the identity rule kept (RC-066): no gate, no model call, a decision in the ledger with zero calls.
+/// A pair that is no longer pending, or whose sides no longer hold an identity name, is left as it is: it stays in
+/// the queue and the next round asks the model.
+async fn keep_by_rule(
+    ctx: &Ctx<'_>,
+    item: &ReviewItem,
+    p: &Precedents,
+    look: &Look,
+) -> anyhow::Result<()> {
+    let written = gov::keep_identity_pair(
+        &ctx.state.pool,
+        ctx.kb_id,
+        NewDecision {
+            run_id: ctx.run_id,
+            target_id: item.id,
+            action: look.action(),
+            confidence: look.conf,
+            reason: look.why.as_deref(),
+            precedents: gov::precedents_json(p),
+            status: "applied",
+            merge_id: None,
+            question: None,
+            trace: Value::Array(Vec::new()),
+            calls: 0,
+        },
+    )
+    .await?;
+    if let Some(id) = written {
+        audit(ctx, "review.keep", item, look.conf, id).await;
     }
     Ok(())
 }
@@ -1013,6 +1082,10 @@ pub async fn after_human_decision(
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "governance_identity_rule_tests.rs"]
+mod identity_rule_tests;
 
 #[cfg(test)]
 mod tests {

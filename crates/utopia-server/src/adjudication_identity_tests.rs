@@ -227,20 +227,17 @@ async fn decide_pair(
 
 #[tokio::test]
 async fn a_same_verdict_on_an_identity_entity_waits_for_a_person() -> anyhow::Result<()> {
-    for governance in [false, true] {
-        for proposal in ["ambiguous_name|0.7", "name_vector|0.9"] {
-            decide_pair(governance, true, true, proposal).await?;
-        }
+    // With governance on, the governor keeps such a pair by rule and asks no model (RC-066,
+    // `governance_identity_rule_tests.rs`); the adjudicator still holds a `same` verdict for a person
+    for proposal in ["ambiguous_name|0.7", "name_vector|0.9"] {
+        decide_pair(false, true, true, proposal).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn an_identity_source_still_allows_a_kept_verdict() -> anyhow::Result<()> {
-    for governance in [false, true] {
-        decide_pair(governance, false, true, "name_vector|0.9").await?;
-    }
-    Ok(())
+    decide_pair(false, false, true, "name_vector|0.9").await
 }
 
 #[tokio::test]
