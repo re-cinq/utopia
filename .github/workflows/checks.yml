@@ -84,7 +84,15 @@ jobs:
         env:
           UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
       - name: Test
-        run: cargo test --workspace
+        # Below the job's 40 minutes, so that a hang ends this step and the next one still runs
+        timeout-minutes: 30
+        # A green run takes about 10 minutes. After 20 the tests are taken to hang, and the database is looked at
+        # while the hang is still there: once this step is stopped, sessions that held a lock are closed and gone
+        run: |
+          ( sleep 1200; echo "::group::The database after 20 minutes of tests"; .github/scripts/what-the-database-is-doing.sh; echo "::endgroup::" ) &
+          watcher=$!
+          trap 'kill $watcher 2>/dev/null || true' EXIT
+          cargo test --workspace
         # 装了 Poppler 就必须真的用它测：没有它时 PDF 回退的那个测试会跳过，
         # 而一个静静跳过的测试等于没写（#248）。库同理：有库就**必须**连
         # （UTOPIA_TEST_REQUIRE_DB），连库测试没跑成要红，不能跳过显示绿色
@@ -92,6 +100,14 @@ jobs:
           UTOPIA_TEST_REQUIRE_PDFTOTEXT: "1"
           UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
           UTOPIA_TEST_REQUIRE_DB: "1"
+          PGPASSWORD: utopia
+      # A test that hangs leaves nothing in the log but its name. This prints what the database was doing once the
+      # tests did not pass: statements still running, who waits for whom, the sizes the planner believes
+      - name: What the database was doing
+        if: failure() || cancelled()
+        env:
+          PGPASSWORD: utopia
+        run: .github/scripts/what-the-database-is-doing.sh
 
   build:
     runs-on: ubuntu-latest
