@@ -306,7 +306,10 @@ pub async fn decide(
     .flatten();
     let decision = ReviewDecision {
         verdict: match ReviewVerdict::from_action(&body.action)? {
-            ReviewVerdict::Merge { .. } => ReviewVerdict::Merge { name: body.name },
+            ReviewVerdict::Merge { .. } => ReviewVerdict::Merge {
+                name: body.name,
+                misheard: None,
+            },
             keep => keep,
         },
         user_id: user.id,

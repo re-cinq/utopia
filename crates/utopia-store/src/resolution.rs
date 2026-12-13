@@ -2217,10 +2217,19 @@ pub async fn close_review_auto(
     Ok(res.rows_affected())
 }
 
+/// A merge's tick that the name not kept is a speech-to-text mishearing of the one kept; `note` says what the kept name is when the glossary has no entry for it yet
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misheard {
+    pub note: Option<String>,
+}
+
 /// What a person ruled on a pair. A name can only accompany a merge: the merged entity is renamed to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewVerdict {
-    Merge { name: Option<String> },
+    Merge {
+        name: Option<String>,
+        misheard: Option<Misheard>,
+    },
     Keep,
 }
 
@@ -2228,7 +2237,10 @@ impl ReviewVerdict {
     /// The wire word (`merge` | `keep`) as a verdict; a merge from here carries no chosen name
     pub fn from_action(action: &str) -> AppResult<Self> {
         match action {
-            "merge" => Ok(Self::Merge { name: None }),
+            "merge" => Ok(Self::Merge {
+                name: None,
+                misheard: None,
+            }),
             "keep" => Ok(Self::Keep),
             _ => Err(AppError::Validation("action must be merge or keep".into())),
         }
@@ -2273,7 +2285,7 @@ pub async fn decide_review(
     }
 
     match &decision.verdict {
-        ReviewVerdict::Merge { name } => {
+        ReviewVerdict::Merge { name, misheard } => {
             // Same-name chain (A-B merged, B-C still waiting): B has merged into A, so this pair is really A-C.
             // Follow merged_into to the living one and merge with that; if both sides arrive at the same one, all that is left is closing the review row
             let (l, r) = (
@@ -2304,6 +2316,15 @@ pub async fn decide_review(
                     ));
                 }
             }
+            if let Some(misheard) = misheard {
+                let chosen = chosen.ok_or_else(|| {
+                    AppError::invalid(
+                        "review_misheard_needs_name",
+                        "Say which name is kept to list the other as misheard",
+                    )
+                })?;
+                list_misheard_names(pool, kb_id, [l, r], chosen, misheard).await?;
+            }
             let survivor_id = if l == r {
                 l
             } else {
@@ -2322,6 +2343,9 @@ pub async fn decide_review(
             };
             if let Some(chosen) = chosen {
                 rename_survivor_to(pool, kb_id, survivor_id, chosen).await?;
+            }
+            if misheard.is_some() {
+                drop_misheard_aliases(pool, kb_id, survivor_id).await?;
             }
             sqlx::query(
                 "UPDATE resolution_reviews
@@ -2345,6 +2369,50 @@ pub async fn decide_review(
             .bind(rationale)
             .execute(pool)
             .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds the sides' names that differ from the kept one to the kept name's glossary entry, creating the entry from the note when there is none
+async fn list_misheard_names(
+    pool: &PgPool,
+    kb_id: Uuid,
+    sides: [Uuid; 2],
+    kept: &str,
+    misheard: &Misheard,
+) -> AppResult<()> {
+    let heard_as: Vec<String> = sqlx::query_scalar(
+        "SELECT canonical_name FROM entities WHERE id = ANY($1) AND lower(canonical_name) <> lower($2)",
+    )
+    .bind(sides.to_vec())
+    .bind(kept)
+    .fetch_all(pool)
+    .await?;
+    let existing = crate::glossary::list(pool, kb_id)
+        .await?
+        .into_iter()
+        .find(|entry| entry.term.to_lowercase() == kept.to_lowercase());
+    let entry = match existing {
+        Some(mut entry) => {
+            entry.heard_as.extend(heard_as);
+            entry
+        }
+        None => utopia_extract::GlossaryEntry {
+            term: kept.to_string(),
+            note: misheard.note.clone().unwrap_or_default(),
+            heard_as,
+        },
+    };
+    crate::glossary::save(pool, kb_id, &entry).await?;
+    Ok(())
+}
+
+/// Retracts the survivor's names the glossary lists as misheard
+async fn drop_misheard_aliases(pool: &PgPool, kb_id: Uuid, survivor_id: Uuid) -> AppResult<()> {
+    for alias in crate::names::for_entity(pool, kb_id, survivor_id, None).await? {
+        if crate::glossary::is_misheard_alias(pool, kb_id, survivor_id, &alias.name).await? {
+            crate::graph::reject_fact(pool, kb_id, alias.fact_id).await?;
         }
     }
     Ok(())
