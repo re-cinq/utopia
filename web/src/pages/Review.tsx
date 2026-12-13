@@ -20,6 +20,7 @@ import {
   type RelationTypeView,
   type ConflictItem,
   type FactReviewItem,
+  type GlossaryTerm,
   type MergeLog,
   type NameExample,
   type PendingFactItem,
@@ -115,10 +116,47 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
     },
     onError: (err: Error) => toast.error(err.message),
   });
+  const glossary = useQuery({ queryKey: ["glossary", kbId], queryFn: () => api.glossary(kbId) });
+  const primaryName = names.find((name) => name.primary)?.name;
+  const glossaryEntry = glossary.data?.find(
+    (entry) => entry.term.toLowerCase() === primaryName?.toLowerCase(),
+  );
+  const removeAsMishearing = useMutation({
+    mutationFn: async ({ entry, factId, alias }: { entry: GlossaryTerm; factId: string; alias: string }) => {
+      const known = entry.heard_as.some((heard) => heard.toLowerCase() === alias.toLowerCase());
+      await api.saveGlossaryTerm(kbId, {
+        term: entry.term,
+        note: entry.note,
+        heard_as: known ? entry.heard_as : [...entry.heard_as, alias],
+      });
+      await api.rejectFact(kbId, factId);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
+      queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
+      queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
+      toast.success(S.graph.nameRemoved);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
   const removal = selected && !selected.primary && (
     <RemoveNameConfirm
       armed={armed}
-      pending={remove.isPending}
+      pending={remove.isPending || removeAsMishearing.isPending}
+      extra={
+        glossaryEntry && primaryName && (
+          <LinkButton
+            className="text-danger"
+            disabled={remove.isPending || removeAsMishearing.isPending}
+            onClick={() => {
+              setArmed(false);
+              removeAsMishearing.mutate({ entry: glossaryEntry, factId: selected.fact_id, alias: selected.name });
+            }}
+          >
+            {S.review.removeAsMishearing(primaryName)}
+          </LinkButton>
+        )
+      }
       armedClassName="mt-1 flex items-center gap-2 text-fine"
       idleClassName="mt-1 text-fine"
       onArm={() => setArmed(true)}

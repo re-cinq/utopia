@@ -2137,6 +2137,7 @@ export const en = {
     names: "Names it is known by",
     nameNoExample: "No source sentence for this name",
     nameExampleHint: "Select a name to see the sentence it was read from",
+    removeAsMishearing: (primary: string) => `Remove and add as a mishearing of ${primary}`,
     title: "Review",
     hint: "Duplicates & low-confidence facts",
     tabHistory: "History",

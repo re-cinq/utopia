@@ -1871,6 +1871,7 @@ export const zh: Strings = {
     names: "已知名称",
     nameNoExample: "这个名称没有来源句子",
     nameExampleHint: "选择一个名称，查看它出自的句子",
+    removeAsMishearing: (primary: string) => `移除，并作为 ${primary} 的听错写法加入`,
     title: "审阅",
     hint: "重复项与低置信度事实",
     tabHistory: "历史",

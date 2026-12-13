@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { S } from "../i18n";
 import { LinkButton } from "../ui";
 
@@ -7,6 +8,7 @@ export function RemoveNameConfirm({
   armedClassName,
   idleClassName,
   ariaLabel,
+  extra,
   onArm,
   onCancel,
   onConfirm,
@@ -16,6 +18,7 @@ export function RemoveNameConfirm({
   armedClassName?: string;
   idleClassName?: string;
   ariaLabel?: string;
+  extra?: ReactNode;
   onArm: () => void;
   onCancel: () => void;
   onConfirm: () => void;
@@ -39,6 +42,7 @@ export function RemoveNameConfirm({
       <LinkButton className="text-danger" disabled={pending} onClick={onConfirm}>
         {S.graph.removeNameGo}
       </LinkButton>
+      {extra}
     </span>
   );
 }
