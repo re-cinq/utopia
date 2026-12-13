@@ -3,7 +3,7 @@ import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
 import { useEffect, useState } from "react";
 import { ExternalLink, LayoutDashboard } from "lucide-react";
-import { useMutation, useMutationState, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   api,
@@ -36,6 +36,7 @@ import { ReviewOverview } from "./ReviewOverview";
 import { S } from "../i18n";
 import { useKb, useKbId } from "../kb";
 import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import {
   Button,
   CARD_ACTIONS,
@@ -79,17 +80,6 @@ export function DuplicateReviewPager({
 const ym = (iso: string | null) => (iso ? iso.slice(0, 7) : null);
 
 /** `code` or `code|detail`. If it cannot be looked up, show it as-is: legacy rows still hold the old English prose */
-function usePendingIds<Variables = { id: string }>(
-  mutationKey: QueryKey,
-  selectId: (variables: Variables) => string = (variables) => (variables as { id: string }).id,
-): Set<string> {
-  const pendingIds = useMutationState({
-    filters: { mutationKey, status: "pending" },
-    select: (mutation) => selectId(mutation.state.variables as Variables),
-  });
-  return new Set(pendingIds);
-}
-
 function escalationText(reason: string): string {
   const [code, detail] = reason.split("|");
   const worded = S.review.escalated[code];

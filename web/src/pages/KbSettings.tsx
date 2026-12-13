@@ -2,7 +2,7 @@
    (extraction settings, retention policy, library-level tokens...). Access control is enforced by the API (library admin to start).
    Rendering the sections mutually exclusive also fixes the stacking bug where dropdown popovers were covered by later glass cards (backdrop-filter forms its own stacking
    context). */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate } from "@tanstack/react-router";
 import {
@@ -20,6 +20,7 @@ import { api, type AuditEvent } from "../api";
 import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { LANG_NAMES, S } from "../i18n";
 import { toast } from "../toast";
+import { useGuardedMutate } from "../useGuardedMutate";
 import {
   Button,
   Checkbox,
@@ -697,7 +698,6 @@ function KbGlossary({ kbId }: { kbId: string }) {
   const [note, setNote] = useState("");
   const [heardAs, setHeardAs] = useState("");
 
-  const saving = useRef(false);
   const save = useMutation({
     mutationFn: () =>
       api.saveGlossaryTerm(kbId, {
@@ -708,8 +708,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
           .map((alias) => alias.trim())
           .filter(Boolean),
       }),
-    onMutate: () => { saving.current = true; },
-    onSettled: () => { saving.current = false; },
+    onMutate: () => remove.reset(),
     onSuccess: () => {
       setTerm("");
       setNote("");
@@ -717,6 +716,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
       queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
     },
   });
+  const saveOnce = useGuardedMutate(save);
   const [armedId, setArmedId] = useState<string | null>(null);
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteGlossaryTerm(kbId, id),
@@ -738,7 +738,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
         <Field label={S.kbset.glossaryHeardAs} hint={S.kbset.glossaryHeardAsHint}>
           <Input value={heardAs} onChange={(e) => setHeardAs(e.target.value)} />
         </Field>
-        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => { if (!saving.current) { remove.reset(); save.mutate(); } }}>
+        <Button variant="primary" size="sm" busy={save.isPending} onClick={() => saveOnce()}>
           {S.kbset.glossarySave}
         </Button>
         {failure && (
@@ -815,14 +815,13 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
     },
     onError: (err: Error) => toast.error(err.message),
   });
-  const removing = useRef(false);
   const remove = useMutation({
     mutationFn: (userId: string) => api.removeKbMember(kbId, userId),
-    onMutate: () => { removing.current = true; },
-    onSettled: () => { removing.current = false; },
     onSuccess: invalidate,
     onError: (err: Error) => toast.error(err.message),
   });
+  const removeOnce = useGuardedMutate(remove);
+
 
   // On an open library, a `role=viewer` row is **equivalent to having no row**: read access is already available to everyone,
   // and the record grants nothing. So the list keeps only people who actually have write access.
@@ -929,7 +928,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
                   <LinkButton
                     tone="danger"
                     disabled={remove.isPending && remove.variables === m.user_id}
-                    onClick={() => { if (!removing.current) remove.mutate(m.user_id); }}
+                    onClick={() => removeOnce(m.user_id)}
                   >
                     {S.kbset.remove}
                   </LinkButton>
