@@ -531,7 +531,7 @@ function FactRow({
           {S.review.confidence(Math.round(fact.confidence * 100))}
         </span>
       </div>
-      {fact.quote && (
+      {fact.quote && !fact.example && (
         <p className="mt-2 text-small text-ink-2 italic line-clamp-2">
           “{fact.quote}”
         </p>
@@ -697,7 +697,7 @@ function UnconfirmedRow({
           <span className="u-num text-small text-ink-2">({range})</span>
         )}
       </div>
-      {fact.quote && (
+      {fact.quote && !fact.example && (
         <p className="mt-2 text-small text-ink-2 italic line-clamp-2">
           “{fact.quote}”
         </p>
@@ -996,6 +996,20 @@ function VotesLine({ votes }: { votes: (string | null | undefined)[] }) {
   );
 }
 
+function phraseVoteText(
+  vote: { property: string; direction: string; marks?: AlignmentMarks | null },
+  labelOf: (key: string) => string,
+): string {
+  const label = labelOf(vote.property);
+  const sided = vote.direction === "reverse" ? S.review.alignmentVoteReversed(label) : label;
+  const dateMarks: Partial<Record<AlignmentMarks, string>> = {
+    start: S.review.alignmentMarksStart,
+    end: S.review.alignmentMarksEnd,
+  };
+  const marks = vote.marks ? dateMarks[vote.marks] : undefined;
+  return marks ? S.review.alignmentVoteMarks(sided, marks) : sided;
+}
+
 /** An implication rule the aligner proposed (0044 decision 3, fifth slice): this shape also implies which attribute, and where the object comes from; a person approves or rejects */
 /** A note the erratum agent left for a person (0044 decision 7): which document, what it wants to do to which fact, on what quoted sentence, and why it was left */
 function ErrataRow({
@@ -1161,7 +1175,7 @@ function AlignmentPhraseRow({
           {S.review.alignmentAwaitsMarks(item.bound_to)}
         </div>
       )}
-      <VotesLine votes={[first?.property, second?.property].map((key) => key && labelOf(key))} />
+      <VotesLine votes={[first, second].map((vote) => vote && phraseVoteText(vote, labelOf))} />
       {/* Signatures with too many candidates to ask the model about (0053): say clearly that this is the reason, not two votes cast as empty */}
       {item.votes?.reason === "too_many_candidates" && (
         <div className="mt-1 text-small text-ink-2">

@@ -495,14 +495,15 @@ async fn a_held_errata_action_is_decided_by_a_person() -> anyhow::Result<()> {
     run
 }
 
-/// Errata queue: a held erratum links to the chunk of its document whose text holds the quote
+/// Errata queue: a held erratum links to the live chunk of its document whose text holds the quote, not a superseded copy
 #[tokio::test]
-async fn a_held_erratum_lists_the_chunk_holding_its_quote() -> anyhow::Result<()> {
+async fn a_held_erratum_lists_the_live_chunk_holding_its_quote() -> anyhow::Result<()> {
     let Some(f) = Fx::new().await? else {
         return Ok(());
     };
     let run = async {
-        let (doc, first_chunk, quote_chunk, typed_fact, run_id, action) = (
+        let (doc, old_chunk, first_chunk, quote_chunk, typed_fact, run_id, action) = (
+            Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -524,9 +525,10 @@ async fn a_held_erratum_lists_the_chunk_holding_its_quote() -> anyhow::Result<()
                 .await?;
         sqlx::raw_sql(&format!(
             "INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','acme.txt','x');
-             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
-                 ('{first_chunk}','{kb}','{doc}',0,'Acme is based in London.'),
-                 ('{quote_chunk}','{kb}','{doc}',1,'We run on Azure Kubernetes Service.');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text,superseded_at) VALUES
+                 ('{old_chunk}','{kb}','{doc}',0,'We run on Azure Kubernetes Service.',now()),
+                 ('{first_chunk}','{kb}','{doc}',0,'Acme is based in London.',NULL),
+                 ('{quote_chunk}','{kb}','{doc}',1,'We run on Azure Kubernetes Service.',NULL);
              INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,layer) VALUES
                  ('{typed_fact}','{kb}','{subject}','{property}','{object}','typed');
              INSERT INTO errata_runs(id,kb_id,document_id) VALUES ('{run_id}','{kb}','{doc}');

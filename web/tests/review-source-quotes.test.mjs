@@ -114,3 +114,13 @@ test("Phrase card shows 'Alice runs on Azure' and no passage link when the examp
   assert.equal(await page.locator('a[href*="/doc/"]').count(), 0);
   assert.deepEqual(errors, []);
 });
+
+for (const { name, queue } of [{ name: "Low confidence", queue: "lowconf" }, { name: "Unconfirmed", queue: "unconfirmed" }]) {
+  test(`${name} card shows 'We run on Azure.' once when the fact carries both its quote and its source`, { timeout: 45_000 }, async (t) => {
+    const { page, errors } = await openQueue(t, { queue, item: { ...factWith(source), quote: source.quote } });
+    const link = page.getByRole("link", { name: /adr\.md/ });
+    await link.waitFor();
+    const text = await page.locator("div.glass").filter({ has: link }).last().textContent();
+    assert.deepEqual({ shown: text.split("We run on").length - 1, errors }, { shown: 1, errors: [] });
+  });
+}

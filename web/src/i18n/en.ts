@@ -2324,6 +2324,8 @@ export const en = {
     alignmentReverse: "reversed",
     alignmentPhraseQuestion: (phrase: string) => `What does "${phrase}" mean in these sentences?`,
     alignmentSuggested: (label: string) => `The aligner suggested ${label}`,
+    alignmentVoteReversed: (label: string) => `${label} (reversed)`,
+    alignmentVoteMarks: (label: string, marks: string) => `${label}, a single date ${marks}`,
     alignmentUse: (label: string) => `Use "${label}"`,
     alignmentLeaveOpen: "None fits, keep the words",
     alignmentStatements: (n: number) => (n === 1 ? "1 statement" : `${n} statements`),

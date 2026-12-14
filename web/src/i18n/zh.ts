@@ -2033,6 +2033,8 @@ export const zh: Strings = {
     alignmentReverse: "反过来",
     alignmentPhraseQuestion: (phrase: string) => `“${phrase}”在这些句子里是什么意思？`,
     alignmentSuggested: (label: string) => `对齐器建议用「${label}」`,
+    alignmentVoteReversed: (label: string) => `${label}（反过来）`,
+    alignmentVoteMarks: (label: string, marks: string) => `${label}，单个日期${marks}`,
     alignmentUse: (label: string) => `用「${label}」`,
     alignmentLeaveOpen: "都对不上，保留原词",
     alignmentStatements: (n: number) => `${n} 条陈述`,

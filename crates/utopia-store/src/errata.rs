@@ -794,7 +794,7 @@ pub async fn held(pool: &PgPool, kb_id: Uuid, limit: i64, offset: i64) -> AppRes
            FROM errata_actions ea JOIN documents d ON d.id = ea.document_id
            LEFT JOIN LATERAL (
                 SELECT c.id FROM chunks c
-                 WHERE c.document_id = ea.document_id
+                 WHERE c.document_id = ea.document_id AND c.superseded_at IS NULL
                    AND btrim(regexp_replace(coalesce(ea.quote, ''), '\\s+', ' ', 'g')) <> ''
                    AND strpos(
                          lower(btrim(regexp_replace(c.text, '\\s+', ' ', 'g'))),

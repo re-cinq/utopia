@@ -119,3 +119,21 @@ test("Review alignment rule card asks Do these sentences also mean about? with Y
     buttons: ["Yes, approve the rule", "No"],
   });
 });
+
+test("Review alignment phrase card reads The aligner was split: about or about (reversed) when the votes differ only in direction", { timeout: 45_000 }, async (t) => {
+  const votes = {
+    first: { property: "about", direction: "forward", marks: "none" },
+    second: { property: "about", direction: "reverse", marks: "none" },
+  };
+  const { lines } = await openAlignmentCard(t, { item: { ...phraseItem, votes }, filterText: "is about" });
+  assert.equal(lines.find((line) => line.startsWith("The aligner")), "The aligner was split: about or about (reversed)");
+});
+
+test("Review alignment phrase card reads The aligner was split: about or about, a single date starts it when the votes differ only in what a date marks", { timeout: 45_000 }, async (t) => {
+  const votes = {
+    first: { property: "about", direction: "forward", marks: "none" },
+    second: { property: "about", direction: "forward", marks: "start" },
+  };
+  const { lines } = await openAlignmentCard(t, { item: { ...phraseItem, votes }, filterText: "is about" });
+  assert.equal(lines.find((line) => line.startsWith("The aligner")), "The aligner was split: about or about, a single date starts it");
+});
