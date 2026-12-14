@@ -595,7 +595,8 @@ pub async fn other_names(pool: &PgPool, entity_id: Uuid) -> AppResult<Vec<String
 }
 
 /// Every current name of each entity, primary first and then in the order first recorded, each with one piece of
-/// evidence. A quote that is only the bare name is replaced by the text around it in its chunk.
+/// evidence. A quote that is only the bare name is replaced by the chunk line holding it, cut to its sentence when
+/// the line is long.
 pub(crate) async fn name_examples_many(
     pool: &PgPool,
     entity_ids: &[Uuid],
@@ -605,13 +606,8 @@ pub(crate) async fn name_examples_many(
     }
     let rows: Vec<NameExampleRow> = sqlx::query_as(
         "SELECT n.entity_id, n.fact_id, n.name, n.is_primary,
-                CASE WHEN ev.quote IS NOT NULL AND lower(btrim(ev.quote)) <> lower(n.name) THEN ev.quote
-                     WHEN ctx.text IS NULL THEN NULL
-                     WHEN ctx.at = 0 THEN left(ctx.text, 200)
-                     ELSE substr(ctx.text,
-                                 greatest(ctx.at - 100, 1),
-                                 least(ctx.at - 1, 100) + length(n.name) + 100)
-                END AS quote,
+                CASE WHEN lower(btrim(ev.quote)) <> lower(n.name) THEN ev.quote END AS quote,
+                c.text AS chunk_text,
                 d.filename, d.id AS document_id, ev.chunk_id
            FROM (
              SELECT DISTINCT ON (f.subject_id, lower(f.object_value->>'value'))
@@ -634,10 +630,6 @@ pub(crate) async fn name_examples_many(
            ) ev ON true
            LEFT JOIN chunks c ON c.id = ev.chunk_id
            LEFT JOIN documents d ON d.id = c.document_id
-           LEFT JOIN LATERAL (
-             SELECT t.text, strpos(lower(t.text), lower(n.name)) AS at
-               FROM (SELECT regexp_replace(c.text, '\\s+', ' ', 'g') AS text) t
-           ) ctx ON true
           ORDER BY n.entity_id, n.is_primary DESC, n.recorded_at",
     )
     .bind(entity_ids)
@@ -667,6 +659,7 @@ struct NameExampleRow {
     name: String,
     is_primary: bool,
     quote: Option<String>,
+    chunk_text: Option<String>,
     filename: Option<String>,
     document_id: Option<Uuid>,
     chunk_id: Option<Uuid>,
@@ -674,8 +667,13 @@ struct NameExampleRow {
 
 impl NameExampleRow {
     fn evidence(&self) -> Option<NameEvidence> {
+        let quote = match (&self.quote, &self.chunk_text) {
+            (Some(quote), _) => quote.clone(),
+            (None, Some(text)) => name_context(text, &self.name),
+            (None, None) => return None,
+        };
         Some(NameEvidence {
-            quote: self.quote.clone()?,
+            quote,
             filename: self.filename.clone()?,
             document_id: self.document_id?,
             chunk_id: self.chunk_id?,
@@ -683,11 +681,53 @@ impl NameExampleRow {
     }
 }
 
+const LONG_LINE_CHARS: usize = 300;
+
+/// Splits after '.', '!' or '?' followed by whitespace; slices stay on char boundaries.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((index, mark)) = chars.next() {
+        let ends_sentence = matches!(mark, '.' | '!' | '?')
+            && chars.peek().is_some_and(|(_, next)| next.is_whitespace());
+        if ends_sentence {
+            parts.push(&line[start..index + mark.len_utf8()]);
+            start = index + mark.len_utf8();
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
+fn name_context(text: &str, name: &str) -> String {
+    let needle = name.to_lowercase();
+    match text
+        .lines()
+        .find(|line| line.to_lowercase().contains(&needle))
+    {
+        Some(line) if line.chars().count() > LONG_LINE_CHARS => sentences(line)
+            .into_iter()
+            .find(|sentence| sentence.to_lowercase().contains(&needle))
+            .unwrap_or(line)
+            .trim()
+            .to_string(),
+        Some(line) => line.trim().to_string(),
+        None => text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_at_word_edges, identity_name_ends_with, numbers_differ, word_edges_pattern,
-        word_edges_sql,
+        contains_at_word_edges, identity_name_ends_with, name_context, numbers_differ,
+        word_edges_pattern, word_edges_sql,
     };
 
     /// (longer, shorter, whether it contains), shared by Rust and both SQL forms
@@ -802,5 +842,22 @@ mod tests {
                 "{identity} / {other}"
             );
         }
+    }
+
+    #[test]
+    fn a_transcript_name_quotes_only_its_own_line() {
+        let chunk = "49:32 Sprecher 7\nSo maybe Danil,\n49:35 Sprecher 7\nWe can do this together and provide a list that you can add to Lord and after it.\n49:45 Sprecher 1";
+        assert_eq!(
+            name_context(chunk, "Lord"),
+            "We can do this together and provide a list that you can add to Lord and after it."
+        );
+    }
+
+    #[test]
+    fn a_long_line_quotes_the_sentence_holding_the_name() {
+        let filler = "**Ludwig Pfann:** Yep, maybe, maybe regarding the carried over one so. ";
+        let target = "Laura does provide some measurements out-of-the-box that we can use for our dashboard.";
+        let line = format!("{}{} {}", filler.repeat(5), target, filler.repeat(3));
+        assert_eq!(name_context(&line, "Laura"), target);
     }
 }
