@@ -258,6 +258,22 @@ pub async fn relation_type_views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Re
         .await?)
 }
 
+/// One property of the base by its key: its id and its `temporal`, through the unique `(kb_id, key)`. For a caller
+/// that has the key and needs the id; [`relation_type_views`] counts the base's facts to answer (RC-011).
+pub async fn relation_type_by_key(
+    pool: &PgPool,
+    kb_id: Uuid,
+    key: &str,
+) -> AppResult<Option<(Uuid, String)>> {
+    Ok(
+        sqlx::query_as("SELECT id, temporal FROM relation_types WHERE kb_id = $1 AND key = $2")
+            .bind(kb_id)
+            .bind(key)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 /// The same listing with `usage` 0 and no read of `facts` (RC-011): for a caller that decides by a relation's
 /// name, domain and range. Counting usage scans the base's facts, which is too much to do once per pushed document.
 pub async fn relation_type_views_uncounted(

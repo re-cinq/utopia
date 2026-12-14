@@ -247,6 +247,9 @@ pub struct RelationFactsQuery {
     pub page: i64,
     #[serde(default = "default_per")]
     pub per: i64,
+    /// `statement` or `edge_set`: only the facts that writer holds (RC-072). Absent = every fact of the relation
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 pub async fn list_relation_facts_evidence(
@@ -258,11 +261,28 @@ pub async fn list_relation_facts_evidence(
     require_reader_kb(&state, &reader, kb_id).await?;
     let per = q.per.clamp(1, 100);
     let page = q.page.max(0);
+    // An origin given empty is not "no filter": answering every fact would read as the count the caller asked for
+    let origin = match q.origin.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            utopia_store::graph::FactOrigin::parse(raw.trim()).ok_or_else(|| {
+                AppError::invalid("unknown_origin", "origin is statement or edge_set")
+            })?,
+        ),
+    };
+    // Narrowed by origin it is what a service polls while a relation moves (RC-072): that read goes through the read
+    // pool and its statement timeout. Without the parameter it stays where it was, for the relation panel
+    let pool = if origin.is_some() {
+        &state.interactive_pool
+    } else {
+        &state.pool
+    };
     let (rows, total) =
-        utopia_store::graph::facts_by_predicate(&state.pool, kb_id, type_id, per, page * per)
+        utopia_store::graph::facts_by_predicate(pool, kb_id, type_id, origin, per, page * per)
             .await?;
     let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
-    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    // The page's evidence is part of the same read: on the pool the page came from
+    let evidence = utopia_store::graph::evidence_for_facts(pool, kb_id, &fact_ids).await?;
     let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
         evidence.iter().map(|(id, ev)| (*id, ev)).collect();
     let facts: Vec<serde_json::Value> = rows

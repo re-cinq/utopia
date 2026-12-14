@@ -2175,6 +2175,37 @@ pub async fn instance_facts(
     Ok(rows)
 }
 
+/// Which of a relation's facts to read, by what wrote them (RC-072).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactOrigin {
+    /// A statement is projected into the fact: it has a `typed_fact_sources` row
+    Statement,
+    /// An edge set of a source holds the fact: it has an `edge_set_members` row (RC-055)
+    EdgeSet,
+}
+
+impl FactOrigin {
+    /// The value the API takes: `statement` or `edge_set`
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "statement" => Some(Self::Statement),
+            "edge_set" => Some(Self::EdgeSet),
+            _ => None,
+        }
+    }
+
+    /// A condition on the fact `f`. Each is one lookup per fact by `fact_id`: the primary key of
+    /// `typed_fact_sources`, or `edge_set_members_fact`.
+    fn condition(self) -> &'static str {
+        match self {
+            Self::Statement => {
+                "AND EXISTS (SELECT 1 FROM typed_fact_sources ts WHERE ts.fact_id = f.id)"
+            }
+            Self::EdgeSet => "AND EXISTS (SELECT 1 FROM edge_set_members m WHERE m.fact_id = f.id)",
+        }
+    }
+}
+
 /// The instances of one relation: a page of facts with it as predicate (instance provenance in the ontology editor's relation panel).
 ///
 /// Relations (object is an entity) and attributes (object is a literal) share the table and both are served: the former as subject→object pairs,
@@ -2182,13 +2213,18 @@ pub async fn instance_facts(
 /// excluding open statements already represented by a typed row and name facts), plus a `layer` check:
 /// open statements (the predicate is the document's own words) count only as "open predicate" relations; typed facts (the predicate is an ontology relation)
 /// really hang under the ontology relation.
+///
+/// `origin` narrows both the page and the total to the facts one writer holds ([`FactOrigin`]); `None` reads
+/// every fact of the relation, as before.
 pub async fn facts_by_predicate(
     pool: &PgPool,
     kb_id: Uuid,
     relation_id: Uuid,
+    origin: Option<FactOrigin>,
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<InstanceFact>, i64)> {
+    let origin = origin.map_or("", FactOrigin::condition);
     let rows: Vec<InstanceFact> = sqlx::query_as(&format!(
         "SELECT s.id AS entity_id, s.canonical_name AS subject_name, f.id, 'out' AS direction,
                 r.key AS predicate_key, r.label AS predicate_label,
@@ -2206,6 +2242,7 @@ pub async fn facts_by_predicate(
             AND {held}
             AND {hold}
             AND {not_name}
+            {origin}
           ORDER BY f.valid_from NULLS LAST, f.recorded_at, f.id
           LIMIT $4 OFFSET $5",
         held = crate::record_axis::facts_held_at("f", None),
@@ -2222,7 +2259,7 @@ pub async fn facts_by_predicate(
     .fetch_all(pool)
     .await?;
     let (total,): (i64,) = sqlx::query_as(&format!(
-        "SELECT count(*) FROM facts f WHERE f.kb_id = $1 AND f.predicate_id = $2 AND {held}",
+        "SELECT count(*) FROM facts f WHERE f.kb_id = $1 AND f.predicate_id = $2 AND {held} {origin}",
         held = crate::record_axis::facts_held_at("f", None),
     ))
     .bind(kb_id)

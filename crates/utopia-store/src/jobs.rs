@@ -614,6 +614,49 @@ pub async fn queue_depth_by_base(pool: &PgPool) -> AppResult<Vec<QueueDepthRow>>
     Ok(sqlx::query_as(&sql).fetch_all(pool).await?)
 }
 
+/// One kind of job a base still has to do.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+pub struct PendingKind {
+    pub kind: String,
+    /// Queued and due: a worker takes it as soon as one is free
+    pub queued: i64,
+    /// Queued for later (`run_at` in the future): a retry after a failure, or work put off
+    pub scheduled: i64,
+    pub running: i64,
+    /// The earliest `run_at` among them
+    pub oldest: chrono::DateTime<chrono::Utc>,
+}
+
+/// The statement [`pending_by_kind`] runs, `$1` = the base.
+fn pending_by_kind_sql() -> String {
+    format!(
+        "SELECT j.kind,
+                count(*) FILTER (WHERE j.status = 'queued' AND j.run_at <= now()) AS queued,
+                count(*) FILTER (WHERE j.status = 'queued' AND j.run_at > now()) AS scheduled,
+                count(*) FILTER (WHERE j.status = 'running') AS running,
+                min(j.run_at) AS oldest
+           FROM jobs j
+           {BASE_OF_JOB_JOINS}
+          WHERE j.status IN ('queued', 'running') AND {BASE_OF_JOB} = $1
+          GROUP BY j.kind
+          ORDER BY j.kind"
+    )
+}
+
+/// The jobs one base still has queued or running, counted per kind (RC-072). A job is placed in its base by the
+/// rule [`queue_depth_by_base`] uses. Unlike that gauge it also counts a queued job whose `run_at` is still ahead
+/// (`scheduled`): for "is this base done" a retry that waits is work that is not done.
+///
+/// It reads only rows that are queued or running, through `jobs_pending_kind_stripped_payload_idx` (9015, partial
+/// on those two statuses), and finds each one's base by primary key, as the gauge does every 30 seconds for all
+/// bases. Finished rows, which are nearly all of `jobs`, are not read.
+pub async fn pending_by_kind(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<PendingKind>> {
+    Ok(sqlx::query_as(&pending_by_kind_sql())
+        .bind(kb_id)
+        .fetch_all(pool)
+        .await?)
+}
+
 /// The statement [`base_of`] runs: the payload is `$1`.
 fn base_of_sql() -> String {
     format!("SELECT {BASE_OF_JOB} FROM (SELECT $1::jsonb AS payload) j {BASE_OF_JOB_JOINS}")

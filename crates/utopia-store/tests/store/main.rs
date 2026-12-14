@@ -46,6 +46,7 @@
 //!
 //! New tests belong in this directory by default; only those touching the kind of global state above go at the top level, and a line here should explain why.
 mod a_base_keeps_a_glossary;
+mod a_base_says_what_it_still_has_queued;
 mod a_batch_decides_like_a_person;
 mod a_batch_gathers_its_neighbours_in_order;
 mod a_bound_statement_becomes_a_typed_fact;
@@ -159,6 +160,7 @@ mod a_time_mention_is_resolved_against_its_document;
 mod a_time_mention_is_words_not_a_date;
 mod a_timeline_holds_whatever_the_order;
 mod a_timeline_is_recomputed_from_the_rows_it_has;
+mod a_token_decides_where_a_phrase_binds;
 mod a_token_is_the_person_but_not_all_of_them;
 mod a_trimmed_description_is_not_stale;
 mod a_typed_fact_is_as_confirmed_as_its_statement;
