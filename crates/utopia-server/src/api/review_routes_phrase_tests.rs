@@ -494,3 +494,58 @@ async fn a_held_errata_action_is_decided_by_a_person() -> anyhow::Result<()> {
     f.cleanup().await?;
     run
 }
+
+/// Errata queue: a held erratum links to the chunk of its document whose text holds the quote
+#[tokio::test]
+async fn a_held_erratum_lists_the_chunk_holding_its_quote() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        let (doc, first_chunk, quote_chunk, typed_fact, run_id, action) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let (subject, property): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT e.id, r.id FROM entities e, relation_types r
+              WHERE e.kb_id=$1 AND e.canonical_name='Acme' AND r.kb_id=$1 AND r.key='based_in'",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        let object: Uuid =
+            sqlx::query_scalar("SELECT id FROM entities WHERE kb_id=$1 AND canonical_name='London'")
+                .bind(f.kb)
+                .fetch_one(&f.pool)
+                .await?;
+        sqlx::raw_sql(&format!(
+            "INSERT INTO documents(id,kb_id,filename,sha256) VALUES ('{doc}','{kb}','acme.txt','x');
+             INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES
+                 ('{first_chunk}','{kb}','{doc}',0,'Acme is based in London.'),
+                 ('{quote_chunk}','{kb}','{doc}',1,'We run on Azure Kubernetes Service.');
+             INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,layer) VALUES
+                 ('{typed_fact}','{kb}','{subject}','{property}','{object}','typed');
+             INSERT INTO errata_runs(id,kb_id,document_id) VALUES ('{run_id}','{kb}','{doc}');
+             INSERT INTO errata_actions(id,kb_id,run_id,document_id,fact_id,predicate_id,action,reason,quote,proposed,status,detail)
+             VALUES ('{action}','{kb}','{run_id}','{doc}','{typed_fact}','{property}','retract','wrong','We run on Azure Kubernetes Service.',
+                     '{{\"subject\":\"Acme\",\"property\":\"based_in\",\"object\":\"London\",\"subject_id\":\"{subject}\",\"predicate_id\":\"{property}\",\"object_id\":\"{object}\"}}',
+                     'held','derived 1');",
+            kb = f.kb
+        ))
+        .execute(&f.pool)
+        .await?;
+        let (status, body) = f
+            .call(&f.editor, "GET", &format!("/api/v1/kbs/{}/review?queue=errata&limit=10&offset=0", f.kb), None)
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["chunk_id"], json!(quote_chunk));
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

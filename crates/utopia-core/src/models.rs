@@ -1300,6 +1300,8 @@ pub struct FactReviewItem {
     pub confidence: f32,
     pub evidence_count: i64,
     pub quote: Option<String>,
+    #[sqlx(skip)]
+    pub example: Option<NameEvidence>,
 }
 
 /// Evidence for a fact (quoted sentence + location in the source).
@@ -1731,6 +1733,8 @@ pub struct PendingFactView {
     pub confidence: f32,
     pub chunk_id: Uuid,
     pub quote: String,
+    pub document_id: Uuid,
+    pub filename: String,
     pub proposed_by: Option<Uuid>,
     pub proposed_by_name: Option<String>,
     /// When recorded via MCP, the name of that token (the name a person gave the agent in 0014).

@@ -188,3 +188,39 @@ async fn a_pending_fact_names_the_agent_that_proposed_it() -> anyhow::Result<()>
     assert_eq!(gone.rows_affected(), 1, "one-off org was not deleted");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pending_statement_on_a_standup_chunk_lists_that_document() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let (document_id,): (Uuid,) = sqlx::query_as(
+        "UPDATE documents SET filename = 'standup.md' WHERE kb_id = $1 RETURNING id",
+    )
+    .bind(f.kb)
+    .fetch_one(&pool)
+    .await?;
+
+    let queue = utopia_store::pending::list(&pool, f.kb, 50, 0).await?;
+    let item = queue
+        .iter()
+        .find(|v| v.id == f.by_agent)
+        .expect("the item awaiting confirmation is not in the queue");
+
+    assert_eq!(
+        (item.document_id, item.filename.as_str()),
+        (document_id, "standup.md")
+    );
+
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
