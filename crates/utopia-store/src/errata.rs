@@ -783,14 +783,25 @@ pub struct HeldItem {
     pub reason: String,
     pub quote: Option<String>,
     pub detail: Option<String>,
+    pub chunk_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
 pub async fn held(pool: &PgPool, kb_id: Uuid, limit: i64, offset: i64) -> AppResult<Vec<HeldItem>> {
     Ok(sqlx::query_as(
         "SELECT ea.id, ea.document_id, d.filename AS document, ea.action, ea.flag, ea.fact_id,
-                ea.proposed, ea.reason, ea.quote, ea.detail, ea.created_at
+                ea.proposed, ea.reason, ea.quote, ea.detail, ea.created_at, holder.id AS chunk_id
            FROM errata_actions ea JOIN documents d ON d.id = ea.document_id
+           LEFT JOIN LATERAL (
+                SELECT c.id FROM chunks c
+                 WHERE c.document_id = ea.document_id AND c.superseded_at IS NULL
+                   AND btrim(regexp_replace(coalesce(ea.quote, ''), '\\s+', ' ', 'g')) <> ''
+                   AND strpos(
+                         lower(btrim(regexp_replace(c.text, '\\s+', ' ', 'g'))),
+                         lower(btrim(regexp_replace(ea.quote, '\\s+', ' ', 'g')))
+                       ) > 0
+                 ORDER BY c.seq LIMIT 1
+           ) holder ON true
           WHERE ea.kb_id = $1 AND ea.status = 'held'
           ORDER BY ea.created_at, ea.id
           LIMIT $2 OFFSET $3",

@@ -1,10 +1,8 @@
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { quoteParam } from "../quotes";
+import { SourceQuote } from "./SourceQuote";
 import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
 import { useEffect, useId, useState } from "react";
-import { ExternalLink, LayoutDashboard } from "lucide-react";
+import { LayoutDashboard } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -243,27 +241,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       {!example && removal}
       {example && (
         <div className="mt-1 rounded-cell bg-surface px-2 py-2 text-small text-ink-2">
-          <div className="italic text-ink">
-            “
-            <Markdown
-              remarkPlugins={[remarkGfm]}
-              allowedElements={["p", "strong", "em", "code", "del"]}
-              unwrapDisallowed
-              components={{ p: ({ children }) => <span>{children}</span> }}
-            >
-              {example.quote}
-            </Markdown>
-            ”
-          </div>
-          <Link
-            to="/kb/$kbId/doc/$docId"
-            params={{ kbId, docId: example.document_id }}
-            search={{ chunk: example.chunk_id, quote: quoteParam(example.quote) }}
-            className="u-hover-ink mt-2 inline-flex min-w-0 items-center gap-1 text-fine text-ink-2"
-          >
-            <span className="truncate">{example.filename}</span>
-            <ExternalLink size={11} className="shrink-0" />
-          </Link>
+          <SourceQuote kbId={kbId} source={example} />
           {removal}
         </div>
       )}
@@ -522,6 +500,7 @@ function FactRow({
   onConfirm: () => void;
   onReject: () => void;
 }) {
+  const kbId = useKbId();
   const range = dateRange(fact.valid_from, fact.valid_to);
   return (
     <div className="glass rounded-panel p-4">
@@ -552,10 +531,15 @@ function FactRow({
           {S.review.confidence(Math.round(fact.confidence * 100))}
         </span>
       </div>
-      {fact.quote && (
+      {fact.quote && !fact.example && (
         <p className="mt-2 text-small text-ink-2 italic line-clamp-2">
           “{fact.quote}”
         </p>
+      )}
+      {fact.example && (
+        <div className="mt-2 text-small text-ink-2">
+          <SourceQuote kbId={kbId} source={fact.example} />
+        </div>
       )}
       <div className={CARD_ACTIONS}>
         <Button variant="secondary" size="sm"
@@ -684,6 +668,7 @@ function UnconfirmedRow({
   const [closeAt, setCloseAt] = useState("");
   const closeParsed = parseDateInput(closeAt);
   const closeAtIso = closeParsed?.iso;
+  const kbId = useKbId();
   const range = dateRange(fact.valid_from, fact.valid_to);
 
   return (
@@ -712,10 +697,15 @@ function UnconfirmedRow({
           <span className="u-num text-small text-ink-2">({range})</span>
         )}
       </div>
-      {fact.quote && (
+      {fact.quote && !fact.example && (
         <p className="mt-2 text-small text-ink-2 italic line-clamp-2">
           “{fact.quote}”
         </p>
+      )}
+      {fact.example && (
+        <div className="mt-2 text-small text-ink-2">
+          <SourceQuote kbId={kbId} source={fact.example} />
+        </div>
       )}
       <div className={CARD_ACTIONS}>
         <Input size="sm" className="u-num w-28 text-center"
@@ -995,22 +985,29 @@ function DecisionRow({ e }: { e: ReviewHistoryEvent }) {
  * because a person is judging exactly whether it is right. The concept name and source are identity; the unit is the dimension the answer must carry. */
 /** A self-contradiction within the ontology itself. **Two buttons, not three**: this tier does not look at data at all,
  *  so there is no 'the data is wrong' exit; it can only be 'I went and changed the ontology' or 'leave it for now'. */
-function voteText(
-  v: { property: string; direction: string; marks?: AlignmentMarks | null } | string | null | undefined,
-): string {
-  if (v === undefined || v === null) return S.review.alignmentNone;
-  if (typeof v === "string") return v;
-  const side = v.direction === "reverse" ? S.review.alignmentReverse : S.review.alignmentForward;
-  const marks = v.marks ? ` · ${S.review.alignmentMarks} ${marksText(v.marks)}` : "";
-  return `${v.property} · ${side}${marks}`;
+/** The aligner's votes as one line: a single suggestion when they agree or only one voted, a split when they differ, nothing when none voted */
+function VotesLine({ votes }: { votes: (string | null | undefined)[] }) {
+  const [a, b] = [...new Set(votes.filter((v): v is string => !!v))];
+  if (!a) return null;
+  return (
+    <div className="mt-1 text-small text-ink-2">
+      {b ? S.review.alignmentSplit(a, b) : S.review.alignmentSuggested(a)}
+    </div>
+  );
 }
 
-function marksText(m: AlignmentMarks): string {
-  return m === "start"
-    ? S.review.alignmentMarksStart
-    : m === "end"
-      ? S.review.alignmentMarksEnd
-      : S.review.alignmentMarksNone;
+function phraseVoteText(
+  vote: { property: string; direction: string; marks?: AlignmentMarks | null },
+  labelOf: (key: string) => string,
+): string {
+  const label = labelOf(vote.property);
+  const sided = vote.direction === "reverse" ? S.review.alignmentVoteReversed(label) : label;
+  const dateMarks: Partial<Record<AlignmentMarks, string>> = {
+    start: S.review.alignmentMarksStart,
+    end: S.review.alignmentMarksEnd,
+  };
+  const marks = vote.marks ? dateMarks[vote.marks] : undefined;
+  return marks ? S.review.alignmentVoteMarks(sided, marks) : sided;
 }
 
 /** An implication rule the aligner proposed (0044 decision 3, fifth slice): this shape also implies which attribute, and where the object comes from; a person approves or rejects */
@@ -1031,16 +1028,35 @@ function ErrataRow({
         ? S.review.errataRevise
         : S.review.errataAdd;
   const p = item.proposed;
+  const kbId = useKbId();
   return (
     <div className="glass rounded-panel p-3">
-      <div className="text-small text-ink-2">{item.document}</div>
+      {item.chunk_id ? null : (
+        <Link
+          to="/kb/$kbId/doc/$docId"
+          params={{ kbId, docId: item.document_id }}
+          search={{}}
+          className="u-hover-ink text-small text-ink-2"
+        >
+          {item.document}
+        </Link>
+      )}
       <div className="mt-1 text-body">
         <span className="font-medium">{verb}</span>{" "}
         {p ? `${p.subject} —${p.property}→ ${p.object}` : ""}
       </div>
       {item.flag && <div className="mt-1 text-small text-ink-2">{S.review.errataFlag(item.flag)}</div>}
       {item.reason && <div className="mt-1 text-small">{item.reason}</div>}
-      {item.quote && (
+      {item.quote && item.chunk_id && (
+        <div className="mt-1 text-small text-ink-2">
+          {S.review.errataQuote}
+          <SourceQuote
+            kbId={kbId}
+            source={{ quote: item.quote, filename: item.document, document_id: item.document_id, chunk_id: item.chunk_id }}
+          />
+        </div>
+      )}
+      {item.quote && !item.chunk_id && (
         <div className="mt-1 text-small text-ink-2">
           {S.review.errataQuote} “{item.quote}”
         </div>
@@ -1067,21 +1083,27 @@ function AlignmentRuleRow({
   busy: boolean;
   onDecide: (approve: boolean) => void;
 }) {
+  const kbId = useKbId();
   const shape =
     item.trigger === "kind_word"
       ? S.review.alignmentRuleKindWord(item.phrase)
       : `${item.subject_class ?? "?"} —${item.phrase}→ ${item.object_is_value ? "value" : (item.object_class ?? "?")}`;
   return (
     <div className="glass rounded-panel p-3">
-      <div className="text-body font-medium">{shape}</div>
+      <div className="text-body font-medium">
+        {S.review.alignmentRuleQuestion(item.property_label || item.property)}
+      </div>
       <div className="mt-1 text-small">
-        {S.review.alignmentRuleImplies(item.property_label || item.property)} ·{" "}
+        {shape} ·{" "}
         {item.reading ? S.review.alignmentRuleReading(item.reading) : S.review.alignmentRuleObjectIsStatement}
       </div>
       {item.examples.length > 0 && (
         <div className="mt-1 space-y-1 text-small text-ink-2">
           {item.examples.map((e, i) => (
-            <div key={i}>{e}</div>
+            <div key={i}>
+              {e.statement}
+              {e.source && <SourceQuote kbId={kbId} source={e.source} />}
+            </div>
           ))}
         </div>
       )}
@@ -1114,6 +1136,7 @@ function AlignmentPhraseRow({
     marks: AlignmentMarks | null,
   ) => void;
 }) {
+  const kbId = useKbId();
   const first = item.votes?.first ?? null;
   const second = item.votes?.second ?? null;
   const start = phraseStart(item);
@@ -1127,10 +1150,11 @@ function AlignmentPhraseRow({
   const state = asksMarks(fitting, property);
   // Under a status attribute, what a single date marks is not preselected: it binds only once a person chooses
   const unread = state && marks === null;
+  const labelOf = (key: string) => properties.find((p) => p.key === key)?.label ?? key;
   return (
     <div className="glass rounded-panel p-3">
+      <div className="text-body text-ink">{S.review.alignmentPhraseQuestion(item.phrase)}</div>
       <div className="flex items-baseline gap-2 flex-wrap">
-        <span className="text-body text-ink">“{item.phrase}”</span>
         <span className="text-small text-ink-2">
           {item.subject_class ?? "?"} → {item.object_is_value ? S.review.alignmentValue : (item.object_class ?? "?")}
         </span>
@@ -1139,7 +1163,10 @@ function AlignmentPhraseRow({
       {item.examples.length > 0 && (
         <div className="mt-1 space-y-1 text-small text-ink-2">
           {item.examples.map((e, i) => (
-            <div key={i}>{e}</div>
+            <div key={i}>
+              {e.statement}
+              {e.source && <SourceQuote kbId={kbId} source={e.source} />}
+            </div>
           ))}
         </div>
       )}
@@ -1148,12 +1175,7 @@ function AlignmentPhraseRow({
           {S.review.alignmentAwaitsMarks(item.bound_to)}
         </div>
       )}
-      {/* A bound signature lists two votes only when the agent voted: they each say what a single date marks */}
-      {(!item.bound_to || first || second) && (
-        <div className="mt-1 text-small text-ink-2">
-          {S.review.alignmentVotes(voteText(first), voteText(second))}
-        </div>
-      )}
+      <VotesLine votes={[first, second].map((vote) => vote && phraseVoteText(vote, labelOf))} />
       {/* Signatures with too many candidates to ask the model about (0053): say clearly that this is the reason, not two votes cast as empty */}
       {item.votes?.reason === "too_many_candidates" && (
         <div className="mt-1 text-small text-ink-2">
@@ -1215,7 +1237,7 @@ function AlignmentPhraseRow({
           title={unread ? S.review.alignmentMarksRequired : undefined}
           onClick={() => onDecide(property || null, direction, state ? marks : null)}
         >
-          {property ? S.review.alignmentBind : S.review.alignmentLeaveOpen}
+          {property ? S.review.alignmentUse(labelOf(property)) : S.review.alignmentLeaveOpen}
         </Button>
       </div>
     </div>
@@ -1234,27 +1256,34 @@ function AlignmentKindWordRow({
   busy: boolean;
   onDecide: (cls: string | null) => void;
 }) {
+  const kbId = useKbId();
   const first = item.votes?.first ?? null;
   const second = item.votes?.second ?? null;
   const [cls, setCls] = useState<string>(first ?? second ?? "");
+  const labelOf = (key: string) => classes.find((c) => c.key === key)?.label ?? key;
   return (
     <div className="glass rounded-panel p-3">
+      <div className="text-body text-ink">{S.review.alignmentKindWordQuestion(item.kind_word)}</div>
       <div className="flex items-baseline gap-2 flex-wrap">
-        <span className="text-body text-ink">{item.kind_word}</span>
         {item.words.length > 0 && (
           <span className="text-small text-ink-2">{item.words.join(" · ")}</span>
         )}
         <span className="text-small text-ink-2">{S.review.alignmentEntities(item.entity_count)}</span>
       </div>
       {item.examples.length > 0 && (
-        <div className="mt-1 text-small text-ink-2">{item.examples.join(" · ")}</div>
+        <div className="mt-1 space-y-1 text-small text-ink-2">
+          {item.examples.map((e, i) => (
+            <div key={i}>
+              {e.name}
+              {e.source && <SourceQuote kbId={kbId} source={e.source} />}
+            </div>
+          ))}
+        </div>
       )}
       {item.phrases.length > 0 && (
         <div className="mt-1 text-small text-ink-2">{item.phrases.map((p) => `—${p}→`).join("  ")}</div>
       )}
-      <div className="mt-1 text-small text-ink-2">
-        {S.review.alignmentVotes(voteText(first), voteText(second))}
-      </div>
+      <VotesLine votes={[first, second].map((key) => key && labelOf(key))} />
       <div className={CARD_ACTIONS}>
         <SearchSelect
           size="sm"
@@ -1267,7 +1296,7 @@ function AlignmentKindWordRow({
           ]}
         />
         <Button size="sm" disabled={busy} onClick={() => onDecide(cls || null)}>
-          {cls ? S.review.alignmentBind : S.review.alignmentLeaveOpen}
+          {cls ? S.review.alignmentUse(labelOf(cls)) : S.review.alignmentLeaveOpen}
         </Button>
       </div>
     </div>

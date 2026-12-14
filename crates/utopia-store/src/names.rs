@@ -652,6 +652,67 @@ pub(crate) async fn name_examples_many(
     Ok(examples)
 }
 
+/// One source sentence per fact: the evidence quote, else the span its offsets mark, else the chunk line naming the
+/// subject.
+pub async fn source_examples_for_facts(
+    pool: &PgPool,
+    fact_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, NameEvidence>> {
+    if fact_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<SourceExampleRow> = sqlx::query_as(
+        "SELECT f.id AS fact_id, e.canonical_name, ev.chunk_id, c.text AS chunk_text, d.filename,
+                d.id AS document_id,
+                CASE WHEN btrim(coalesce(ev.quote, '')) <> '' THEN ev.quote
+                     WHEN ev.quote_start IS NOT NULL AND ev.quote_end IS NOT NULL
+                       THEN substr(c.text, ev.quote_start + 1, ev.quote_end - ev.quote_start)
+                END AS quote
+           FROM facts f
+           JOIN entities e ON e.id = f.subject_id
+           CROSS JOIN LATERAL (
+             SELECT fe.quote, fe.quote_start, fe.quote_end, fe.chunk_id
+               FROM fact_evidence fe
+              WHERE fe.fact_id = f.id
+              ORDER BY (btrim(coalesce(fe.quote, '')) <> '') DESC,
+                       (fe.quote_start IS NOT NULL AND fe.quote_end IS NOT NULL) DESC, fe.chunk_id
+              LIMIT 1
+           ) ev
+           JOIN chunks c ON c.id = ev.chunk_id
+           JOIN documents d ON d.id = c.document_id
+          WHERE f.id = ANY($1)",
+    )
+    .bind(fact_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let quote = row
+                .quote
+                .unwrap_or_else(|| name_context(&row.chunk_text, &row.canonical_name));
+            let evidence = NameEvidence {
+                quote,
+                filename: row.filename,
+                document_id: row.document_id,
+                chunk_id: row.chunk_id,
+            };
+            (row.fact_id, evidence)
+        })
+        .collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct SourceExampleRow {
+    fact_id: Uuid,
+    canonical_name: String,
+    quote: Option<String>,
+    chunk_text: String,
+    filename: String,
+    document_id: Uuid,
+    chunk_id: Uuid,
+}
+
 #[derive(sqlx::FromRow)]
 struct NameExampleRow {
     entity_id: Uuid,

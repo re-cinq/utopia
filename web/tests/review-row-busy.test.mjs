@@ -80,8 +80,8 @@ const tiers = [
   { queue: "defects", item: defectOf, buttons: ["Leave it", "I fixed the ontology"], path: (id) => `/review/defects/${id}` },
   { queue: "errata", item: errataOf, buttons: ["Apply", "Reject"], path: (id) => `/review/errata/${id}` },
   { queue: "merges", item: mergeOf, buttons: ["Revert"], path: (id) => `/merges/${id}/revert`, railLabel: "Merges" },
-  { name: "alignment rule", queue: "alignment", item: alignmentRuleOf, buttons: ["Approve rule", "Reject"], path: (id) => `/review/alignment/rules/${id}` },
-  { name: "alignment kind word", queue: "alignment", item: alignmentKindWordOf, buttons: ["Leave open"], wordsOwnConflict: true, path: (id) => `/review/alignment/kind-words/${id}` },
+  { name: "alignment rule", queue: "alignment", item: alignmentRuleOf, buttons: ["Yes, approve the rule", "No"], path: (id) => `/review/alignment/rules/${id}` },
+  { name: "alignment kind word", queue: "alignment", item: alignmentKindWordOf, buttons: ["None fits, keep the words"], wordsOwnConflict: true, path: (id) => `/review/alignment/kind-words/${id}` },
   { queue: "agent", item: agentOf, buttons: ["Keep separate", "Merge"], path: (id) => `/review/agent/${id}` },
 ];
 

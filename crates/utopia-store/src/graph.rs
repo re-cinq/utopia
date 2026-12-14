@@ -2413,7 +2413,7 @@ pub async fn low_confidence_facts(
     .bind(offset)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    with_source_examples(pool, rows).await
 }
 
 /// Current facts whose evidence has all stayed on the old version ("knowledge a newer document version no longer re-confirms", S3 third slice).
@@ -2450,7 +2450,19 @@ pub async fn stale_facts(
     .bind(offset)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    with_source_examples(pool, rows).await
+}
+
+async fn with_source_examples(
+    pool: &PgPool,
+    mut items: Vec<FactReviewItem>,
+) -> AppResult<Vec<FactReviewItem>> {
+    let ids: Vec<Uuid> = items.iter().map(|item| item.id).collect();
+    let mut examples = crate::names::source_examples_for_facts(pool, &ids).await?;
+    for item in &mut items {
+        item.example = examples.remove(&item.id);
+    }
+    Ok(items)
 }
 
 /// Manually confirms a low-confidence fact: raises its confidence to 1.0.

@@ -49,6 +49,8 @@ pub struct KindWordSignature {
     pub count: i64,
     /// Example names (at most 3; named ones first, then by creation order)
     pub examples: Vec<String>,
+    /// The entities behind `examples`, in the same order
+    pub example_ids: Vec<Uuid>,
     /// The most common relation phrases among open statements with these entities as subject (at most 3)
     pub phrases: Vec<String>,
 }
@@ -71,7 +73,8 @@ pub async fn signatures<'e>(
          -- 每个都把全部实体（短语那个还连着陈述）重扫一遍，耗时随库的大小平方增长（#1096）
          grouped AS (
              SELECT kind_word, count(*) AS count,
-                    (array_agg(canonical_name ORDER BY (description IS NOT NULL), created_at, id))[1:3] AS examples
+                    (array_agg(canonical_name ORDER BY (description IS NOT NULL), created_at, id))[1:3] AS examples,
+                    (array_agg(id ORDER BY (description IS NOT NULL), created_at, id))[1:3] AS example_ids
              FROM live GROUP BY kind_word
          ),
          spellings AS (
@@ -99,6 +102,7 @@ pub async fn signatures<'e>(
                 g.count,
                 coalesce(w.words, '{{}}') AS words,
                 g.examples,
+                g.example_ids,
                 coalesce(p.phrases, '{{}}') AS phrases
          FROM grouped g
          LEFT JOIN words w ON w.kind_word = g.kind_word

@@ -9,6 +9,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type PendingFactItem } from "../api";
 import { S } from "../i18n";
 import { toast } from "../toast";
+import { useKbId } from "../kb";
+import { SourceQuote } from "./SourceQuote";
 
 function ym(iso: string | null): string | null {
   return iso ? iso.slice(0, 7) : null;
@@ -50,6 +52,7 @@ export function PendingFactRow({
   onConfirm: () => void;
   onReject: () => void;
 }) {
+  const kbId = useKbId();
   const from = ym(fact.valid_from);
   const to = ym(fact.valid_to);
   // Open statements (0044) carry the time words copied verbatim, not an interval computed from them: if there is a word, show the word
@@ -63,7 +66,12 @@ export function PendingFactRow({
   return (
     <div className="glass rounded-panel p-4">
       {/* The source sentence comes first. It is what the person said, and it is the basis of the judgement */}
-      <p className="text-small text-ink-2 italic">“{sentence(fact.quote)}”</p>
+      <div className="text-small text-ink-2">
+        <SourceQuote
+          kbId={kbId}
+          source={{ quote: sentence(fact.quote), filename: fact.filename, document_id: fact.document_id, chunk_id: fact.chunk_id }}
+        />
+      </div>
       <div className="mt-3 flex items-center gap-2 flex-wrap">
         <span className="text-body font-medium text-ink">{fact.subject_name}</span>
         <span className="text-small text-ink-2">

@@ -204,7 +204,7 @@ const VIEW_SELECT: &str = "\
            p.predicate_id, r.label AS predicate_label, p.proposed_predicate,
            p.object_id, o.canonical_name AS object_name, p.object_value,
            p.valid_from, p.valid_from_precision, p.valid_to, p.valid_to_precision,
-           p.confidence, p.chunk_id, c.text AS quote,
+           p.confidence, p.chunk_id, c.text AS quote, c.document_id, d.filename,
            p.proposed_by, u.display_name AS proposed_by_name,
            t.name AS proposed_token_name, p.created_at,
            p.phrase, p.qualifiers, p.time_words, p.quote_start, p.quote_end
@@ -213,6 +213,7 @@ const VIEW_SELECT: &str = "\
       LEFT JOIN relation_types r ON r.id = p.predicate_id
       LEFT JOIN entities o ON o.id = p.object_id
       JOIN chunks c ON c.id = p.chunk_id
+      JOIN documents d ON d.id = c.document_id
       LEFT JOIN users u ON u.id = p.proposed_by
       LEFT JOIN personal_tokens t ON t.id = p.proposed_token";
 

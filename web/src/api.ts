@@ -860,7 +860,7 @@ export type AlignmentItem =
       object_class: string | null;
       object_is_value: boolean;
       statement_count: number;
-      examples: string[];
+      examples: { statement: string; source: NameEvidence | null }[];
       /** The two votes; when there are too many candidates to ask the model, both votes are empty and `reason` explains (0053) */
       votes: {
         first?: AlignmentVote | null;
@@ -878,7 +878,7 @@ export type AlignmentItem =
       kind: "kind_word";
       kind_word: string;
       words: string[];
-      examples: string[];
+      examples: { name: string; source: NameEvidence | null }[];
       phrases: string[];
       entity_count: number;
       votes: { first?: string | null; second?: string | null } | null;
@@ -897,7 +897,7 @@ export type AlignmentItem =
       property_label: string;
       reading: string | null;
       statement_count: number;
-      examples: string[];
+      examples: { statement: string; source: NameEvidence | null }[];
       votes: { agent?: { property: string; reading: string | null } | null } | null;
       decided_at: string;
     };
@@ -906,6 +906,7 @@ export interface ErrataItem {
   id: string;
   document_id: string;
   document: string;
+  chunk_id: string | null;
   action: "retract" | "revise" | "add";
   /** The reason for the structural report; empty = seen in the sample */
   flag: "domain" | "range" | "name_absent" | "no_date" | null;
@@ -970,6 +971,7 @@ export interface FactReviewItem {
   confidence: number;
   evidence_count: number;
   quote: string | null;
+  example: NameEvidence | null;
 }
 
 /** One sentence of memory extracted as a fact, waiting for a person's approval (0015). `quote` is the full text of that sentence
@@ -995,6 +997,8 @@ export interface PendingFactItem {
   valid_to: string | null;
   confidence: number;
   chunk_id: string;
+  document_id: string;
+  filename: string;
   quote: string;
   proposed_by: string | null;
   proposed_by_name: string | null;
