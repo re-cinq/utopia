@@ -394,3 +394,25 @@ test("Duplicate card shows This pair was already decided when Keep separate is r
   await page.getByText("This pair was already decided", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 });
+
+const markdownExample = {
+  ...productExample,
+  quote: "**Ludwig Pfann:** Laura does provide some measurements out-of-the-box.",
+};
+
+test("Duplicate card shows Ludwig Pfann: in bold without literal stars when the quote is markdown", { timeout: 45_000 }, async (t) => {
+  const { page, errors } = await openReview(t, {
+    ...misheardTitle,
+    left: {
+      ...misheardTitle.left,
+      names: [{ fact_id: "f-laura-title", name: "Laura", primary: true, example: markdownExample }],
+    },
+  });
+  const quote = page.locator("div.italic").filter({ hasText: "Laura does provide some measurements" });
+  await quote.waitFor();
+  assert.deepEqual(
+    { bold: await quote.locator("strong").allTextContents(), hasStars: (await quote.textContent()).includes("**") },
+    { bold: ["Ludwig Pfann:"], hasStars: false },
+  );
+  assert.deepEqual(errors, []);
+});

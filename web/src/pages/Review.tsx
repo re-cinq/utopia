@@ -1,3 +1,5 @@
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { quoteParam } from "../quotes";
 import { alignmentErrorMessage } from "./reviewErrors";
 import { asksMarks, phraseStart } from "./alignmentPhrase";
@@ -241,7 +243,18 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       {!example && removal}
       {example && (
         <div className="mt-1 rounded-cell bg-surface px-2 py-2 text-small text-ink-2">
-          <div className="whitespace-pre-wrap italic text-ink">{`“${example.quote}”`}</div>
+          <div className="italic text-ink">
+            “
+            <Markdown
+              remarkPlugins={[remarkGfm]}
+              allowedElements={["p", "strong", "em", "code", "del"]}
+              unwrapDisallowed
+              components={{ p: ({ children }) => <span>{children}</span> }}
+            >
+              {example.quote}
+            </Markdown>
+            ”
+          </div>
           <Link
             to="/kb/$kbId/doc/$docId"
             params={{ kbId, docId: example.document_id }}
