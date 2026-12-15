@@ -1,6 +1,6 @@
 //! The GitHub Apps config is refused loudly when an app is ambiguous or unusable,
 //! so a bad deployment fails at startup instead of at the first token mint.
-use super::{app_jwt, parse_apps, parse_apps_through, ConfiguredApp, GithubApps};
+use super::{app_jwt, apps_from_file, parse_apps, parse_apps_through, ConfiguredApp, GithubApps};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -78,6 +78,56 @@ pub(crate) fn load_served_by(apps: Vec<Value>, api_base: &str) -> anyhow::Result
 
 fn refusal(apps: Vec<Value>) -> String {
     load(apps).unwrap_err().to_string()
+}
+
+fn boot_error(file_content: &str) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("apps.json");
+    std::fs::write(&file, file_content).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    (apps_from_file(Some(&path)).unwrap_err().to_string(), path)
+}
+
+#[test]
+fn a_named_apps_file_that_does_not_exist_stops_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    let message = apps_from_file(Some(&path)).unwrap_err().to_string();
+    assert_eq!(
+        message,
+        format!("UTOPIA_GITHUB_APPS_FILE {path}: No such file or directory (os error 2)")
+    );
+}
+
+#[test]
+fn an_apps_file_that_is_not_json_stops_boot() {
+    let (message, path) = boot_error("[");
+    assert_eq!(
+        message,
+        format!("UTOPIA_GITHUB_APPS_FILE {path}: EOF while parsing a list at line 1 column 1")
+    );
+}
+
+#[test]
+fn an_apps_file_with_a_bad_app_stops_boot_with_that_apps_reason() {
+    let duplicated = json!([app("acme.ghe.com"), app("acme.ghe.com")]).to_string();
+    let (message, path) = boot_error(&duplicated);
+    assert_eq!(
+        message,
+        format!(
+            "UTOPIA_GITHUB_APPS_FILE {path}: two github apps are configured for host \"acme.ghe.com\""
+        )
+    );
+}
+
+#[test]
+fn no_apps_file_means_no_app() {
+    let apps = apps_from_file(None).unwrap();
+    assert!(apps.for_host("github.com").is_none());
 }
 
 #[test]

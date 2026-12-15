@@ -57,6 +57,16 @@ fn normalized_host(host: &str) -> anyhow::Result<String> {
         .to_string())
 }
 
+/// Reads the Apps named by `UTOPIA_GITHUB_APPS_FILE`; no path means no Apps.
+pub fn apps_from_file(path: Option<&str>) -> anyhow::Result<GithubApps> {
+    let Some(path) = path else {
+        return Ok(GithubApps::default());
+    };
+    let json = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("UTOPIA_GITHUB_APPS_FILE {path}: {e}"))?;
+    parse_apps(&json).map_err(|e| anyhow::anyhow!("UTOPIA_GITHUB_APPS_FILE {path}: {e}"))
+}
+
 pub fn parse_apps(json: &str) -> anyhow::Result<GithubApps> {
     parse_apps_through(json, |host| crate::github_issues::github_api(Some(host)))
 }

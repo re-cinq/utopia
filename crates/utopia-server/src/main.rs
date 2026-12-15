@@ -245,8 +245,11 @@ async fn main() -> anyhow::Result<()> {
     )
     .await
     .map_err(explain_db_error)?;
-    let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
+    let mut state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
         .with_interactive_pool(interactive_pool);
+    state.github_apps = std::sync::Arc::new(github_app::apps_from_file(
+        std::env::var("UTOPIA_GITHUB_APPS_FILE").ok().as_deref(),
+    )?);
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
