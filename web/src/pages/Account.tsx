@@ -28,7 +28,6 @@ export function Account() {
       setName(null);
       toast.success(S.toast.saved);
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   const changePw = useMutation({
@@ -38,7 +37,6 @@ export function Account() {
       setNewPw("");
       toast.success(S.account.passwordChanged);
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   if (!me.data) return <Loading>{S.nav.loading}</Loading>;

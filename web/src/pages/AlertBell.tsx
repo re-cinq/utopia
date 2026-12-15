@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/popover";
 import { S } from "../i18n";
 import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import {
   Button,
   Chip,
@@ -56,6 +57,10 @@ function line(d: AlertGroup["lines"][number]): string | null {
 }
 
 /** Which alerts carry "run again": the kinds where the task does not come back by itself once the fault is fixed (top-up, changed endpoint) */
+function alertGroupKey(g: AlertGroup): string {
+  return `${g.kb_id ?? "system"}|${g.kind}|${g.latest_at}`;
+}
+
 const REQUEUE_KINDS = new Set(["llm.out_of_credit", "llm.unreachable"]);
 
 /* Severity is set by the server (`severity` in `utopia-store/src/alerts.rs`); a group takes the most severe tier in it.
@@ -166,7 +171,7 @@ function AlertRow({
         {REQUEUE_KINDS.has(g.kind) && (
           <Button variant="secondary" size="sm" className="mt-2"
             type="button"
-            disabled={requeuing}
+            busy={requeuing}
             onClick={(e) => {
               e.stopPropagation();
               onRequeue(g);
@@ -213,13 +218,14 @@ function Panel() {
   });
   // The time window starts from the earliest failure in this group: failures before that are not part of this one
   const requeue = useMutation({
+    mutationKey: ["alert-requeue"],
     mutationFn: (g: AlertGroup) =>
       api.requeueJobs(g.kb_id, { failed_since: g.earliest_at }),
     meta: { invalidates: ["alert"] },
     onSuccess: (r) => toast.success(S.alerts.requeued(r.requeued)),
-    onError: (e) => toast.error(String(e)),
   });
 
+  const requeuingGroups = usePendingIds<AlertGroup>(["alert-requeue"], alertGroupKey);
   const groups = list.data?.items ?? [];
   const total = list.data?.total ?? 0;
 
@@ -262,11 +268,11 @@ function Panel() {
         ) : (
           groups.map((g) => (
             <AlertRow
-              key={`${g.kb_id ?? "system"}|${g.kind}|${g.latest_at}`}
+              key={alertGroupKey(g)}
               g={g}
               onRead={(x) => read.mutate(x)}
               onRequeue={(x) => requeue.mutate(x)}
-              requeuing={requeue.isPending}
+              requeuing={requeuingGroups.has(alertGroupKey(g))}
             />
           ))
         )}

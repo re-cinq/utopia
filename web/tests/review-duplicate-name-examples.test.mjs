@@ -11,7 +11,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { createQueryClient } from '/src/queryClient.ts';
 import { createRouter, createRootRoute, createRoute, RouterProvider, Outlet } from '@tanstack/react-router';
 import { Review } from '/src/pages/Review.tsx';
 import { docSearch } from '/src/quotes.ts';
@@ -25,7 +26,7 @@ const review = createRoute({ getParentRoute: () => kb, path: 'review',
 const doc = createRoute({ getParentRoute: () => kb, path: 'doc/$docId',
   validateSearch: docSearch, component: () => null });
 const router = createRouter({ routeTree: parent.addChildren([app.addChildren([kb.addChildren([review, doc])])]) });
-const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+const client = createQueryClient(() => undefined);
 createRoot(document.getElementById('root')).render(
   React.createElement(QueryClientProvider, { client }, React.createElement(RouterProvider, { router }), React.createElement(ToastHost)),
 );

@@ -281,6 +281,7 @@ function NewKbModal({
     );
 
   const create = useMutation({
+    meta: { errorShown: true },
     mutationFn: () =>
       api.createKb(workspaceId, {
         name: name.trim(),

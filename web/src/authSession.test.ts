@@ -14,6 +14,7 @@ import { kbStore, wsStore } from "./wsStore";
 const hooks = vi.hoisted(() => ({
   client: undefined as unknown,
   mutation: undefined as { onSuccess: (data: { user: { id: string } }) => void } | undefined,
+  mutating: undefined as Promise<unknown> | undefined,
   navigate: vi.fn(),
 }));
 vi.mock("react", async (importOriginal) => ({
@@ -25,9 +26,15 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...await importOriginal<typeof import("@tanstack/react-query")>(),
   useQueryClient: () => hooks.client,
   useQuery: () => ({ data: { enabled: true } }),
-  useMutation: (options: typeof hooks.mutation) => {
+  useMutation: (options: NonNullable<typeof hooks.mutation> & { mutationFn?: () => Promise<unknown> }) => {
     hooks.mutation = options;
-    return { error: null, isPending: false, mutate: vi.fn() };
+    return {
+      error: null,
+      isPending: false,
+      mutate: () => {
+        hooks.mutating = options.mutationFn?.().then((data) => options.onSuccess(data as { user: { id: string } }));
+      },
+    };
   },
 }));
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
@@ -58,9 +65,9 @@ function blockedStorage() {
 }
 
 /** Callback that finds the menu item by its visible text in the element tree */
-function action(tree: ReactNode, label: string): () => unknown {
+function action(tree: ReactNode, label: string): (event: { preventDefault: () => void }) => unknown {
   for (const child of Children.toArray(tree)) {
-    if (!isValidElement<{ children?: ReactNode; onSelect?: () => unknown }>(child)) continue;
+    if (!isValidElement<{ children?: ReactNode; onSelect?: (event: { preventDefault: () => void }) => unknown }>(child)) continue;
     if (Children.toArray(child.props.children).includes(label) && child.props.onSelect) return child.props.onSelect;
     try { return action(child.props.children, label); } catch { /* Next sibling */ }
   }
@@ -124,7 +131,8 @@ describe("a tab keeps a person's chat state only for that person", () => {
   it("clears all of it on sign-out", async () => {
     await seedPreviousAccount();
     vi.spyOn(api, "logout").mockResolvedValue({ ok: true });
-    await action(UserMenu({ user: { display_name: "Previous user" } as User }), S.nav.signOut)();
+    action(UserMenu({ user: { display_name: "Previous user" } as User }), S.nav.signOut)({ preventDefault: vi.fn() });
+    await hooks.mutating;
     expectTabCleared();
     expectSharedCleared();
     expect(client.getQueryCache().getAll()).toEqual([]);

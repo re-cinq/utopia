@@ -61,53 +61,56 @@ test("Members section shows a loading status and no empty text while the members
   assert.equal(await page.getByText("No per-KB roles set.").count(), 0);
 });
 
-test("Members records one DELETE for Ada when Remove is double-clicked while the removal is pending", { timeout: 45_000 }, async (t) => {
+const removeOf = (page, email) => page.getByRole("row").filter({ hasText: email }).getByRole("button", { name: "Remove", exact: true });
+const confirmRemove = (page) => page.getByRole("dialog").getByRole("button", { name: "Remove", exact: true });
+
+test("Members records one DELETE for Ada when Remove is double-clicked in the confirmation while the removal is pending", { timeout: 45_000 }, async (t) => {
   const { page, errors, deletes } = await openMembers(t, {
     membersReply: (route) => route.fulfill({ json: { members: [otherMember] } }),
     removeDelayMs: 1_500,
   });
   await page.getByText("ada@example.com").waitFor();
+  await removeOf(page, "ada@example.com").click();
   await Promise.all([
     page.waitForResponse((response) => response.request().method() === "DELETE"),
-    page.getByRole("button", { name: "Remove", exact: true }).dblclick(),
+    confirmRemove(page).dblclick(),
   ]);
   assert.equal(deletes.length, 1);
   assert.deepEqual(errors, []);
 });
 
-test("Members keeps Bob's Remove enabled and records one DELETE each for Ada and Bob when Bob is removed while Ada's removal is pending and keeps Ada's Remove disabled while both are pending", { timeout: 45_000 }, async (t) => {
+test("Members keeps the confirmation open and busy while Ada's DELETE is pending, then records one DELETE for Bob after it closes", { timeout: 45_000 }, async (t) => {
   const bob = { user_id: "u-3", email: "bob@example.com", display_name: "Bob", role: "editor" };
   const { page, errors, deletes } = await openMembers(t, {
     membersReply: (route) => route.fulfill({ json: { members: [otherMember, bob] } }),
     removeDelayMs: 1_500,
   });
   await page.getByText("bob@example.com").waitFor();
-  const removeOf = (email) => page.getByRole("row").filter({ hasText: email }).getByRole("button", { name: "Remove", exact: true });
-  const removedUser = (userId) => page.waitForResponse((response) =>
-    response.request().method() === "DELETE" && response.url().endsWith(`/members/${userId}`));
-  const responses = Promise.all([removedUser("u-2"), removedUser("u-3")]);
-  await removeOf("ada@example.com").click();
-  await removeOf("ada@example.com").and(page.locator(":disabled")).waitFor();
-  assert.equal(await removeOf("bob@example.com").isEnabled(), true);
-  await removeOf("bob@example.com").click();
-  await removeOf("bob@example.com").and(page.locator(":disabled")).waitFor();
-  assert.equal(await removeOf("ada@example.com").isDisabled(), true);
-  await responses;
-  assert.deepEqual(deletes.map((entry) => entry.pathname).sort(), [
+  await removeOf(page, "ada@example.com").click();
+  await confirmRemove(page).click();
+  await confirmRemove(page).and(page.locator('[aria-busy="true"]')).waitFor();
+  assert.equal(await confirmRemove(page).isDisabled(), true);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await removeOf(page, "bob@example.com").click();
+  await confirmRemove(page).click();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  assert.deepEqual(deletes.map((entry) => entry.pathname), [
     "/api/v1/kbs/one/members/u-2",
     "/api/v1/kbs/one/members/u-3",
   ]);
   assert.deepEqual(errors, []);
 });
 
-test("Members toast shows Cannot remove owner when the DELETE for Ada answers 400", { timeout: 45_000 }, async (t) => {
+test("Members toast shows Cannot remove owner and keeps the confirmation open when the DELETE for Ada answers 400", { timeout: 45_000 }, async (t) => {
   const { page } = await openMembers(t, {
     membersReply: (route) => route.fulfill({ json: { members: [otherMember] } }),
     refusal: { status: 400, error: "Cannot remove owner" },
   });
   await page.getByText("ada@example.com").waitFor();
-  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await removeOf(page, "ada@example.com").click();
+  await confirmRemove(page).click();
   await page.getByText("Cannot remove owner").waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 1);
 });
 
 test("Members toast shows Cannot demote owner when the PUT making Ada a viewer answers 400", { timeout: 45_000 }, async (t) => {

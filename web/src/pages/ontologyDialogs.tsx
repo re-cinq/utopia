@@ -78,7 +78,6 @@ export function ClassDialog({
   onClose,
   onSaved,
   onDeleted,
-  onError,
 }: {
   kbId: string;
   existing: EntityTypeView | null;
@@ -89,7 +88,6 @@ export function ClassDialog({
   /** Carries the new id when creation succeeds; undefined when editing succeeds */
   onSaved: (createdId?: string) => void;
   onDeleted: () => void;
-  onError: (e: unknown) => void;
 }) {
   const [key, setKey] = useState(existing?.key ?? "");
   const [label, setLabel] = useState(existing?.label ?? "");
@@ -139,7 +137,6 @@ export function ClassDialog({
       toast.success(existing ? S.toast.saved : S.toast.created);
       onSaved(existing ? undefined : (res as { id?: string })?.id);
     },
-    onError,
   });
   const remove = useMutation({
     mutationFn: () => api.deleteEntityType(kbId, existing!.id),
@@ -148,7 +145,6 @@ export function ClassDialog({
       toast.success(S.toast.deleted);
       onDeleted();
     },
-    onError,
   });
 
   return (
@@ -302,7 +298,6 @@ export function PropertyDialog({
   onClose,
   onSaved,
   onDeleted,
-  onError,
 }: {
   kbId: string;
   existing: RelationTypeView | null;
@@ -319,7 +314,6 @@ export function PropertyDialog({
   onClose: () => void;
   onSaved: (createdId?: string) => void;
   onDeleted: () => void;
-  onError: (e: unknown) => void;
 }) {
   const [key, setKey] = useState(existing?.key ?? "");
   const [label, setLabel] = useState(existing?.label ?? "");
@@ -396,7 +390,6 @@ export function PropertyDialog({
       toast.success(existing ? S.toast.saved : S.toast.created);
       onSaved(existing ? undefined : (res as { id?: string })?.id);
     },
-    onError,
   });
   const remove = useMutation({
     mutationFn: () => api.deleteRelationType(kbId, existing!.id),
@@ -405,7 +398,6 @@ export function PropertyDialog({
       toast.success(S.toast.deleted);
       onDeleted();
     },
-    onError,
   });
 
   return (
@@ -613,7 +605,6 @@ export function AttributeDialog({
   onClose,
   onSaved,
   onDeleted,
-  onError,
 }: {
   kbId: string;
   /** null = not opened from a class (the attribute page of the ontology table): the dialog itself chooses which class it hangs on */
@@ -623,7 +614,6 @@ export function AttributeDialog({
   onClose: () => void;
   onSaved: () => void;
   onDeleted: () => void;
-  onError: (e: unknown) => void;
 }) {
   const [key, setKey] = useState(existing?.key ?? "");
   const [label, setLabel] = useState(existing?.label ?? "");
@@ -664,7 +654,6 @@ export function AttributeDialog({
       toast.success(existing ? S.toast.saved : S.toast.created);
       onSaved();
     },
-    onError,
   });
   const remove = useMutation({
     mutationFn: () => api.deleteRelationType(kbId, existing!.id),
@@ -673,7 +662,6 @@ export function AttributeDialog({
       toast.success(S.toast.deleted);
       onDeleted();
     },
-    onError,
   });
 
   return (
@@ -793,7 +781,6 @@ export function ConnectDialog({
   relations,
   onClose,
   onConnected,
-  onError,
 }: {
   kbId: string;
   cls: EntityTypeView;
@@ -802,7 +789,6 @@ export function ConnectDialog({
   onClose: () => void;
   /** After connecting, carries the id of that relation: the caller jumps there, and whether the domain/range was changed is visible at a glance */
   onConnected: (relationId: string) => void;
-  onError: (e: unknown) => void;
 }) {
   const [relationId, setRelationId] = useState("");
   const [side, setSide] = useState<"domain" | "range">("domain");
@@ -838,7 +824,6 @@ export function ConnectDialog({
       toast.success(S.ontology.schemaConnected(rel?.label ?? ""));
       onConnected(relationId);
     },
-    onError,
   });
   return (
     <FormDialog

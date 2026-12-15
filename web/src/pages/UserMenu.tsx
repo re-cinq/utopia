@@ -1,4 +1,4 @@
-import { Button, Chip, MenuSelect } from "../ui";
+import { Button, Chip, MenuSelect, Spinner } from "../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -8,7 +8,7 @@ import {
 /* User menu: the avatar capsule on the right of the top bar + the dropdown panel (profile / system administration / log out).
    Shared by Shell (KB workspace) and AccountShell (account level). */
 import { useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   Languages,
@@ -68,11 +68,13 @@ export function UserMenu({ user }: { user: User }) {
     navigate({ to });
   };
 
-  const logout = async () => {
-    await api.logout();
-    clearSessionState(queryClient);
-    navigate({ to: "/login" });
-  };
+  const logout = useMutation({
+    mutationFn: api.logout,
+    onSuccess: () => {
+      clearSessionState(queryClient);
+      navigate({ to: "/login" });
+    },
+  });
 
   // Rows run to the panel edge (same vocabulary as Dropdown): the container has no inner padding, and the height is set by the row itself
 
@@ -159,8 +161,17 @@ export function UserMenu({ user }: { user: User }) {
         </div>
 
         <div className="border-t border-line py-1">
-          <DropdownMenuItem className={ITEM} variant="destructive" onSelect={logout}>
-            <LogOut size={13} />
+          <DropdownMenuItem
+            className={ITEM}
+            variant="destructive"
+            disabled={logout.isPending}
+            aria-busy={logout.isPending || undefined}
+            onSelect={(event) => {
+              event.preventDefault();
+              logout.mutate();
+            }}
+          >
+            {logout.isPending ? <Spinner size={13} /> : <LogOut size={13} />}
             {S.nav.signOut}
           </DropdownMenuItem>
         </div>

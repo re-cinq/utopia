@@ -64,10 +64,8 @@ export function SsoAdmin() {
   const unlink = useMutation({
     mutationFn: (userId: string) => api.oidcUnlink(userId),
     onSuccess: () => {
-      setConfirming(null);
       queryClient.invalidateQueries({ queryKey: ["oidc-identities"] });
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   if (status.isPending) return null;
@@ -139,8 +137,7 @@ export function SsoAdmin() {
           hint={S.settings.sso.unlinkHint}
           confirmLabel={S.settings.sso.unlink}
           cancelLabel={S.members.cancel}
-          busy={unlink.isPending}
-          onConfirm={() => unlink.mutate(confirming.userId)}
+          onConfirm={() => unlink.mutateAsync(confirming.userId)}
           onCancel={() => setConfirming(null)}
         />
       )}
@@ -156,11 +153,9 @@ export function SsoAccount() {
   const unlink = useMutation({
     mutationFn: api.oidcUnlinkMe,
     onSuccess: () => {
-      setConfirming(false);
       queryClient.invalidateQueries({ queryKey: ["oidc-me"] });
       toast.success(S.account.sso.unlinked);
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   // Returning from the identity provider carries a result (`?sso=linked` or `?sso_error=`): show the hint once, then clean the address,
@@ -212,8 +207,7 @@ export function SsoAccount() {
           hint={S.account.sso.unlinkHint}
           confirmLabel={S.account.sso.unlink}
           cancelLabel={S.account.cancel}
-          busy={unlink.isPending}
-          onConfirm={() => unlink.mutate()}
+          onConfirm={() => unlink.mutateAsync()}
           onCancel={() => setConfirming(false)}
         />
       )}

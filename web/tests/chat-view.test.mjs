@@ -16,14 +16,14 @@ const { chromium } = require(
 const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = `
 import React from 'react'; import {createRoot} from 'react-dom/client';
-import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
+import {QueryClientProvider} from '@tanstack/react-query'; import {createQueryClient} from '/src/queryClient.ts';
 import {createRouter,createRootRoute,createRoute,RouterProvider,Outlet} from '@tanstack/react-router';
 import {Chat} from '/src/pages/Chat.tsx'; import {liveAnswer} from '/src/liveAnswer.ts'; import {ToastHost} from '/src/toast.tsx';
 const parent=createRootRoute({component:Outlet});
 const routes=['/kb/$kbId/chat','/kb/$kbId/chat/$conversationId'].map(path=>createRoute({getParentRoute:()=>parent,path,component:Chat}));
 const router=createRouter({routeTree:parent.addChildren(routes)});
 window.__go=to=>router.navigate({to}); window.__live=liveAnswer;
-const client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});
+const client=createQueryClient(()=>undefined);
 const tree=React.createElement(QueryClientProvider,{client},React.createElement(RouterProvider,{router}),React.createElement(ToastHost));
 createRoot(document.getElementById('root')).render(location.search.includes('strict')?React.createElement(React.StrictMode,null,tree):tree);
 `;

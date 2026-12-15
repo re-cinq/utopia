@@ -64,7 +64,7 @@ function MemberDialog({
   canSetAdmin: boolean;
   isSelf: boolean;
   busy: boolean;
-  onSave: (changes: ReturnType<typeof memberChanges>) => void;
+  onSave: (changes: ReturnType<typeof memberChanges>) => Promise<unknown>;
   onDeactivate: () => void;
   onRemove: () => void;
   onClose: () => void;
@@ -157,20 +157,20 @@ export function Members({ workspaceId }: { workspaceId: string }) {
   const setRole_ = useMutation({
     mutationFn: ({ userId, role }: { userId: string; role: string }) =>
       api.setMemberRole(workspaceId, userId, role),
-    meta: { invalidates: ["session"] },
+    meta: { invalidates: ["session"], errorShown: true },
     onSuccess: refresh,
     onError,
   });
   const setSystemAdmin = useMutation({
     mutationFn: ({ userId, isAdmin }: { userId: string; isAdmin: boolean }) =>
       api.adminSetSystemAdmin(userId, isAdmin),
-    meta: { invalidates: ["session"] },
+    meta: { invalidates: ["session"], errorShown: true },
     onSuccess: refresh,
     onError,
   });
   const remove = useMutation({
     mutationFn: (userId: string) => api.removeMember(workspaceId, userId),
-    meta: { invalidates: ["session"] },
+    meta: { invalidates: ["session"], errorShown: true },
     onSuccess: refresh,
     onError,
   });
@@ -182,7 +182,7 @@ export function Members({ workspaceId }: { workspaceId: string }) {
   );
   const deactivate = useMutation({
     mutationFn: (userId: string) => api.adminDeactivateUser(userId),
-    meta: { invalidates: ["session"] },
+    meta: { invalidates: ["session"], errorShown: true },
     onSuccess: () => {
       refresh();
       queryClient.invalidateQueries({ queryKey: ["deactivatedUsers"] });
@@ -191,7 +191,7 @@ export function Members({ workspaceId }: { workspaceId: string }) {
   });
   const revive = useMutation({
     mutationFn: (userId: string) => api.adminReactivateUser(userId),
-    meta: { invalidates: ["session"] },
+    meta: { invalidates: ["session"], errorShown: true },
     onSuccess: () => {
       refresh();
       queryClient.invalidateQueries({ queryKey: ["deactivatedUsers"] });
@@ -377,11 +377,11 @@ export function Members({ workspaceId }: { workspaceId: string }) {
               {S.members.cancel}
             </Button>
             <Button variant="primary" size="sm"
-              disabled={!addUserId || setRole_.isPending}
-              onClick={() => {
-                setRole_.mutate({ userId: addUserId, role: addRole });
-                setAdding(false);
-              }}
+              disabled={!addUserId}
+              busy={setRole_.isPending}
+              onClick={() =>
+                setRole_.mutate({ userId: addUserId, role: addRole }, { onSuccess: () => setAdding(false) })
+              }
             >
               {S.members.add}
             </Button>
@@ -431,20 +431,18 @@ export function Members({ workspaceId }: { workspaceId: string }) {
           canSetAdmin={!!me.data?.is_admin}
           isSelf={me.data?.id === editing.user_id}
           busy={setRole_.isPending || setSystemAdmin.isPending || remove.isPending}
-          onSave={({ role, is_admin }) => {
-            if (role !== undefined) setRole_.mutate({ userId: editing.user_id, role });
-            if (is_admin !== undefined)
-              setSystemAdmin.mutate({ userId: editing.user_id, isAdmin: is_admin });
-            setEditing(null);
-          }}
+          onSave={({ role, is_admin }) =>
+            Promise.all([
+              role !== undefined && setRole_.mutateAsync({ userId: editing.user_id, role }),
+              is_admin !== undefined &&
+                setSystemAdmin.mutateAsync({ userId: editing.user_id, isAdmin: is_admin }),
+            ])
+          }
           onDeactivate={() => {
             setDeactivating({ id: editing.user_id, name: editing.display_name });
             setEditing(null);
           }}
-          onRemove={() => {
-            remove.mutate(editing.user_id);
-            setEditing(null);
-          }}
+          onRemove={() => remove.mutate(editing.user_id, { onSuccess: () => setEditing(null) })}
           onClose={() => setEditing(null)}
         />
       )}
@@ -456,10 +454,7 @@ export function Members({ workspaceId }: { workspaceId: string }) {
           confirmLabel={S.members.deactivate}
           cancelLabel={S.members.cancel}
           busy={deactivate.isPending}
-          onConfirm={() => {
-            deactivate.mutate(deactivating.id);
-            setDeactivating(null);
-          }}
+          onConfirm={() => deactivate.mutateAsync(deactivating.id)}
           onCancel={() => setDeactivating(null)}
         />
       )}
@@ -486,7 +481,7 @@ function CreateUserDialog({
   const create = useMutation({
     mutationFn: () =>
       api.adminCreateUser({ email: email.trim(), display_name: name.trim(), password, role }),
-    meta: { invalidates: ["session"] },
+    meta: { invalidates: ["session"], errorShown: true },
     onSuccess: () => {
       setEmail("");
       setName("");
@@ -511,7 +506,8 @@ function CreateUserDialog({
             {S.members.cancel}
           </Button>
           <Button variant="primary" size="sm"
-            disabled={!valid || create.isPending}
+            disabled={!valid}
+            busy={create.isPending}
             onClick={() => create.mutate()}
           >
             {S.settings.createUserBtn}

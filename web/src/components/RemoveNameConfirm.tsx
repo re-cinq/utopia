@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { S } from "../i18n";
-import { LinkButton } from "../ui";
+import { LinkButton, useAwaitedAction } from "../ui";
 
 export function RemoveNameConfirm({
   armed,
@@ -21,8 +21,9 @@ export function RemoveNameConfirm({
   extra?: ReactNode;
   onArm: () => void;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<unknown>;
 }) {
+  const confirming = useAwaitedAction(onCancel);
   if (!armed) {
     return (
       <LinkButton
@@ -39,7 +40,7 @@ export function RemoveNameConfirm({
     <span className={armedClassName}>
       <span className="text-ink-2">{S.graph.removeNameAsk}</span>
       <LinkButton onClick={onCancel}>{S.graph.removeNameCancel}</LinkButton>
-      <LinkButton className="text-danger" disabled={pending} onClick={onConfirm}>
+      <LinkButton className="text-danger" busy={pending || confirming.pending} onClick={() => confirming.run(onConfirm)}>
         {S.graph.removeNameGo}
       </LinkButton>
       {extra}

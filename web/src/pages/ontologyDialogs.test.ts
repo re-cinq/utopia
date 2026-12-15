@@ -24,7 +24,7 @@ describe("PropertyDialog", () => {
       children: createElement(PropertyDialog, {
         kbId: "kb", existing: relation, allTypes: [], allRelations: [relation],
         allAttributes: [def("reason", "attribute", "Reason")], initialDomain: null,
-        onClose: vi.fn(), onSaved: vi.fn(), onDeleted: vi.fn(), onError: vi.fn(),
+        onClose: vi.fn(), onSaved: vi.fn(), onDeleted: vi.fn(),
       }),
     }));
     expect(html).toContain("Reason");

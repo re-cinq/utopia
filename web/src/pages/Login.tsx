@@ -44,6 +44,7 @@ export function Login() {
   const ssoError = new URLSearchParams(window.location.search).get("sso_error");
 
   const mutation = useMutation({
+    meta: { errorShown: true },
     mutationFn: async () => {
       if (mode === "login") return api.login(email, password);
       return api.register(email, password, displayName);

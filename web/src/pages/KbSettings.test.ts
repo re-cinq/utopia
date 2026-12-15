@@ -53,17 +53,18 @@ vi.mock("@tanstack/react-query", () => ({
   },
   useMutation: (options: {
     mutationFn: (patch: Record<string, unknown>) => Promise<unknown>;
-    onSuccess: (result: unknown) => void;
+    onSuccess?: (result: unknown) => void;
     meta?: { invalidates?: readonly string[] };
   }) => {
-    if (options.meta) hooks.invalidates = options.meta.invalidates;
+    if (options.meta?.invalidates) hooks.invalidates = options.meta.invalidates;
     const [status, setStatus] = useState({ isPending: false, isSuccess: false });
     return {
       ...status,
+      error: null,
       mutate: (patch: Record<string, unknown>) => {
         setStatus({ isPending: true, isSuccess: false });
         hooks.saving = options.mutationFn(patch).then((result) => {
-          options.onSuccess(result);
+          options.onSuccess?.(result);
           setStatus({ isPending: false, isSuccess: true });
         });
       },

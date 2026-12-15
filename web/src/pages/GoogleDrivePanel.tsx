@@ -99,7 +99,6 @@ export function GoogleDrivePanel({ kbId, source }: { kbId: string; source: Sourc
         throw e;
       }
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   const disconnect = useMutation({
@@ -111,7 +110,6 @@ export function GoogleDrivePanel({ kbId, source }: { kbId: string; source: Sourc
       toast.success(G.disconnected);
       await queryClient.invalidateQueries({ queryKey: ["sources", kbId] });
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   const save = useMutation({
@@ -120,7 +118,6 @@ export function GoogleDrivePanel({ kbId, source }: { kbId: string; source: Sourc
       toast.success(G.saved);
       await queryClient.invalidateQueries({ queryKey: ["sources", kbId] });
     },
-    onError: (e) => toast.error((e as Error).message),
   });
 
   const isSelected = (id: string) => selected.some((f) => f.id === id);

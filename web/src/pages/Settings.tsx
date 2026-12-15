@@ -6,10 +6,12 @@ import { api, type DataSourceView } from "../api";
 import { LANG_NAMES, S } from "../i18n";
 import { useKb } from "../kb";
 import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import {
   Button,
   Checkbox,
   Chip,
+  DangerConfirm,
   Dialog,
   Dropdown,
   Field,
@@ -153,7 +155,6 @@ function SourceGrants({ sourceId }: { sourceId: string }) {
       setNotice(null);
       invalidate();
     },
-    onError: (e: unknown) => toast.error((e as Error).message),
   });
   const revoke = useMutation({
     mutationFn: (wsId: string) => api.revokeDataSource(sourceId, wsId),
@@ -164,7 +165,6 @@ function SourceGrants({ sourceId }: { sourceId: string }) {
       setNotice(S.settings.datasources.grantRevoked(r.unmounted));
       invalidate();
     },
-    onError: (e: unknown) => toast.error((e as Error).message),
   });
 
   const granted = grants.data?.workspaces ?? [];
@@ -236,6 +236,7 @@ export function DeploymentAdmin() {
     modelDefault ?? dep.data?.default_model_concurrency ?? 10;
   const [perModel, setPerModel] = useState<Record<string, number>>({});
   const save = useMutation({
+    meta: { errorShown: true },
     mutationFn: (v: {
       open: boolean;
       workers?: number;
@@ -609,9 +610,11 @@ function NewDataSourceDialog({
 
   // The trial connection saves nothing, so after switching engine or editing fields the previous result no longer counts
   const probe = useMutation({
+    meta: { errorShown: true },
     mutationFn: () => api.adminTestConnString(conn),
   });
   const create = useMutation({
+    meta: { errorShown: true },
     mutationFn: () => api.adminCreateDataSource({ name: name.trim(), conn_string: conn }),
     onSuccess: () => {
       setName("");
@@ -755,14 +758,19 @@ function DataSourcesAdmin() {
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: ["dataSources"] });
 
+  const [removing, setRemoving] = useState<DataSourceView | null>(null);
   const remove = useMutation({
+    mutationKey: ["data-source-remove"],
     mutationFn: (id: string) => api.adminDeleteDataSource(id),
     onSettled: invalidate,
   });
   const test = useMutation({
+    mutationKey: ["data-source-test"],
     mutationFn: (id: string) => api.adminTestDataSource(id),
     onSettled: invalidate,
   });
+  const testingIds = usePendingIds(["data-source-test"]);
+  const removingIds = usePendingIds(["data-source-remove"]);
 
   const rows = list.data?.data_sources ?? [];
 
@@ -831,7 +839,7 @@ function DataSourcesAdmin() {
                   </Td>
                   <Td className="whitespace-nowrap text-right">
                     <LinkButton
-                      disabled={test.isPending}
+                      busy={testingIds.has(d.id)}
                       onClick={() => test.mutate(d.id)}
                     >
                       {S.settings.datasources.test}
@@ -839,8 +847,8 @@ function DataSourcesAdmin() {
                     <LinkButton
                       tone="danger"
                       className="ml-3"
-                      disabled={remove.isPending}
-                      onClick={() => remove.mutate(d.id)}
+                      busy={removingIds.has(d.id)}
+                      onClick={() => setRemoving(d)}
                     >
                       {S.settings.datasources.remove}
                     </LinkButton>
@@ -852,6 +860,16 @@ function DataSourcesAdmin() {
         </div>
       )}
 
+      {removing && (
+        <DangerConfirm
+          title={S.settings.datasources.removeTitle(removing.name)}
+          hint={S.settings.datasources.removeHint}
+          confirmLabel={S.settings.datasources.remove}
+          cancelLabel={S.members.cancel}
+          onConfirm={() => remove.mutateAsync(removing.id)}
+          onCancel={() => setRemoving(null)}
+        />
+      )}
       <NewDataSourceDialog
         open={creating}
         onOpenChange={setCreating}
@@ -982,6 +1000,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
     save: (workspaceId: string, body: Body) => Promise<Result>,
   ) => {
     const mutation = useMutation({
+      meta: { errorShown: true },
       mutationFn: ({ body }: { body: Body; draft: ModelDraft | undefined }) => save(workspaceId, body),
       onSuccess: async (_, { draft }) => {
         savedDraft.current = { card, draft };

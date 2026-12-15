@@ -7,6 +7,20 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { Button, IconButton, Input, cn } from "./index";
 
+export function useAwaitedAction(close: () => void) {
+  const [pending, setPending] = useState(false);
+  const run = (action: () => void | Promise<unknown>) => {
+    const outcome = action();
+    if (!outcome) return;
+    setPending(true);
+    outcome.then(
+      () => close(),
+      () => setPending(false),
+    );
+  };
+  return { pending, run };
+}
+
 export function Dialog({
   open,
   onOpenChange,
@@ -97,13 +111,14 @@ export function DangerConfirm({
   busy?: boolean;
   /** Failure of the confirmed operation, shown where the user is looking */
   error?: string | null;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<unknown>;
   onCancel: () => void;
   /** Supplementary control under the unlock box (the reason box in the merge dialog); absent by default */
   children?: ReactNode;
 }) {
   const [text, setText] = useState("");
   const unlocked = !requireText || text === requireText;
+  const confirming = useAwaitedAction(onCancel);
   return (
     <Dialog
       open
@@ -122,8 +137,9 @@ export function DangerConfirm({
           <Button
             variant="danger"
             size="sm"
-            disabled={!unlocked || busy}
-            onClick={onConfirm}
+            disabled={!unlocked || busy || confirming.pending}
+            busy={busy || confirming.pending}
+            onClick={() => confirming.run(onConfirm)}
           >
             {confirmLabel}
           </Button>
@@ -184,7 +200,7 @@ export function FormDialog({
   /** Save cannot be clicked until everything is filled in */
   canSave?: boolean;
   busy?: boolean;
-  onSave: () => void;
+  onSave: () => void | Promise<unknown>;
   onCancel: () => void;
   /** Destructive actions at the bottom left; absent by default. **One or several can be given**:
    *  a member can both be deactivated and be removed; the two have different scopes of effect, so they should not be squeezed into one button,
@@ -192,6 +208,8 @@ export function FormDialog({
   danger?: DangerAction | DangerAction[];
   children: ReactNode;
 }) {
+  const saving = useAwaitedAction(onCancel);
+  const isBusy = busy || saving.pending;
   return (
     <Dialog
       open
@@ -211,7 +229,7 @@ export function FormDialog({
                   key={d.label}
                   variant="secondary"
                   size="sm"
-                  disabled={d.disabled || busy}
+                  disabled={d.disabled || isBusy}
                   title={d.title}
                   onClick={d.onClick}
                 >
@@ -226,9 +244,9 @@ export function FormDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={!canSave}
-            busy={busy}
-            onClick={onSave}
+            disabled={!canSave || saving.pending}
+            busy={isBusy}
+            onClick={() => saving.run(onSave)}
           >
             {saveLabel}
           </Button>
@@ -238,7 +256,7 @@ export function FormDialog({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (canSave && !busy) onSave();
+          if (canSave && !isBusy) saving.run(onSave);
         }}
       >
         {children}

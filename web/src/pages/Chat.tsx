@@ -42,7 +42,6 @@ import { followsBottom } from "../chatScroll";
 import { copyAndSay } from "../clipboard";
 import { chatMarkdown, SourceList, SourcesProvider } from "./chatCitations";
 import { CopyButton } from "./chatCopy";
-import { toast } from "../toast";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -265,7 +264,6 @@ export function Chat() {
       setRenamingId(null);
       queryClient.invalidateQueries({ queryKey: ["conversations", kb?.id] });
     },
-    onError: (e: Error) => toast.error(e.message),
   });
 
   // Jump straight to the bottom (instant): smooth scrolling would crawl along behind the streaming appends. **Only scroll when the person is at the bottom:**
@@ -440,23 +438,19 @@ export function Chat() {
     inputRef.current?.focus();
   };
 
-  const removeConversation = async (id: string) => {
-    const owner = viewRequest.current;
-    try {
-      await conversationsApi.remove(kb!.id, id);
-    } catch (e) {
-      // The confirm dialog has already closed: a delete that fails silently leaves this row quietly in the list.
-      toast.error(e instanceof Error ? e.message : String(e));
-      return;
-    }
-    // The marker follows the session; otherwise this id would stay in the browser's table forever.
-    convMarks.forget(id);
-    if (sessionStorage.getItem(lastKey(kb!.id)) === id) {
-      sessionStorage.removeItem(lastKey(kb!.id));
-    }
-    invalidateList();
-    if (ownsView(owner) && id === activeIdRef.current) newChat();
-  };
+  const removeConversation = useMutation({
+    mutationFn: (id: string) => conversationsApi.remove(kb!.id, id),
+    onMutate: () => viewRequest.current,
+    onSuccess: (_result, id, owner) => {
+      // The marker follows the session; otherwise this id would stay in the browser's table forever.
+      convMarks.forget(id);
+      if (sessionStorage.getItem(lastKey(kb!.id)) === id) {
+        sessionStorage.removeItem(lastKey(kb!.id));
+      }
+      invalidateList();
+      if (ownsView(owner) && id === activeIdRef.current) newChat();
+    },
+  });
 
   const send = () => {
     const q = input.trim();
@@ -715,9 +709,10 @@ export function Chat() {
                   autoFocus
                   value={renameDraft}
                   onChange={(e) => setRenameDraft(e.target.value)}
-                  onBlur={() => setRenamingId(null)}
+                  disabled={rename.isPending}
+                  onBlur={() => !rename.isPending && setRenamingId(null)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && renameDraft.trim())
+                    if (e.key === "Enter" && renameDraft.trim() && !rename.isPending)
                       rename.mutate({ id: c.id, title: renameDraft });
                     if (e.key === "Escape") setRenamingId(null);
                   }}
@@ -892,10 +887,7 @@ export function Chat() {
           hint={S.ask.deleteHint(pendingDelete.title || S.ask.untitled)}
           confirmLabel={S.ask.deleteBtn}
           cancelLabel={S.ask.cancel}
-          onConfirm={() => {
-            removeConversation(pendingDelete.id);
-            setPendingDelete(null);
-          }}
+          onConfirm={() => removeConversation.mutateAsync(pendingDelete.id)}
           onCancel={() => setPendingDelete(null)}
         />
       )}

@@ -137,6 +137,8 @@ for (const { queue, name = queue, item, buttons, path, railLabel } of tiers) {
     await page.waitForTimeout(200);
     const disabled = await Promise.all([action, ...siblings].map((name) => alice.getByRole("button", { name, exact: true }).isDisabled()));
     assert.deepEqual(disabled, buttons.map(() => true));
+    const spinners = await Promise.all([action, ...siblings].map((name) => alice.getByRole("button", { name, exact: true }).locator("svg.animate-spin").count()));
+    assert.deepEqual(spinners, buttons.map((_, index) => (index === 0 ? 1 : 0)));
     await responses;
     assert.deepEqual(actions.sort(), [path(idOf(first)), path(idOf(second))].sort());
     assert.deepEqual(errors, []);
