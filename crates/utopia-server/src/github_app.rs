@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Mutex;
+use utopia_store::github_installations::Installation;
 
 pub struct GithubApp {
     pub host: String,
@@ -139,9 +140,23 @@ impl fmt::Debug for ConfiguredApp {
 /// GitHub's own description of an installation of an App.
 #[derive(Deserialize)]
 pub struct GithubInstallation {
+    pub id: i64,
     pub account: GithubAccount,
     pub repository_selection: String,
     pub suspended_at: Option<String>,
+}
+
+impl GithubInstallation {
+    pub fn into_installation(self, host: &str) -> Installation {
+        Installation {
+            host: host.to_string(),
+            installation_id: self.id,
+            account_login: self.account.login,
+            account_type: self.account.kind,
+            repository_selection: self.repository_selection,
+            suspended: self.suspended_at.is_some(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -157,8 +172,25 @@ pub enum AppCallError {
     Other(String),
 }
 
-impl<E: std::fmt::Display> From<E> for AppCallError {
-    fn from(error: E) -> Self {
+impl fmt::Display for AppCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("github answered 404 Not Found"),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for AppCallError {}
+
+impl From<reqwest::Error> for AppCallError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+impl From<anyhow::Error> for AppCallError {
+    fn from(error: anyhow::Error) -> Self {
         Self::Other(error.to_string())
     }
 }
@@ -200,6 +232,20 @@ impl TryFrom<GrantResponse> for Grant {
             .timestamp();
         Ok(Self { token, expires_at })
     }
+}
+
+fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let link = headers.get(reqwest::header::LINK)?.to_str().ok()?;
+    link.split(',').find_map(|part| {
+        let (target, relation) = part.split_once(';')?;
+        relation.contains("rel=\"next\"").then(|| {
+            target
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string()
+        })
+    })
 }
 
 pub fn split_repo(repo: &str) -> anyhow::Result<(&str, &str)> {
@@ -257,12 +303,26 @@ impl ConfiguredApp {
         installation_id: i64,
         now: i64,
     ) -> Result<GithubInstallation, AppCallError> {
+        let url = format!("{}/app/installations/{installation_id}", self.api.base);
+        Ok(self.get_as_app(&url, now).await?.json().await?)
+    }
+
+    /// Every installation of the App, or an error: never a partial list.
+    pub async fn installations(&self, now: i64) -> Result<Vec<GithubInstallation>, AppCallError> {
+        let mut found = Vec::new();
+        let mut next = Some(format!("{}/app/installations?per_page=100", self.api.base));
+        while let Some(url) = next {
+            let resp = self.get_as_app(&url, now).await?;
+            next = next_page(resp.headers());
+            found.extend(resp.json::<Vec<GithubInstallation>>().await?);
+        }
+        Ok(found)
+    }
+
+    async fn get_as_app(&self, url: &str, now: i64) -> Result<reqwest::Response, AppCallError> {
         let http = crate::ingest_sources::github_client(&self.api).await?;
         let resp = http
-            .get(format!(
-                "{}/app/installations/{installation_id}",
-                self.api.base
-            ))
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .bearer_auth(app_jwt(&self.app, now)?)
             .send()
@@ -278,7 +338,7 @@ impl ConfiguredApp {
                 "github answered {status}: {reason}"
             )));
         }
-        Ok(resp.json().await?)
+        Ok(resp)
     }
 
     async fn request_grant(

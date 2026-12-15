@@ -108,14 +108,7 @@ pub(super) async fn finish(
             ),
             AppCallError::Other(reason) => ("github", reason),
         })?;
-    let installation = Installation {
-        host: app.app.host.clone(),
-        installation_id,
-        account_login: found.account.login,
-        account_type: found.account.kind,
-        repository_selection: found.repository_selection,
-        suspended: found.suspended_at.is_some(),
-    };
+    let installation = found.into_installation(&app.app.host);
     github_installations::upsert(&state.pool, &installation, Some(user.id))
         .await
         .map_err(|e| ("store", e.to_string()))?;

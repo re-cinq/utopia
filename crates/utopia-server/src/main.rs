@@ -14,6 +14,7 @@ mod error;
 mod extraction;
 mod extraction_open;
 mod github_app;
+mod github_app_reconcile;
 mod github_issues;
 mod github_repo;
 mod gitlab_issues;
@@ -250,6 +251,10 @@ async fn main() -> anyhow::Result<()> {
     state.github_apps = std::sync::Arc::new(github_app::apps_from_file(
         std::env::var("UTOPIA_GITHUB_APPS_FILE").ok().as_deref(),
     )?);
+    tokio::spawn(github_app_reconcile::at_boot(
+        pool.clone(),
+        state.github_apps.clone(),
+    ));
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
