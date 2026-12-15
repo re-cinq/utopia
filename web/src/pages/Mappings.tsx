@@ -14,11 +14,12 @@ import { useNavigate } from "@tanstack/react-router";
 import { api, type ConceptMapping } from "../api";
 import { S } from "../i18n";
 import { useKb } from "../kb";
-import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import {
   Button,
   Checkbox,
   Chip,
+  DangerConfirm,
   Dropdown,
   EmptyState,
   ErrorText,
@@ -113,7 +114,6 @@ export function Mappings() {
     mutationFn: ({ ids, status }: { ids: string[]; status: MappingDecision }) =>
       decideMappings(ids, (id) => api.decideMapping(kb!.id, id, status)),
     onSuccess: () => setPicked(new Set()),
-    onError: (e: unknown) => toast.error((e as Error).message),
     onSettled: () => invalidateDomains(queryClient, ["review"], kb!.id),
   });
 
@@ -358,7 +358,6 @@ function MappingRow({
       api.decideMapping(kbId, m.id, s),
     meta: { invalidates: ["review"] },
     onMutate: () => onDecisionPending(true),
-    onError: (e: unknown) => toast.error((e as Error).message),
     onSettled: () => onDecisionPending(false),
   });
 
@@ -486,7 +485,6 @@ function EditForm({
       }),
     meta: { invalidates: ["review"] },
     onSuccess: onDone,
-    onError: (e: unknown) => toast.error((e as Error).message),
   });
 
   const nothing = !table.trim() && !expr.trim() && !sql.trim();
@@ -633,25 +631,27 @@ function DataSources({
       setWarning(r.schema_error ? S.mapping.schemaFailed : null);
       if (!r.schema_error) setNotice(S.mapping.schemaSynced(r.schema_tables));
     },
-    onError: (e: unknown) => toast.error((e as Error).message),
   });
+  const [unmounting, setUnmounting] = useState<{ id: string; name: string } | null>(null);
   const unmount = useMutation({
+    mutationKey: ["data-source-unmount", kbId],
     mutationFn: (dsId: string) => api.unmountDataSource(kbId, dsId),
     meta: { invalidates: ["source"] },
   });
   const sync = useMutation({
+    mutationKey: ["data-source-sync", kbId],
     mutationFn: (dsId: string) => api.syncDataSourceSchema(kbId, dsId),
     meta: { invalidates: ["source"] },
     onSuccess: (r) => setNotice(S.mapping.schemaSynced(r.schema_tables)),
-    onError: (e: unknown) => toast.error((e as Error).message),
   });
   const explore = useMutation({
     mutationFn: () => api.exploreMappings(kbId),
     meta: { invalidates: ["review"] },
     onSuccess: () => setNotice(S.mapping.exploreQueued),
-    onError: (e: unknown) => toast.error((e as Error).message),
   });
 
+  const unmountingIds = usePendingIds(["data-source-unmount", kbId]);
+  const syncingIds = usePendingIds(["data-source-sync", kbId]);
   const mountedIds = new Set(
     (mounted.data?.data_sources ?? []).map((d) => d.id),
   );
@@ -674,7 +674,7 @@ function DataSources({
               </div>
             </div>
             <Button variant="secondary" size="sm" className="shrink-0"
-              disabled={sync.isPending}
+              busy={syncingIds.has(d.id)}
               onClick={() => sync.mutate(d.id)}
             >
               {S.mapping.syncSchema}
@@ -683,8 +683,8 @@ function DataSources({
               variant="ghost"
               size="sm"
               className="shrink-0 text-danger"
-              disabled={unmount.isPending}
-              onClick={() => unmount.mutate(d.id)}
+              busy={unmountingIds.has(d.id)}
+              onClick={() => setUnmounting(d)}
             >
               {S.mapping.unmount}
             </Button>
@@ -711,7 +711,8 @@ function DataSources({
             placeholder={S.mapping.mount + "…"}
           />
           <Button variant="primary" size="sm" className="shrink-0"
-            disabled={!picked || mount.isPending}
+            disabled={!picked}
+            busy={mount.isPending}
             onClick={() => mount.mutate(picked)}
           >
             {S.mapping.mount}
@@ -747,12 +748,22 @@ function DataSources({
             {S.mapping.exploreHint}
           </p>
           <Button variant="secondary" size="sm" className="shrink-0"
-            disabled={explore.isPending}
+            busy={explore.isPending}
             onClick={() => explore.mutate()}
           >
             {S.mapping.explore}
           </Button>
         </div>
+      )}
+      {unmounting && (
+        <DangerConfirm
+          title={S.mapping.unmountTitle(unmounting.name)}
+          hint={S.mapping.unmountHint}
+          confirmLabel={S.mapping.unmount}
+          cancelLabel={S.mapping.cancel}
+          onConfirm={() => unmount.mutateAsync(unmounting.id)}
+          onCancel={() => setUnmounting(null)}
+        />
       )}
       {notice && <p className="text-small text-ok">{notice}</p>}
       {warning && <p className="text-small text-warn">{warning}</p>}

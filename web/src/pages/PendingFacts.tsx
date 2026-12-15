@@ -8,7 +8,7 @@ import { fmtObjectValue } from "../objectValue";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, type PendingFactItem } from "../api";
 import { S } from "../i18n";
-import { toast } from "../toast";
+import { usePendingIds, usePressedAction } from "../usePendingIds";
 import { useKbId } from "../kb";
 import { SourceQuote } from "./SourceQuote";
 
@@ -42,12 +42,14 @@ export function useCanDecide(kbId: string | undefined): boolean {
 export function PendingFactRow({
   fact,
   busy,
+  pressed,
   canDecide,
   onConfirm,
   onReject,
 }: {
   fact: PendingFactItem;
   busy: boolean;
+  pressed?: "confirm" | "reject";
   canDecide: boolean;
   onConfirm: () => void;
   onReject: () => void;
@@ -118,12 +120,14 @@ export function PendingFactRow({
           <>
             <Button variant="secondary" size="sm"
               disabled={busy}
+              busy={pressed === "confirm"}
               onClick={onConfirm}
             >
               {S.review.confirm}
             </Button>
             <Button variant="danger" size="sm"
               disabled={busy}
+              busy={pressed === "reject"}
               onClick={onReject}
             >
               {S.review.reject}
@@ -155,11 +159,16 @@ export function NodCard({ kbId, chunkId }: { kbId: string; chunkId: string }) {
     queryFn: () => api.pendingForChunk(kbId, chunkId),
   });
   const decide = useMutation({
+    mutationKey: ["pending-decide", kbId],
     mutationFn: ({ id, action }: { id: string; action: "confirm" | "reject" }) =>
       api.decidePending(kbId, id, action),
     meta: { invalidates: ["pending", "graph"] },
-    onError: (e: Error) => toast.error(e.message),
   });
+  const decidingIds = usePendingIds(["pending-decide", kbId]);
+  const pressedAction = usePressedAction<{ id: string; action: "confirm" | "reject" }, "confirm" | "reject">(
+    ["pending-decide", kbId],
+    (variables) => variables,
+  );
   const items = q.data?.items ?? [];
   if (items.length === 0) return null;
   return (
@@ -169,7 +178,8 @@ export function NodCard({ kbId, chunkId }: { kbId: string; chunkId: string }) {
         <PendingFactRow
           key={f.id}
           fact={f}
-          busy={decide.isPending && decide.variables?.id === f.id}
+          busy={decidingIds.has(f.id)}
+          pressed={pressedAction(f.id)}
           canDecide={canDecide}
           onConfirm={() => decide.mutate({ id: f.id, action: "confirm" })}
           onReject={() => decide.mutate({ id: f.id, action: "reject" })}

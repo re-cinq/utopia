@@ -129,6 +129,7 @@ import {
 } from "@/components/ui/popover";
 import { useKb, useKbId } from "../kb";
 import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import { fetchMe } from "../authSession";
 
 const EDGE_CURVATURE_STEP = 0.18;
@@ -2335,7 +2336,6 @@ function DerivedPanel({ kbId, count }: { kbId: string; count: number }) {
   const run = useMutation({
     mutationFn: () => api.runInference(kbId),
     meta: { invalidates: ["graph"] },
-    onError: (e: Error) => toast.error(e.message),
   });
 
   const on = kb.data?.materialize_inferences ?? false;
@@ -3275,11 +3275,12 @@ function NameSection({
      voids that `known_as` edge, **and there is no place on the interface to add the name back**; a wrong click can only be fixed by re-extracting the document */
   const [armed, setArmed] = useState<string | null>(null);
   const remove = useMutation({
+    mutationKey: ["graph-name-remove", kbId],
     mutationFn: (factId: string) => api.rejectFact(kbId, factId),
     meta: { invalidates: ["graph"] },
     onSuccess: () => toast.success(S.graph.nameRemoved),
-    onError: (err: Error) => toast.error(err.message),
   });
+  const removingIds = usePendingIds(["graph-name-remove", kbId], (factId: string) => factId);
   return (
     <div className="mb-2">
       <Row
@@ -3317,15 +3318,12 @@ function NameSection({
                     {!n.canonical && (
                       <RemoveNameConfirm
                         armed={armed === n.fact_id}
-                        pending={remove.isPending}
+                        pending={removingIds.has(n.fact_id)}
                         armedClassName="ml-auto flex items-center gap-2 text-fine"
                         idleClassName={cn(REVEAL, "ml-auto text-fine")}
                         onArm={() => setArmed(n.fact_id)}
                         onCancel={() => setArmed(null)}
-                        onConfirm={() => {
-                          setArmed(null);
-                          remove.mutate(n.fact_id);
-                        }}
+                        onConfirm={() => remove.mutate(n.fact_id, { onSuccess: () => setArmed(null) })}
                       />
                     )}
                   </span>

@@ -1373,6 +1373,9 @@ export const en = {
       testFail: "Failed",
       neverTested: "Untested",
       remove: "Remove",
+      removeTitle: (name: string) => `Remove ${name}?`,
+      removeHint:
+        "The connection is removed and Chat can no longer query it. This cannot be undone.",
       empty: "No data sources registered yet. Register one below.",
       grants: "Available to",
       grantsHint:
@@ -1970,6 +1973,8 @@ export const en = {
       "No questions yet. Without them the agent judges proposals only by the phrases documents use.",
     retireQuestion: "Retire",
     deleteQuestion: "Delete",
+    deleteQuestionTitle: "Delete this question?",
+    deleteQuestionHint: "The question is removed from the list and no longer used to judge proposals. This cannot be undone.",
     questionAdded: "Question added",
     questionRetired: "Question retired",
     askQuestions: "Ask the agent for questions",
@@ -2099,6 +2104,9 @@ export const en = {
       "Read-only databases mounted here. Mounting ingests the schema so Ask knows which tables exist before writing SQL.",
     mount: "Mount",
     unmount: "Unmount",
+    unmountTitle: (name: string) => `Unmount ${name}?`,
+    unmountHint:
+      "This knowledge base stops using the data source. The source itself stays registered and can be mounted again.",
     syncSchema: "Refresh schema",
     schemaSynced: (n: number) => `Schema ingested (${n} tables)`,
     // Mounted, schema did not. **Do not call this a failed mount** — the source is mounted
@@ -2647,6 +2655,8 @@ export const en = {
     addMemberTitle: "Add member",
     roles: { viewer: "Viewer", editor: "Editor", admin: "Admin" },
     remove: "Remove",
+    removeMemberTitle: (name: string) => `Remove ${name}?`,
+    removeMemberHint: "They lose the role they were given in this knowledge base.",
     noMembers: "No per-KB roles set.",
     noWriters: "Nobody has been given write access yet.",
     save: "Save",

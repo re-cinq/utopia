@@ -25,6 +25,7 @@ import { useKb, useKbId } from "../kb";
 import { toast } from "../toast";
 import { copyAndSay } from "../clipboard";
 import { pushEndpoint } from "../pushEndpoint";
+import { usePendingIds } from "../usePendingIds";
 import { githubRepoConfig, globList } from "./githubRepoConfig";
 import { SourceDecayFields } from "./SourceDecayFields";
 import { decayChange, decayFormValue, decayIssue } from "./sourceDecay";
@@ -404,7 +405,6 @@ export function Library() {
       ),
     meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: (r) => toast.success(S.library.retryQueued(r.queued)),
-    onError: (e: Error) => toast.error(e.message),
   });
 
   const upload = useMutation({
@@ -415,16 +415,16 @@ export function Library() {
       );
       return api.upload(kb!.id, Array.from(files), folder?.id);
     },
-    meta: { invalidates: LIBRARY_DOMAINS },
+    meta: { invalidates: LIBRARY_DOMAINS, errorShown: true },
   });
   // Deletion is a tombstone (#268): the prompt offers an "Undo", and clicking it brings everything back the same way
   const restore = useMutation({
     mutationFn: (id: string) => api.restoreDocument(id),
     meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: () => toast.success(S.library.restored),
-    onError: (e) => toast.error(String(e)),
   });
   const remove = useMutation({
+    mutationKey: ["library-delete", kb?.id],
     mutationFn: (id: string) => api.deleteDocument(id),
     meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: (r, id) => {
@@ -443,16 +443,20 @@ export function Library() {
       setPurging(null);
       toast.success(S.library.purged);
     },
-    onError: (e) => toast.error(String(e)),
   });
   const extract = useMutation({
+    mutationKey: ["library-extract", kb?.id],
     mutationFn: (id: string) => api.extractDocument(id),
     meta: { invalidates: LIBRARY_DOMAINS },
   });
   const reprocess = useMutation({
+    mutationKey: ["library-reprocess", kb?.id],
     mutationFn: (id: string) => api.reprocessDocument(id),
     meta: { invalidates: LIBRARY_DOMAINS },
   });
+  const deletingDocIds = usePendingIds(["library-delete", kb?.id]);
+  const extractingDocIds = usePendingIds(["library-extract", kb?.id]);
+  const reprocessingDocIds = usePendingIds(["library-reprocess", kb?.id]);
   // The role in this KB: gates the "rebuild graph" entry (starts at KB admin, consistent with the API side)
   const kbDetail = useQuery({
     queryKey: ["kbOne", kb?.id],
@@ -470,7 +474,6 @@ export function Library() {
       toast.success(S.library.queuedDocs(r.queued));
       setReExtracting(false);
     },
-    onError: (e) => toast.error((e as Error).message),
   });
   const rebuildGraph = useMutation({
     mutationFn: () => api.rebuildGraph(kb!.id),
@@ -479,7 +482,6 @@ export function Library() {
       toast.success(S.library.rebuildDone(r.entities_removed, r.facts_removed, r.queued));
       setRebuilding(false);
     },
-    onError: (e) => toast.error((e as Error).message),
   });
   const syncNow = useMutation({
     mutationFn: (sourceId: string) => api.syncSource(kb!.id, sourceId),
@@ -753,6 +755,9 @@ export function Library() {
                           ? (sourceList.find((s) => s.id === d.source_id) ?? null)
                           : undefined
                       }
+                      deleting={deletingDocIds.has(d.id)}
+                      extracting={extractingDocIds.has(d.id)}
+                      reprocessing={reprocessingDocIds.has(d.id)}
                       onDelete={() => remove.mutate(d.id)}
                       onExtract={() => extract.mutate(d.id)}
                       onReprocess={() => reprocess.mutate(d.id)}
@@ -824,10 +829,7 @@ export function Library() {
             setEditing(false);
             invalidate();
           }}
-          onDelete={() => {
-            setEditing(false);
-            removeSource.mutate(selectedSource.id);
-          }}
+          onDelete={() => removeSource.mutateAsync(selectedSource.id).then(() => setEditing(false))}
         />
       )}
       {cleaning && selectedSource && (
@@ -1199,7 +1201,6 @@ function TokenModal({
       queryClient.setQueryData(["sourceToken", kbId, sourceId], { ingest_token: r.ingest_token });
       toast.success(S.toast.saved);
     },
-    onError: (e) => toast.error((e as Error).message),
   });
   const token = tokenQuery.data?.ingest_token ?? null;
 
@@ -1398,6 +1399,7 @@ function SourceModal({
   });
 
   const create = useMutation({
+    meta: { errorShown: true },
     mutationFn: () => {
       const config =
         kind === "url"
@@ -1921,7 +1923,7 @@ function SourceEditModal({
   kbId: string;
   source: SourceView;
   onDone: () => void;
-  onDelete: () => void;
+  onDelete: () => Promise<unknown>;
 }) {
   const kind = source.kind;
   const cfg = source.config ?? {};
@@ -1971,6 +1973,7 @@ function SourceEditModal({
         String(globList(excludeGlobs) ?? "") !== String(cfg.exclude ?? "")));
 
   const save = useMutation({
+    meta: { errorShown: true },
     mutationFn: () => {
       const config =
         kind === "url"
@@ -2325,6 +2328,9 @@ function DeletedTable({
 function DocRow({
   doc,
   source,
+  deleting,
+  extracting,
+  reprocessing,
   onDelete,
   onExtract,
   onReprocess,
@@ -2335,6 +2341,9 @@ function DocRow({
   doc: Doc;
   /** undefined = do not render the source column; null = Uploads (source_id is empty) */
   source?: SourceView | null;
+  deleting: boolean;
+  extracting: boolean;
+  reprocessing: boolean;
   onDelete: () => void;
   onExtract: () => void;
   onReprocess: () => void;
@@ -2431,7 +2440,7 @@ function DocRow({
       <td className="px-4 py-3">
         {doc.status === "failed" ? (
           /* Parse pipeline failed: re-run parse → index → embed (for parser upgrades / transient failure retries) */
-          <IconButton label={S.library.reprocess} size="sm" onClick={onReprocess}>
+          <IconButton label={S.library.reprocess} size="sm" busy={reprocessing} onClick={onReprocess}>
             <RefreshCw size={12} />
           </IconButton>
         ) : doc.status === "ready" &&
@@ -2440,6 +2449,7 @@ function DocRow({
           <IconButton
             label={doc.graph_status === "done" ? S.library.reExtract : S.library.extract}
             size="sm"
+            busy={extracting}
             onClick={onExtract}
           >
             <RefreshCw size={12} />
@@ -2447,7 +2457,7 @@ function DocRow({
         ) : null}
       </td>
       <td className="px-4 py-3 text-right">
-        <LinkButton tone="danger" onClick={onDelete}>
+        <LinkButton tone="danger" busy={deleting} onClick={onDelete}>
           {S.library.delete}
         </LinkButton>
       </td>

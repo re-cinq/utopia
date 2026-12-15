@@ -151,7 +151,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       aria-busy={busy || undefined}
       {...props}
     >
-      {icon}
+      {busy ? <Spinner size={14} /> : icon}
       {children}
     </ShadButton>
   );
@@ -165,9 +165,10 @@ export const IconButton = forwardRef<
     label: string;
     variant?: ButtonVariant;
     size?: "sm" | "md";
+    busy?: boolean;
   }
 >(function IconButton(
-  { label, variant = "ghost", size = "md", className, type = "button", ...props },
+  { label, variant = "ghost", size = "md", busy, className, type = "button", children, disabled, ...props },
   ref,
 ) {
   return (
@@ -179,8 +180,12 @@ export const IconButton = forwardRef<
       variant={VARIANT[variant]}
       size={size === "sm" ? "icon-sm" : "icon"}
       className={className}
+      disabled={disabled || busy}
+      aria-busy={busy || undefined}
       {...props}
-    />
+    >
+      {busy ? <Spinner size={14} /> : children}
+    </ShadButton>
   );
 });
 
@@ -1032,10 +1037,14 @@ const CHIP_TONE: Record<ChipTone, string> = {
 export function LinkButton({
   tone = "default",
   underline,
+  busy,
   className,
   type = "button",
+  children,
+  disabled,
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  busy?: boolean;
   tone?: "default" | "danger";
   /** With an underline (like u-link) */
   underline?: boolean;
@@ -1049,8 +1058,13 @@ export function LinkButton({
         underline && "u-link",
         className,
       )}
+      disabled={disabled || busy}
+      aria-busy={busy || undefined}
       {...props}
-    />
+    >
+      {busy && <Spinner size={14} />}
+      {children}
+    </button>
   );
 }
 
@@ -1912,7 +1926,7 @@ export const POINT_WORD =
   "cursor-pointer rounded-cell underline-offset-4 hover:text-ink hover:underline";
 
 /* Components that each live in their own file are exported together from here; pages only recognize the one entry point "../ui" */
-export { Dialog, DangerConfirm, FormDialog } from "./dialog";
+export { Dialog, DangerConfirm, FormDialog, useAwaitedAction } from "./dialog";
 export { Tooltip } from "./tooltip";
 export { Table, THead, TBody, Tr, Th, Td } from "./table";
 export { Field } from "./field";

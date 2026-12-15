@@ -75,13 +75,15 @@ type Section = "general" | "members" | "glossary" | "activity" | "danger";
 /** Saving one settings card: **send only its own fields**. PATCH is already a partial update; sending the whole form
     along would let a rename overwrite someone else's just-changed toggle. Each of the four cards has its own
     mutation, so 'saving' and 'saved' are also per card. */
-function useKbPatch(kbId: string, onError: (m: string | null) => void) {
+function useKbPatch(kbId: string) {
   return useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.updateKb(kbId, patch),
-    meta: { invalidates: ["session"] },
-    onSuccess: () => onError(null),
-    onError: (e) => onError((e as Error).message),
+    meta: { invalidates: ["session"], errorShown: true },
   });
+}
+
+function SaveError({ error }: { error: Error | null }) {
+  return error && <span role="alert" className="text-small text-danger">{error.message}</span>;
 }
 
 export function KbSettings() {
@@ -100,7 +102,6 @@ export function KbSettings() {
     mutationFn: () => api.requeueJobs(kbId!),
     meta: { invalidates: ["alert"] },
     onSuccess: (r) => toast.success(S.kbset.requeued(r.requeued)),
-    onError: (e) => toast.error(String(e)),
   });
   const kb = useQuery({
     queryKey: ["kbOne", kbId],
@@ -121,7 +122,6 @@ export function KbSettings() {
   const [inferMins, setInferMins] = useState(60);
   const [ontoLang, setOntoLang] = useState<"en" | "zh">("en");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   // Each card follows only its own server fields; when saving another card triggers a refetch, keep this card's draft.
   useEffect(() => {
@@ -159,13 +159,14 @@ export function KbSettings() {
   }, [kbId, kb.data?.ontology_lang]);
 
   // Four cards, four saves: renaming should not send the toggles below along with it
-  const saveIdentity = useKbPatch(kbId!, setError);
-  const saveVisibility = useKbPatch(kbId!, setError);
-  const saveAutomation = useKbPatch(kbId!, setError);
-  const saveLang = useKbPatch(kbId!, setError);
+  const saveIdentity = useKbPatch(kbId!);
+  const saveVisibility = useKbPatch(kbId!);
+  const saveAutomation = useKbPatch(kbId!);
+  const saveLang = useKbPatch(kbId!);
 
   const queryClient = useQueryClient();
   const removeKb = useMutation({
+    meta: { errorShown: true },
     mutationFn: () => api.deleteKb(kbId!),
     onSuccess: async () => {
       await navigate({ to: "/library" });
@@ -258,8 +259,10 @@ export function KbSettings() {
                     {saveIdentity.isSuccess && !identityDirty && (
                       <span className="text-small text-ink-2">{S.kbset.saved}</span>
                     )}
+                    <SaveError error={saveIdentity.error} />
                     <Button variant="secondary" size="sm"
-                      disabled={!name.trim() || !identityDirty || saveIdentity.isPending}
+                      disabled={!name.trim() || !identityDirty}
+                      busy={saveIdentity.isPending}
                       onClick={() =>
                         saveIdentity.mutate({
                           name: name.trim(),
@@ -304,8 +307,10 @@ export function KbSettings() {
                       {saveVisibility.isSuccess && !visibilityDirty && (
                         <span className="text-small text-ink-2">{S.kbset.saved}</span>
                       )}
+                      <SaveError error={saveVisibility.error} />
                       <Button variant="secondary" size="sm"
-                        disabled={!visibilityDirty || saveVisibility.isPending}
+                        disabled={!visibilityDirty}
+                        busy={saveVisibility.isPending}
                         onClick={() => saveVisibility.mutate({ visibility })}
                       >
                         {S.kbset.save}
@@ -343,8 +348,10 @@ export function KbSettings() {
                     {saveAutomation.isSuccess && !automationDirty && (
                       <span className="text-small text-ink-2">{S.kbset.saved}</span>
                     )}
+                    <SaveError error={saveAutomation.error} />
                     <Button variant="secondary" size="sm"
-                      disabled={!automationDirty || saveAutomation.isPending}
+                      disabled={!automationDirty}
+                      busy={saveAutomation.isPending}
                       onClick={() =>
                         saveAutomation.mutate({
                           materialize_inferences: materialize,
@@ -420,8 +427,10 @@ export function KbSettings() {
                     {saveLang.isSuccess && !langDirty && (
                       <span className="text-small text-ink-2">{S.kbset.saved}</span>
                     )}
+                    <SaveError error={saveLang.error} />
                     <Button variant="secondary" size="sm"
-                      disabled={!langDirty || saveLang.isPending}
+                      disabled={!langDirty}
+                      busy={saveLang.isPending}
                       onClick={() => saveLang.mutate({ ontology_lang: ontoLang })}
                     >
                       {S.kbset.save}
@@ -502,8 +511,6 @@ export function KbSettings() {
               </Button>
             </div>
           )}
-
-          {error && <p className="text-body text-danger">{error}</p>}
 
           {confirmingDelete && (
             <DangerConfirm
@@ -696,6 +703,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
   const [heardAs, setHeardAs] = useState("");
 
   const save = useMutation({
+    meta: { errorShown: true },
     mutationFn: () =>
       api.saveGlossaryTerm(kbId, {
         term,
@@ -716,6 +724,7 @@ function KbGlossary({ kbId }: { kbId: string }) {
   const saveOnce = useGuardedMutate(save);
   const [armedId, setArmedId] = useState<string | null>(null);
   const remove = useMutation({
+    meta: { errorShown: true },
     mutationFn: (id: string) => api.deleteGlossaryTerm(kbId, id),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: ["glossary", kbId] }),
@@ -770,9 +779,8 @@ function KbGlossary({ kbId }: { kbId: string }) {
                     onArm={() => setArmedId(entry.id)}
                     onCancel={() => setArmedId(null)}
                     onConfirm={() => {
-                      setArmedId(null);
                       save.reset();
-                      remove.mutate(entry.id);
+                      return remove.mutateAsync(entry.id);
                     }}
                   />
                 </Td>
@@ -811,16 +819,14 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
       setAddUserId("");
       invalidate();
     },
-    onError: (err: Error) => toast.error(err.message),
   });
   const remove = useMutation({
     mutationKey: ["kb-member-remove", kbId],
     mutationFn: (userId: string) => api.removeKbMember(kbId, userId),
     meta: { invalidates: ["session"] },
     onSuccess: invalidate,
-    onError: (err: Error) => toast.error(err.message),
   });
-  const removeOnce = useGuardedMutate(remove, (userId) => userId);
+  const [removingMember, setRemovingMember] = useState<{ user_id: string; display_name: string } | null>(null);
   const removingMemberIds = usePendingIds<string>(["kb-member-remove", kbId], (userId) => userId);
 
 
@@ -928,8 +934,8 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
                 <Td className="whitespace-nowrap text-right">
                   <LinkButton
                     tone="danger"
-                    disabled={removingMemberIds.has(m.user_id)}
-                    onClick={() => removeOnce(m.user_id)}
+                    busy={removingMemberIds.has(m.user_id)}
+                    onClick={() => setRemovingMember(m)}
                   >
                     {S.kbset.remove}
                   </LinkButton>
@@ -964,11 +970,9 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
             {S.members.cancel}
           </Button>
           <Button variant="primary" size="sm"
-            disabled={!addUserId || setMember.isPending}
-            onClick={() => {
-              setMember.mutate({ userId: addUserId, role: addRole });
-              setAdding(false);
-            }}
+            disabled={!addUserId}
+            busy={setMember.isPending}
+            onClick={() => setMember.mutate({ userId: addUserId, role: addRole }, { onSuccess: () => setAdding(false) })}
           >
             {S.members.add}
           </Button>
@@ -999,6 +1003,16 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
         </Field>
       </div>
     </Dialog>
+    {removingMember && (
+      <DangerConfirm
+        title={S.kbset.removeMemberTitle(removingMember.display_name)}
+        hint={S.kbset.removeMemberHint}
+        confirmLabel={S.kbset.remove}
+        cancelLabel={S.library.cancel}
+        onConfirm={() => remove.mutateAsync(removingMember.user_id)}
+        onCancel={() => setRemovingMember(null)}
+      />
+    )}
     </div>
   );
 }

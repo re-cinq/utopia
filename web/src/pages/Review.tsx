@@ -38,7 +38,7 @@ import { S } from "../i18n";
 import { useKb, useKbId } from "../kb";
 import { toast } from "../toast";
 import type { Domain } from "../queryGroups";
-import { usePendingIds } from "../usePendingIds";
+import { usePendingIds, usePressedAction } from "../usePendingIds";
 import {
   Button,
   CARD_ACTIONS,
@@ -126,7 +126,6 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
     mutationFn: (factId: string) => api.rejectFact(kbId, factId),
     meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.graph.nameRemoved),
-    onError: (err: Error) => toast.error(err.message),
   });
   const glossary = useQuery({ queryKey: ["glossary", kbId], queryFn: () => api.glossary(kbId) });
   const primaryName = names.find((name) => name.primary)?.name;
@@ -156,7 +155,6 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       resetRemoval();
       toast.success(S.graph.nameRemoved);
     },
-    onError: (err: Error) => toast.error(err.message),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["glossary", kbId] }),
   });
   const removalPending = remove.isPending || removeAsMishearing.isPending;
@@ -187,10 +185,7 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
         idleClassName="mt-1 text-fine"
         onArm={() => setArmed(true)}
         onCancel={resetRemoval}
-        onConfirm={() => {
-          setArmed(false);
-          remove.mutate(selected.fact_id);
-        }}
+        onConfirm={() => remove.mutateAsync(selected.fact_id)}
       />
       {asking && primaryName && (
         <div className="mt-1 flex items-end gap-2 text-fine">
@@ -310,9 +305,22 @@ function typesDiffer(item: ReviewItem): boolean {
   );
 }
 
+type DuplicatePress = "keep" | "merge" | "merge-noted" | `merge:${string}`;
+
+function duplicatePress(action: "merge" | "keep", options?: DecideReviewOptions): DuplicatePress {
+  if (action === "keep") return "keep";
+  if (options?.glossaryNote) return "merge-noted";
+  return options?.name ? `merge:${options.name}` : "merge";
+}
+
+function violationPress(resolution: ViolationResolution, factId?: string): string {
+  return factId ? `${resolution}:${factId}` : resolution;
+}
+
 function DuplicateCard({
   item,
   busy,
+  pressed,
   locked,
   picked,
   onPick,
@@ -320,6 +328,7 @@ function DuplicateCard({
 }: {
   item: ReviewItem;
   busy: boolean;
+  pressed?: DuplicatePress;
   /** An agent is adjudicating this pair (0025): during these minutes people cannot act on it, and the API will also refuse */
   locked: boolean;
   /** Batch selection (#428): the checkbox sits at the top left of the card; once selected it follows the batch buttons above */
@@ -436,6 +445,7 @@ function DuplicateCard({
               variant="primary"
               size="sm"
               disabled={busy || locked}
+              busy={pressed === `merge:${side.name}`}
               onClick={() => mergeAs(side.name)}
             >
               {S.review.mergeAs(side.name)}
@@ -444,6 +454,7 @@ function DuplicateCard({
         ) : (
           <Button variant="primary" size="sm"
             disabled={busy || locked}
+            busy={pressed === "merge"}
             onClick={() => onDecide("merge", { rationale: why })}
           >
             {S.review.merge}
@@ -451,6 +462,7 @@ function DuplicateCard({
         )}
         <Button variant="secondary" size="sm"
           disabled={busy || locked}
+          busy={pressed === "keep"}
           onClick={() => onDecide("keep", { rationale: why })}
         >
           {S.review.keep}
@@ -469,6 +481,7 @@ function DuplicateCard({
             <Button
               size="sm"
               disabled={!glossaryNote.trim() || busy || locked}
+              busy={pressed === "merge-noted"}
               onClick={() =>
                 onDecide("merge", {
                   rationale: why,
@@ -490,11 +503,13 @@ function DuplicateCard({
 function FactRow({
   fact,
   busy,
+  pressed,
   onConfirm,
   onReject,
 }: {
   fact: FactReviewItem;
   busy: boolean;
+  pressed?: "confirm" | "reject";
   onConfirm: () => void;
   onReject: () => void;
 }) {
@@ -542,12 +557,14 @@ function FactRow({
       <div className={CARD_ACTIONS}>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "confirm"}
           onClick={onConfirm}
         >
           {S.review.confirm}
         </Button>
         <Button variant="danger" size="sm"
           disabled={busy}
+          busy={pressed === "reject"}
           onClick={onReject}
         >
           {S.review.reject}
@@ -557,16 +574,20 @@ function FactRow({
   );
 }
 
+type ConflictAction = "close" | "retime_new" | "keep" | "reject_new";
+
 /** Temporal conflict row: old fact vs new fact, three actions (Close old / Keep both / Reject new). */
 function ConflictRow({
   conflict,
   busy,
+  pressed,
   onResolve,
 }: {
   conflict: ConflictItem;
   busy: boolean;
+  pressed?: ConflictAction;
   onResolve: (
-    action: "close" | "retime_new" | "keep" | "reject_new",
+    action: ConflictAction,
     closeAt?: string,
     closeAtPrecision?: string,
   ) => void;
@@ -614,6 +635,7 @@ function ConflictRow({
       <div className={CARD_ACTIONS}>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "keep"}
           onClick={() => onResolve("keep")}
         >
           {S.review.keepBoth}
@@ -626,6 +648,7 @@ function ConflictRow({
         />
         <Button variant="secondary" size="sm"
           disabled={busy || invalidDate || (needsDate && !closeAtIso)}
+          busy={pressed === "close"}
           onClick={() => onResolve("close", closeAtIso, closeParsed?.precision)}
         >
           {closeParsed
@@ -636,12 +659,14 @@ function ConflictRow({
         </Button>
         <Button variant="secondary" size="sm"
           disabled={busy || !closeParsed}
+          busy={pressed === "retime_new"}
           onClick={() => onResolve("retime_new", closeAtIso, closeParsed?.precision)}
         >
           {S.review.retimeNew}
         </Button>
         <Button variant="danger" size="sm"
           disabled={busy}
+          busy={pressed === "reject_new"}
           onClick={() => onResolve("reject_new")}
         >
           {S.review.rejectNew}
@@ -655,11 +680,13 @@ function ConflictRow({
 function UnconfirmedRow({
   fact,
   busy,
+  pressed,
   onReject,
   onClose,
 }: {
   fact: FactReviewItem;
   busy: boolean;
+  pressed?: "close" | "reject";
   onReject: () => void;
   onClose: (validTo: string, precision: string) => void;
 }) {
@@ -713,6 +740,7 @@ function UnconfirmedRow({
         />
         <Button variant="secondary" size="sm"
           disabled={busy || !closeAtIso}
+          busy={pressed === "close"}
           onClick={() =>
             closeParsed && onClose(closeParsed.iso, closeParsed.precision)
           }
@@ -723,6 +751,7 @@ function UnconfirmedRow({
         </Button>
         <Button variant="danger" size="sm"
           disabled={busy}
+          busy={pressed === "reject"}
           onClick={onReject}
         >
           {S.review.reject}
@@ -762,7 +791,7 @@ function MergeRow({
         <Status className="shrink-0">{S.review.reverted}</Status>
       ) : (
         <Button variant="secondary" size="sm" className="shrink-0"
-          disabled={busy}
+          busy={busy}
           onClick={onRevert}
         >
           {S.review.revert}
@@ -807,10 +836,12 @@ function precedentText(p: AgentPrecedent): string {
 function AgentRow({
   d,
   busy,
+  pressed,
   onAnswer,
 }: {
   d: AgentDecision;
   busy: boolean;
+  pressed?: "merge" | "keep" | "revert";
   onAnswer: (action: "merge" | "keep" | "revert", rationale?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -889,21 +920,21 @@ function AgentRow({
           )}
           {d.status === "proposed" && (
             <>
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => onAnswer("keep", why)}>
+              <Button variant="secondary" size="sm" disabled={busy} busy={pressed === "keep"} onClick={() => onAnswer("keep", why)}>
                 {S.review.keep}
               </Button>
-              <Button variant="primary" size="sm" disabled={busy} onClick={() => onAnswer("merge", why)}>
+              <Button variant="primary" size="sm" disabled={busy} busy={pressed === "merge"} onClick={() => onAnswer("merge", why)}>
                 {S.review.merge}
               </Button>
             </>
           )}
           {d.status === "applied" && d.action === "merge" && (
-            <Button variant="secondary" size="sm" disabled={busy} onClick={() => onAnswer("revert", why)}>
+            <Button variant="secondary" size="sm" disabled={busy} busy={pressed === "revert"} onClick={() => onAnswer("revert", why)}>
               {S.review.revert}
             </Button>
           )}
           {d.status === "applied" && d.action === "keep" && (
-            <Button variant="secondary" size="sm" disabled={busy} onClick={() => onAnswer("merge", why)}>
+            <Button variant="secondary" size="sm" disabled={busy} busy={pressed === "merge"} onClick={() => onAnswer("merge", why)}>
               {S.review.merge}
             </Button>
           )}
@@ -1013,10 +1044,12 @@ function phraseVoteText(
 function ErrataRow({
   item,
   busy,
+  pressed,
   onDecide,
 }: {
   item: ErrataItem;
   busy: boolean;
+  pressed?: "approve" | "reject";
   onDecide: (approve: boolean) => void;
 }) {
   const verb =
@@ -1061,10 +1094,10 @@ function ErrataRow({
       )}
       {item.detail && <div className="mt-1 text-small text-warn">{S.review.errataHeld(item.detail)}</div>}
       <div className={CARD_ACTIONS}>
-        <Button size="sm" disabled={busy} onClick={() => onDecide(true)}>
+        <Button size="sm" disabled={busy} busy={pressed === "approve"} onClick={() => onDecide(true)}>
           {S.review.errataApprove}
         </Button>
-        <Button size="sm" disabled={busy} onClick={() => onDecide(false)}>
+        <Button size="sm" disabled={busy} busy={pressed === "reject"} onClick={() => onDecide(false)}>
           {S.review.errataReject}
         </Button>
       </div>
@@ -1075,10 +1108,12 @@ function ErrataRow({
 function AlignmentRuleRow({
   item,
   busy,
+  pressed,
   onDecide,
 }: {
   item: Extract<AlignmentItem, { kind: "rule" }>;
   busy: boolean;
+  pressed?: "approve" | "reject";
   onDecide: (approve: boolean) => void;
 }) {
   const kbId = useKbId();
@@ -1106,10 +1141,10 @@ function AlignmentRuleRow({
         </div>
       )}
       <div className={CARD_ACTIONS}>
-        <Button size="sm" disabled={busy} onClick={() => onDecide(true)}>
+        <Button size="sm" disabled={busy} busy={pressed === "approve"} onClick={() => onDecide(true)}>
           {S.review.alignmentApprove}
         </Button>
-        <Button size="sm" disabled={busy} onClick={() => onDecide(false)}>
+        <Button size="sm" disabled={busy} busy={pressed === "reject"} onClick={() => onDecide(false)}>
           {S.review.alignmentReject}
         </Button>
       </div>
@@ -1231,7 +1266,8 @@ function AlignmentPhraseRow({
         )}
         <Button
           size="sm"
-          disabled={busy || unread}
+          disabled={unread}
+          busy={busy}
           title={unread ? S.review.alignmentMarksRequired : undefined}
           onClick={() => onDecide(property || null, direction, state ? marks : null)}
         >
@@ -1293,7 +1329,7 @@ function AlignmentKindWordRow({
             ...classes.map((c) => ({ value: c.key, label: c.label })),
           ]}
         />
-        <Button size="sm" disabled={busy} onClick={() => onDecide(cls || null)}>
+        <Button size="sm" busy={busy} onClick={() => onDecide(cls || null)}>
           {cls ? S.review.alignmentUse(labelOf(cls)) : S.review.alignmentLeaveOpen}
         </Button>
       </div>
@@ -1304,10 +1340,12 @@ function AlignmentKindWordRow({
 function DefectRow({
   defect: d,
   busy,
+  pressed,
   onDecide,
 }: {
   defect: OntologyDefect;
   busy: boolean;
+  pressed?: "fixed" | "accepted";
   onDecide: (resolution: "fixed" | "accepted") => void;
 }) {
   const what = {
@@ -1366,12 +1404,14 @@ function DefectRow({
       <div className={CARD_ACTIONS}>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "accepted"}
           onClick={() => onDecide("accepted")}
         >
           {S.review.defectAccepted}
         </Button>
         <Button variant="primary" size="sm"
           disabled={busy}
+          busy={pressed === "fixed"}
           onClick={() => onDecide("fixed")}
         >
           {S.review.defectFixed}
@@ -1390,12 +1430,14 @@ type DecideOpts = { closeAt?: string; closeAtPrecision?: string; factId?: string
 function ViolationRow({
   violation: v,
   busy,
+  pressed,
   onDecide,
   onDuplicates,
   onOntology,
 }: {
   violation: AxiomViolation;
   busy: boolean;
+  pressed?: string;
   onDecide: (resolution: ViolationResolution, opts?: DecideOpts) => void;
   onDuplicates: () => void;
   onOntology: () => void;
@@ -1410,7 +1452,7 @@ function ViolationRow({
     derived_contradiction: S.review.violationDerived,
   }[v.kind];
   if (v.kind === "derived_contradiction") {
-    return <ContradictionRow {...{ v, what, busy, onDecide, onDuplicates, onOntology }} />;
+    return <ContradictionRow {...{ v, what, busy, pressed, onDecide, onDuplicates, onOntology }} />;
   }
   // For reflexive kinds, the two facts are the same one: showing once is enough; showing twice looks like a bug
   const single = v.left_fact === v.right_fact;
@@ -1446,6 +1488,7 @@ function ViolationRow({
             {!single && (
               <Button variant="secondary" size="sm" className="shrink-0"
                 disabled={busy}
+                busy={pressed === violationPress("fact_retracted", f.id)}
                 title={S.review.retractThisHint}
                 onClick={() => onDecide("fact_retracted", { factId: f.id })}
               >
@@ -1458,12 +1501,14 @@ function ViolationRow({
       <div className={CARD_ACTIONS}>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "accepted"}
           onClick={() => onDecide("accepted")}
         >
           {S.review.acceptBoth(facts.length)}
         </Button>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "axiom_relaxed"}
           onClick={() => onDecide("axiom_relaxed")}
         >
           {S.review.relaxAxiom}
@@ -1471,6 +1516,7 @@ function ViolationRow({
         {single && (
           <Button variant="primary" size="sm"
             disabled={busy}
+            busy={pressed === violationPress("fact_retracted", v.left_fact)}
             onClick={() => onDecide("fact_retracted", { factId: v.left_fact })}
           >
             {S.review.retractFact}
@@ -1489,6 +1535,7 @@ function ContradictionRow({
   v,
   what,
   busy,
+  pressed,
   onDecide,
   onDuplicates,
   onOntology,
@@ -1496,6 +1543,7 @@ function ContradictionRow({
   v: AxiomViolation;
   what: string;
   busy: boolean;
+  pressed?: string;
   onDecide: (resolution: ViolationResolution, opts?: DecideOpts) => void;
   onDuplicates: () => void;
   onOntology: () => void;
@@ -1545,6 +1593,7 @@ function ContradictionRow({
         />
         <Button variant="primary" size="sm"
           disabled={busy || !parseDateInput(closeAt)}
+          busy={pressed === "fact_closed"}
           onClick={() => {
             const parsed = parseDateInput(closeAt);
             if (parsed) {
@@ -1559,6 +1608,7 @@ function ContradictionRow({
         </Button>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "fact_retracted"}
           onClick={() => onDecide("fact_retracted")}
         >
           {S.review.retractAssertion}
@@ -1577,6 +1627,7 @@ function ContradictionRow({
         </Button>
         <Button variant="secondary" size="sm"
           disabled={busy}
+          busy={pressed === "accepted"}
           onClick={() => onDecide("accepted")}
         >
           {S.review.letBothStand}
@@ -1739,12 +1790,54 @@ export function Review() {
       options?: DecideReviewOptions;
     }) => api.decideReview(kb!.id, id, action, options),
     meta: { invalidates: MERGE_DOMAINS },
-    onError: (err: Error) => toast.error(err.message),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["glossary", kb?.id] }),
   });
   const pendingDecisions = usePendingIds(["review-decide", kb?.id]);
   const pendingAgentAnswers = usePendingIds(["review-agent-answer", kb?.id]);
   const pendingConflicts = usePendingIds(["review-conflict", kb?.id]);
+  const pressedConflict = usePressedAction<{ id: string; action: ConflictAction }, ConflictAction>(
+    ["review-conflict", kb?.id],
+    (variables) => variables,
+  );
+  const pressedDuplicate = usePressedAction<
+    { id: string; action: "merge" | "keep"; options?: DecideReviewOptions },
+    DuplicatePress
+  >(["review-decide", kb?.id], (variables) => ({ id: variables.id, action: duplicatePress(variables.action, variables.options) }));
+  const pressedFact = usePressedAction<{ id: string; action: "confirm" | "reject" }, "confirm" | "reject">(
+    ["review-fact", kb?.id],
+    (variables) => variables,
+  );
+  const pressedClosure = usePressedAction<{ id: string }, "close">(
+    ["review-close-fact", kb?.id],
+    (variables) => ({ id: variables.id, action: "close" }),
+  );
+  const pressedPending = usePressedAction<{ id: string; action: "confirm" | "reject" }, "confirm" | "reject">(
+    ["review-pending", kb?.id],
+    (variables) => variables,
+  );
+  const pressedDefect = usePressedAction<{ id: string; resolution: "fixed" | "accepted" }, "fixed" | "accepted">(
+    ["review-defect", kb?.id],
+    (variables) => ({ id: variables.id, action: variables.resolution }),
+  );
+  const pressedErratum = usePressedAction<{ id: string; approve: boolean }, "approve" | "reject">(
+    ["review-errata", kb?.id],
+    (variables) => ({ id: variables.id, action: variables.approve ? "approve" : "reject" }),
+  );
+  const pressedAlignmentRule = usePressedAction<{ id: string; approve: boolean }, "approve" | "reject">(
+    ["review-alignment-rule", kb?.id],
+    (variables) => ({ id: variables.id, action: variables.approve ? "approve" : "reject" }),
+  );
+  const pressedViolation = usePressedAction<
+    { id: string; resolution: ViolationResolution; opts?: DecideOpts },
+    string
+  >(["review-violation", kb?.id], (variables) => ({
+    id: variables.id,
+    action: violationPress(variables.resolution, variables.opts?.factId),
+  }));
+  const pressedAgentAnswer = usePressedAction<
+    { id: string; action: "merge" | "keep" | "revert" },
+    "merge" | "keep" | "revert"
+  >(["review-agent-answer", kb?.id], (variables) => variables);
   const pendingFactActions = usePendingIds(["review-fact", kb?.id]);
   const pendingClosures = usePendingIds(["review-close-fact", kb?.id]);
   const pendingPendingActions = usePendingIds(["review-pending", kb?.id]);
@@ -1771,7 +1864,6 @@ export function Review() {
       rationale?: string;
     }) => api.agentAnswer(kb!.id, id, action, rationale),
     meta: { invalidates: MERGE_DOMAINS },
-    onError: (e) => toast.error((e as Error).message),
   });
   // Batch decisions: one action per batch; on return, each is reported as done or not; those not done stay in the list, those done disappear
   const batch = useMutation({
@@ -1790,7 +1882,6 @@ export function Review() {
       if (failed > 0) toast.error(S.review.batchDone(r.decided, failed));
       else toast.success(S.review.batchDone(r.decided, 0));
     },
-    onError: (e) => toast.error((e as Error).message),
     onSettled: () => {
       setPicked(new Set());
       setBatchWhy("");
@@ -1809,7 +1900,6 @@ export function Review() {
         ? api.confirmFact(kb!.id, id)
         : api.rejectFact(kb!.id, id),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (err: Error) => toast.error(err.message),
   });
   // Facts awaiting a nod (0015): confirming lands them in the ledger; rejecting is recorded in rejected_facts
   // Nodding is an action that writes the graph: a Viewer sees the proposal but not the buttons (same threshold as the server's Editor check)
@@ -1824,7 +1914,6 @@ export function Review() {
       action: "confirm" | "reject";
     }) => api.decidePending(kb!.id, id, action),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (err: Error) => toast.error(err.message),
   });
   const defectAction = useMutation({
     mutationKey: ["review-defect", kb?.id],
@@ -1836,7 +1925,6 @@ export function Review() {
       resolution: "fixed" | "accepted";
     }) => api.decideDefect(kb!.id, id, resolution),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (err: Error) => toast.error(err.message),
   });
   const alignmentPhraseAction = useMutation({
     mutationKey: ["review-alignment-phrase", kb?.id],
@@ -1855,8 +1943,6 @@ export function Review() {
     // the queue and graph; here we only tell the person 'saved', without making up a number
     meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.review.alignmentAccepted),
-    // A binding can be refused, for one when the signature carries too many statements to bind at once: say why
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
   const alignmentRuleAction = useMutation({
     mutationKey: ["review-alignment-rule", kb?.id],
@@ -1864,13 +1950,12 @@ export function Review() {
       api.decideAlignmentRule(kb!.id, id, approve),
     meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.review.alignmentRuleAccepted),
-    onError: (err: Error) => toast.error(err.message),
   });
   const alignmentKindWordAction = useMutation({
     mutationKey: ["review-alignment-kind-word", kb?.id],
     mutationFn: ({ kindWord, cls }: { kindWord: string; cls: string | null }) =>
       api.decideAlignmentKindWord(kb!.id, kindWord, cls),
-    meta: { invalidates: DECISION_DOMAINS },
+    meta: { invalidates: DECISION_DOMAINS, errorShown: true },
     onError: (e) => toast.error(
       alignmentErrorMessage(e),
     ),
@@ -1881,7 +1966,6 @@ export function Review() {
       api.decideErrata(kb!.id, id, approve),
     meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.review.errataDecided),
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
   const violationAction = useMutation({
     mutationKey: ["review-violation", kb?.id],
@@ -1895,20 +1979,17 @@ export function Review() {
       opts?: DecideOpts;
     }) => api.decideViolation(kb!.id, id, resolution, opts),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
   // The check is a synchronous pure computation, so mutate directly without queuing. After it runs, leave the report next to the button:
   // **Zero and zero are not the same**: with no axioms, say 'nothing to judge against', not 'no contradictions found'
   const runCheck = useMutation({
     mutationFn: () => api.runConsistencyCheck(kb!.id),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (err: Error) => toast.error(err.message),
   });
   const revert = useMutation({
     mutationKey: ["review-revert", kb?.id],
     mutationFn: (mergeId: string) => api.revertMerge(kb!.id, mergeId),
     meta: { invalidates: MERGE_DOMAINS },
-    onError: (err: Error) => toast.error(err.message),
   });
   const conflictAction = useMutation({
     mutationKey: ["review-conflict", kb?.id],
@@ -1919,7 +2000,7 @@ export function Review() {
       closeAtPrecision,
     }: {
       id: string;
-      action: "close" | "retime_new" | "keep" | "reject_new";
+      action: ConflictAction;
       closeAt?: string;
       closeAtPrecision?: string;
     }) =>
@@ -1931,7 +2012,6 @@ export function Review() {
         new_from_precision: action === "retime_new" ? closeAtPrecision : undefined,
       }),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
 
   const closeFactAction = useMutation({
@@ -1946,7 +2026,6 @@ export function Review() {
       precision: string;
     }) => api.closeFact(kb!.id, id, validTo, precision),
     meta: { invalidates: DECISION_DOMAINS },
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
 
   // **The badge reads the server's COUNT, not the list length.** This is the root of the earlier 'the library has 164, the screen says
@@ -2269,6 +2348,7 @@ export function Review() {
                           variant="secondary"
                           size="sm"
                           disabled={batch.isPending}
+                          busy={batch.isPending && batch.variables?.action === "keep"}
                           onClick={() =>
                             batch.mutate({
                               ids: [...picked],
@@ -2283,6 +2363,7 @@ export function Review() {
                           variant="primary"
                           size="sm"
                           disabled={batch.isPending}
+                          busy={batch.isPending && batch.variables?.action === "merge"}
                           onClick={() =>
                             batch.mutate({
                               ids: [...picked],
@@ -2319,6 +2400,7 @@ export function Review() {
                         pendingDecisions.has(item.id) ||
                         (batch.isPending && picked.has(item.id))
                       }
+                      pressed={pressedDuplicate(item.id)}
                       onDecide={(action, options) =>
                         decide.mutate({ id: item.id, action, options })
                       }
@@ -2336,6 +2418,7 @@ export function Review() {
                       busy={
                         pendingConflicts.has(c.id)
                       }
+                      pressed={pressedConflict(c.id)}
                       onResolve={(action, closeAt, closeAtPrecision) =>
                         conflictAction.mutate({
                           id: c.id,
@@ -2359,6 +2442,9 @@ export function Review() {
                         (pendingFactActions.has(fact.id)) ||
                         (pendingClosures.has(fact.id))
                       }
+                      pressed={
+                        pressedClosure(fact.id) ?? (pressedFact(fact.id) === "reject" ? "reject" : undefined)
+                      }
                       onReject={() =>
                         factAction.mutate({ id: fact.id, action: "reject" })
                       }
@@ -2380,6 +2466,7 @@ export function Review() {
                       busy={
                         pendingPendingActions.has(fact.id)
                       }
+                      pressed={pressedPending(fact.id)}
                       onConfirm={() =>
                         pendingAction.mutate({ id: fact.id, action: "confirm" })
                       }
@@ -2400,6 +2487,7 @@ export function Review() {
                       busy={
                         pendingFactActions.has(fact.id)
                       }
+                      pressed={pressedFact(fact.id)}
                       onConfirm={() =>
                         factAction.mutate({ id: fact.id, action: "confirm" })
                       }
@@ -2425,6 +2513,7 @@ export function Review() {
                       busy={
                         pendingDefects.has(d.id)
                       }
+                      pressed={pressedDefect(d.id)}
                       onDecide={(resolution) =>
                         defectAction.mutate({ id: d.id, resolution })
                       }
@@ -2445,6 +2534,7 @@ export function Review() {
                       key={item.id}
                       item={item}
                       busy={pendingErrata.has(item.id)}
+                      pressed={pressedErratum(item.id)}
                       onDecide={(approve) => errataAction.mutate({ id: item.id, approve })}
                     />
                   ))}
@@ -2478,6 +2568,7 @@ export function Review() {
                         busy={
                           pendingAlignmentRules.has(item.id)
                         }
+                        pressed={pressedAlignmentRule(item.id)}
                         onDecide={(approve) => alignmentRuleAction.mutate({ id: item.id, approve })}
                       />
                     ) : (
@@ -2506,7 +2597,7 @@ export function Review() {
                         a manually triggered analysis, not the page's main action. Keep the solid white for
                         the real decision (confirm / merge) */}
                     <Button variant="secondary" size="sm"
-                      disabled={runCheck.isPending}
+                      busy={runCheck.isPending}
                       onClick={() => runCheck.mutate()}
                     >
                       {runCheck.isPending
@@ -2547,6 +2638,7 @@ export function Review() {
                       busy={
                         pendingViolations.has(v.id)
                       }
+                      pressed={pressedViolation(v.id)}
                       onDecide={(resolution, opts) =>
                         violationAction.mutate({ id: v.id, resolution, opts })
                       }
@@ -2583,6 +2675,7 @@ export function Review() {
                         key={d.id}
                         d={d}
                         busy={pendingAgentAnswers.has(d.id)}
+                        pressed={pressedAgentAnswer(d.id)}
                         onAnswer={(action, rationale) =>
                           agentAnswer.mutate({ id: d.id, action, rationale })
                         }

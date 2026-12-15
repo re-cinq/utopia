@@ -30,7 +30,7 @@ import {
   buttonLike,
   localDate,
 } from "../ui";
-import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import { copyAndSay } from "../clipboard";
 import { kbOptions } from "./kbGroups";
 
@@ -208,7 +208,7 @@ function TokenRow({
           <Chip tone="danger">{S.account.revokedOn(localDate(t.revoked_at!))}</Chip>
         ) : arm ? (
           <Button variant="danger" size="sm"
-            disabled={busy}
+            busy={busy}
             onClick={onRevoke}
             onBlur={() => setArm(false)}
           >
@@ -255,14 +255,14 @@ export function Tokens() {
       setPicked(new Set());
       queryClient.invalidateQueries({ queryKey: ["tokens"] });
     },
-    onError: (e) => toast.error((e as Error).message),
   });
   const revoke = useMutation({
+    mutationKey: ["token-revoke"],
     mutationFn: (id: string) => api.revokeToken(id),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["tokens"] }),
-    onError: (e) => toast.error((e as Error).message),
   });
 
+  const revokingIds = usePendingIds(["token-revoke"], (id: string) => id);
   const kbName = useMemo(() => {
     const m = new Map(kbs.map((k) => [k.id, k.name]));
     return (id: string) => m.get(id) ?? id.slice(0, 8);
@@ -319,7 +319,7 @@ export function Tokens() {
                     key={t.id}
                     t={t}
                     kbName={kbName}
-                    busy={revoke.isPending && revoke.variables === t.id}
+                    busy={revokingIds.has(t.id)}
                     onRevoke={() => revoke.mutate(t.id)}
                   />
                 ))}

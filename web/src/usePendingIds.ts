@@ -12,3 +12,14 @@ export function usePendingIds<Variables = { id: string }>(
   });
   return new Set(pendingIds);
 }
+
+export function usePressedAction<Variables, Action extends string>(
+  mutationKey: QueryKey,
+  select: (variables: Variables) => { id: string; action: Action },
+): (id: string) => Action | undefined {
+  const pressed = useMutationState({
+    filters: { mutationKey, status: "pending" },
+    select: (mutation) => select(mutation.state.variables as Variables),
+  });
+  return (id) => pressed.find((press) => press.id === id)?.action;
+}

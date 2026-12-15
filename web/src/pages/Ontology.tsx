@@ -45,6 +45,7 @@ import { S } from "../i18n";
 import { useKb } from "../kb";
 import { invalidateDomains } from "../queryClient";
 import { toast } from "../toast";
+import { usePendingIds } from "../usePendingIds";
 import { EvidenceCard } from "../components/EvidenceCard";
 import { fmtObjectValue } from "../objectValue";
 import { OntologySchemaGraph, type SchemaSelection } from "./OntologySchemaGraph";
@@ -60,6 +61,7 @@ import {
 import {
   Button,
   Chip,
+  DangerConfirm,
   Dialog,
   Disclosure,
   IconButton,
@@ -237,8 +239,6 @@ export function Ontology() {
   });
 
   // Errors go uniformly through the global toast, no longer through an inline error row on the page
-  const onError = (e: unknown) => toast.error((e as Error).message);
-
   // The ontology consistency check is a synchronous pure computation (the "Run check" on the Review page uses the same endpoint),
   // no queueing and no confirmation needed: after each ontology change it runs in passing, so new contradictions are raised
   // at the moment they arise, rather than waiting for someone to remember to look on the Review page one day.
@@ -506,11 +506,11 @@ export function Ontology() {
           <div>
             {sel.kind === "import" ? (
               <div>
-                <ImportPanel kbId={kb.id} onError={onError} />
+                <ImportPanel kbId={kb.id} />
               </div>
             ) : sel.kind === "refine" ? (
               <div>
-                <RefinePanel kbId={kb.id} onError={onError} />
+                <RefinePanel kbId={kb.id} />
               </div>
             ) : sel.kind === "uniqueness" ? (
               <div>
@@ -523,7 +523,6 @@ export function Ontology() {
                     uniqueness.refetch();
                     invalidateDomains(queryClient, ONTOLOGY_EDIT_DOMAINS, kb.id);
                   }}
-                  onError={onError}
                 />
               </div>
             ) : sel.kind === "regressions" ? (
@@ -536,7 +535,6 @@ export function Ontology() {
                   classes={entity_types}
                   attributes={relation_types.filter((r) => r.kind === "attribute")}
                   relations={relation_types.filter((r) => r.kind === "relation")}
-                  onError={onError}
                 />
               </div>
             ) : (
@@ -544,9 +542,8 @@ export function Ontology() {
                 <MissesPanel
                   key={kb.id}
                   kbId={kb.id}
-                  onError={onError}
                 />
-                <QuestionsPanel kbId={kb.id} onError={onError} />
+                <QuestionsPanel kbId={kb.id} />
               </div>
             )}
           </div>
@@ -794,7 +791,6 @@ export function Ontology() {
             closePanel();
             afterOntologyChange();
           }}
-          onError={onError}
         />
       )}
       {edit?.kind === "property" && (
@@ -816,7 +812,6 @@ export function Ontology() {
             closePanel();
             afterOntologyChange();
           }}
-          onError={onError}
         />
       )}
       {edit?.kind === "attribute" && (
@@ -834,7 +829,6 @@ export function Ontology() {
             setEdit(null);
             afterOntologyChange();
           }}
-          onError={onError}
         />
       )}
       {edit?.kind === "connect" && (
@@ -849,7 +843,6 @@ export function Ontology() {
             // After connecting, jump straight to that relation: whether the domain/range was changed, and whether it is right, is visible at a glance
             setSel({ kind: "relation", id });
           }}
-          onError={onError}
         />
       )}
     </div>
@@ -1603,10 +1596,8 @@ function PropertyDefinition({
  */
 function RefinePanel({
   kbId,
-  onError,
 }: {
   kbId: string;
-  onError: (e: Error) => void;
 }) {
   const [preview, setPreview] = useState<TypeSuggestion[] | null>(null);
   const [outcome, setOutcome] = useState<ResolutionOutcome | null>(null);
@@ -1617,7 +1608,6 @@ function RefinePanel({
       setPreview(d.items);
       setOutcome(null);
     },
-    onError,
   });
   const run = useMutation({
     mutationFn: () => api.typeResolutionApply(kbId),
@@ -1626,9 +1616,9 @@ function RefinePanel({
       setOutcome(d);
       setPreview(null);
     },
-    onError,
   });
   const approve = useMutation({
+    mutationKey: ["refine-approve", kbId],
     mutationFn: (v: {
       from_type_id: string;
       to_type_id: string;
@@ -1636,8 +1626,11 @@ function RefinePanel({
     }) => api.approveRefinement(kbId, v),
     meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: () => toast.success(S.toast.saved),
-    onError,
   });
+  const approvingEntities = usePendingIds<{ entity_ids: string[] }>(
+    ["refine-approve", kbId],
+    (variables) => variables.entity_ids.join(","),
+  );
   const undo = useMutation({
     mutationFn: (batch: string) => api.typeResolutionUndo(kbId, batch),
     meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
@@ -1645,7 +1638,6 @@ function RefinePanel({
       toast.success(S.ontology.refineUndone(d.reverted));
       setOutcome(null);
     },
-    onError,
   });
 
   const busy = look.isPending || run.isPending;
@@ -1766,6 +1758,7 @@ function RefinePanel({
                       size="sm"
                       className="mt-2"
                       disabled={approve.isPending}
+                      busy={approvingEntities.has(r.entity_id)}
                       onClick={() =>
                         approve.mutate({
                           from_type_id: r.from_type_id!,
@@ -1833,14 +1826,12 @@ function UniquenessPanel({
   relations,
   pending,
   onChanged,
-  onError,
 }: {
   kbId: string;
   candidates: UniquenessCandidate[];
   relations: RelationTypeView[];
   pending: boolean;
   onChanged: () => void;
-  onError: (e: unknown) => void;
 }) {
   // The item just completed leaves one line of result: the panel refetches, and the card disappears with it,
   // without a note the person only sees the thing gone, and does not know how many were closed
@@ -1885,7 +1876,7 @@ function UniquenessPanel({
       }));
       onChanged();
     } catch (e) {
-      onError(e);
+      toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -2055,10 +2046,8 @@ function AgentMeta({
 /** Capability question (0061 decision 1): a question the ontology should be able to answer. Written by a person it is accepted; retired ones are kept to look at */
 function QuestionsPanel({
   kbId,
-  onError,
 }: {
   kbId: string;
-  onError: (e: unknown) => void;
 }) {
   // After calling the agent, wait for it to ask questions: look again every few seconds, and stop once a proposed one appears
   const [awaiting, setAwaiting] = useState<{ since: number; had: number } | null>(null);
@@ -2086,13 +2075,12 @@ function QuestionsPanel({
         had: (questions.data ?? []).filter((q) => q.status === "proposed").length,
       });
     },
-    onError,
   });
   const decide = useMutation({
+    mutationKey: ["question-decide", kbId],
     mutationFn: ({ q, status }: { q: CompetencyQuestion; status: "accepted" | "rejected" }) =>
       api.updateQuestion(kbId, q.id, { status }),
     meta: { invalidates: ["ontology_proposals"] },
-    onError,
   });
   const add = useMutation({
     mutationFn: (question: string) => api.createQuestion(kbId, { question }),
@@ -2101,20 +2089,26 @@ function QuestionsPanel({
       toast.success(S.ontology.questionAdded);
       setDraft("");
     },
-    onError,
   });
   const retire = useMutation({
+    mutationKey: ["question-retire", kbId],
     mutationFn: (q: CompetencyQuestion) =>
       api.updateQuestion(kbId, q.id, { status: "retired" }),
     meta: { invalidates: ["ontology_proposals"] },
     onSuccess: () => toast.success(S.ontology.questionRetired),
-    onError,
   });
   const remove = useMutation({
+    mutationKey: ["question-remove", kbId],
     mutationFn: (q: CompetencyQuestion) => api.deleteQuestion(kbId, q.id),
     meta: { invalidates: ["ontology_proposals"] },
-    onError,
   });
+  const [deleting, setDeleting] = useState<CompetencyQuestion | null>(null);
+  const decisions = usePendingIds<{ q: CompetencyQuestion; status: string }>(
+    ["question-decide", kbId],
+    (variables) => `${variables.q.id}:${variables.status}`,
+  );
+  const retiring = usePendingIds<CompetencyQuestion>(["question-retire", kbId]);
+  const removing = usePendingIds<CompetencyQuestion>(["question-remove", kbId]);
   const rows = (questions.data ?? []).filter((q) => q.status !== "rejected");
   const submit = () => {
     const text = draft.trim();
@@ -2218,6 +2212,7 @@ function QuestionsPanel({
                     variant="primary"
                     onClick={() => decide.mutate({ q, status: "accepted" })}
                     disabled={decide.isPending}
+                    busy={decisions.has(`${q.id}:accepted`)}
                   >
                     {S.ontology.acceptQuestion}
                   </Button>
@@ -2226,6 +2221,7 @@ function QuestionsPanel({
                     variant="secondary"
                     onClick={() => decide.mutate({ q, status: "rejected" })}
                     disabled={decide.isPending}
+                    busy={decisions.has(`${q.id}:rejected`)}
                   >
                     {S.ontology.rejectProposal}
                   </Button>
@@ -2237,6 +2233,7 @@ function QuestionsPanel({
                   variant="ghost"
                   onClick={() => retire.mutate(q)}
                   disabled={retire.isPending}
+                  busy={retiring.has(q.id)}
                 >
                   {S.ontology.retireQuestion}
                 </Button>
@@ -2244,8 +2241,9 @@ function QuestionsPanel({
               <IconButton
                 size="sm"
                 label={S.ontology.deleteQuestion}
-                onClick={() => remove.mutate(q)}
+                onClick={() => setDeleting(q)}
                 disabled={remove.isPending}
+                busy={removing.has(q.id)}
               >
                 <X size={13} />
               </IconButton>
@@ -2253,16 +2251,24 @@ function QuestionsPanel({
           ))}
         </div>
       )}
+      {deleting && (
+        <DangerConfirm
+          title={S.ontology.deleteQuestionTitle}
+          hint={S.ontology.deleteQuestionHint}
+          confirmLabel={S.ontology.deleteQuestion}
+          cancelLabel={S.graph.editCancel}
+          onConfirm={() => remove.mutateAsync(deleting)}
+          onCancel={() => setDeleting(null)}
+        />
+      )}
     </div>
   );
 }
 
 function MissesPanel({
   kbId,
-  onError,
 }: {
   kbId: string;
-  onError: (e: unknown) => void;
 }) {
   // How much the documents say that the ontology still cannot hold (the two things the agent reads): an empty ontology does not mean "the corpus is covered"
   const uncovered = useQuery({
@@ -2297,11 +2303,11 @@ function MissesPanel({
       toast.info(S.ontology.agentQueued);
       setAwaitingAgent({ before });
     },
-    onError,
   });
   type Section = "map_to" | "entity_types" | "relation_types" | "attribute_types";
   // Rejecting, even with a reason: changing the status does not delete the row, and the reason is something the next round of the agent can read (0061)
   const rejectProposal = useMutation({
+    mutationKey: ["proposal-reject", kbId],
     mutationFn: ({
       section,
       key,
@@ -2313,7 +2319,6 @@ function MissesPanel({
     }) => api.decideProposal(kbId, section, key, "rejected", reason),
     meta: { invalidates: ["ontology_proposals"] },
     onSuccess: () => toast.success(S.ontology.rejectedProposal),
-    onError,
   });
   const reject = (section: Section, key: string) => {
     const reason = window.prompt(S.ontology.rejectReasonPrompt) ?? "";
@@ -2321,6 +2326,7 @@ function MissesPanel({
   };
   // Adopting goes through one endpoint on the server: create the class or attribute (or write the person's binding), mark the proposal, queue alignment (0061 decision 3)
   const adopt = useMutation({
+    mutationKey: ["proposal-adopt", kbId],
     mutationFn: ({ section, key }: { section: Section; key: string }) =>
       api.adoptProposal(kbId, section, key),
     meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
@@ -2329,8 +2335,10 @@ function MissesPanel({
       if (d.skipped.length > 0) toast.info(S.ontology.adoptKept(d.skipped.length));
       else toast.success(v.section === "map_to" ? S.toast.saved : S.toast.added);
     },
-    onError,
   });
+  const proposalId = ({ section, key }: { section: Section; key: string }) => `${section}:${key}`;
+  const adopting = usePendingIds<{ section: Section; key: string }>(["proposal-adopt", kbId], proposalId);
+  const rejecting = usePendingIds<{ section: Section; key: string }>(["proposal-reject", kbId], proposalId);
   const actions = (section: Section, key: string, label: string) => (
     <>
       <Button
@@ -2339,6 +2347,7 @@ function MissesPanel({
         className="ml-auto"
         onClick={() => adopt.mutate({ section, key })}
         disabled={adopt.isPending}
+        busy={adopting.has(proposalId({ section, key }))}
       >
         {label}
       </Button>
@@ -2347,6 +2356,7 @@ function MissesPanel({
         variant="secondary"
         onClick={() => reject(section, key)}
         disabled={rejectProposal.isPending}
+        busy={rejecting.has(proposalId({ section, key }))}
       >
         {S.ontology.rejectProposal}
       </Button>
@@ -2463,10 +2473,8 @@ function MissesPanel({
 
 function ImportPanel({
   kbId,
-  onError,
 }: {
   kbId: string;
-  onError: (e: unknown) => void;
 }) {
   const [file, setFile] = useState<File | null>(null);
   const pick = useRef<HTMLInputElement>(null);
@@ -2481,10 +2489,7 @@ function ImportPanel({
 
   const preview = useMutation({
     mutationFn: (f: File) => api.previewOntologyImport(kbId, f),
-    onError: (e) => {
-      setFile(null);
-      onError(e);
-    },
+    onError: () => setFile(null),
   });
 
   const apply = useMutation({
@@ -2502,7 +2507,6 @@ function ImportPanel({
       preview.reset();
       queryClient.invalidateQueries({ queryKey: ["ontology-imports", kbId] });
     },
-    onError,
   });
 
   const choose = (f: File | undefined) => {

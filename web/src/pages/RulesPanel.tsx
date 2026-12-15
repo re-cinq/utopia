@@ -332,7 +332,6 @@ export function RulesPanel({
   classes,
   attributes,
   relations,
-  onError,
 }: {
   kbId: string;
   /** When a rule edge is clicked on the schema graph, that row lights up, saving a second search through a page of rules */
@@ -342,7 +341,6 @@ export function RulesPanel({
   attributes: RelationTypeView[];
   /** A predicate with kind='relation': a joined rule walks only one of its edges */
   relations: RelationTypeView[];
-  onError: (e: unknown) => void;
 }) {
   const rules = useQuery({
     queryKey: ["rules", kbId],
@@ -415,7 +413,6 @@ export function RulesPanel({
       toast.success(S.ontology.ruleSaved);
       setDraft(null);
     },
-    onError: (e: Error) => toast.error(e.message),
   });
 
   const run = useMutation({
@@ -428,7 +425,6 @@ export function RulesPanel({
       // A chain that did not run to the end is also "fewer inferred", the same kind of hint as an unfinished combination expansion (0030)
       if (r.rounds_capped) toast.error(S.ontology.ruleRunRoundsCapped(r.rounds));
     },
-    onError,
   });
 
   const toggle = useMutation({
@@ -436,7 +432,6 @@ export function RulesPanel({
     mutationFn: (r: BusinessRule) =>
       api.updateRule(kbId, r.id, { enabled: !r.enabled }),
     meta: { invalidates: ["graph"] },
-    onError,
   });
 
   const toggleOnce = useGuardedMutate(toggle, (rule) => rule.id);
@@ -446,7 +441,6 @@ export function RulesPanel({
     mutationFn: (id: string) => api.deleteRule(kbId, id),
     meta: { invalidates: ["graph"] },
     onSuccess: () => toast.success(S.ontology.ruleDeleted),
-    onError,
   });
 
   const all = rules.data?.rules ?? [];
@@ -471,10 +465,7 @@ export function RulesPanel({
           confirmLabel={S.ontology.ruleDelete}
           cancelLabel={S.graph.editCancel}
           busy={remove.isPending}
-          onConfirm={() => {
-            remove.mutate(doomed.id);
-            setDoomed(null);
-          }}
+          onConfirm={() => remove.mutateAsync(doomed.id)}
           onCancel={() => setDoomed(null)}
         />
       )}

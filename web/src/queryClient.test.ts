@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { QueryKey } from "@tanstack/react-query";
 import { createQueryClient } from "./queryClient";
 import { DEFAULT_STALE_MS } from "./queryDefaults";
 import type { Domain } from "./queryGroups";
+import { toast } from "./ui/toast";
+
+vi.mock("./ui/toast", () => ({ toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() } }));
 
 const SEEDED_KEYS: QueryKey[] = [
   ["reviewSummary", "kb1"],
@@ -74,5 +77,30 @@ describe("createQueryClient defaults", () => {
       staleTime: DEFAULT_STALE_MS,
     });
     expect(client.getQueryDefaults(["me"]).staleTime).toBe(Infinity);
+  });
+});
+
+describe("createQueryClient mutation error toast", () => {
+  beforeEach(() => vi.mocked(toast.error).mockClear());
+
+  async function runMutationWith(mutationFn: () => Promise<number>, meta?: { errorShown?: boolean }) {
+    const client = createQueryClient(() => "kb1");
+    await client.getMutationCache().build(client, { mutationFn, meta }).execute(undefined).catch(() => {});
+  }
+
+  it("shows one error toast containing Server said no when a mutation without meta rejects with Server said no", async () => {
+    await runMutationWith(() => Promise.reject(new Error("Server said no")));
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Server said no"));
+  });
+
+  it("shows no toast when a failing mutation has errorShown meta", async () => {
+    await runMutationWith(() => Promise.reject(new Error("Server said no")), { errorShown: true });
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("shows no toast when a mutation succeeds", async () => {
+    await runMutationWith(() => Promise.resolve(1));
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

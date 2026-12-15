@@ -51,7 +51,6 @@ export function EntityDialog({
       toast.success(S.graph.editSaved);
       onSaved();
     },
-    onError: (err: Error) => toast.error(err.message),
   });
 
   return (
@@ -148,7 +147,6 @@ export function FactTimeDialog({
       else toast.success(S.graph.timeSaved);
       onClose();
     },
-    onError: (e: Error) => toast.error(e.message),
   });
 
   const what = `${fact.predicate_label ?? S.graph.unknownPredicate} → ${

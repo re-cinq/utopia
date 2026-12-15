@@ -39,7 +39,6 @@ export function AddOntologyRegressionDialog({
       toast.success(S.ontology.caseAdded);
       onClose();
     },
-    onError: (e) => toast.error((e as Error).message),
   });
   return (
     <FormDialog
