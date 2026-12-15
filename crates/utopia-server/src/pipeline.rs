@@ -115,6 +115,23 @@ pub async fn process_document(state: &AppState, document_id: Uuid) -> anyhow::Re
     }
 }
 
+fn reading_pieces(
+    reading: utopia_ingest::Reading,
+    chunk_tokens: usize,
+) -> anyhow::Result<(
+    String,
+    Vec<utopia_ingest::ChunkPiece>,
+    Vec<utopia_ingest::ParseWarning>,
+)> {
+    if reading.text.trim().is_empty() {
+        return Err(
+            utopia_ingest::Unreadable("The reader found no text in this file".into()).into(),
+        );
+    }
+    let pieces = reading.chunk(chunk_tokens);
+    Ok((reading.text, pieces, Vec::new()))
+}
+
 async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     let doc = &input.document;
     let document_id = doc.id;
@@ -131,8 +148,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     state.emit_document(doc.kb_id, document_id);
     let bytes = state.blob.get(&doc.sha256).await?;
     let filename = doc.filename.clone();
-    let (parsed, bytes) =
-        tokio::task::spawn_blocking(move || (utopia_ingest::parse(&filename, &bytes), bytes))
+    let (outcome, bytes) =
+        tokio::task::spawn_blocking(move || (utopia_ingest::read(&filename, &bytes), bytes))
             .await?;
     let kb_row = utopia_store::kbs::get(&state.pool, doc.kb_id).await?;
     let settings = utopia_store::settings::get(&state.pool, kb_row.workspace_id).await?;
@@ -140,8 +157,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
         source_kind(state, doc.source_id).await?.as_deref() == Some("statements");
 
     // 2. 分块 + 入库
-    let (text, pieces, warnings) = match parsed {
-        Ok(parsed) => {
+    let (text, pieces, warnings) = match outcome {
+        Ok(utopia_ingest::Read::Parsed(parsed)) => {
             let warnings = parsed.warnings;
             // 解析出来的正文可能夹着 NUL（PDF 文本层常见），入库之前剥掉（#611）——与记忆
             // 那条路共用 `utopia_core::without_nul`（#665）。剥必须在算长度、分块之前：之后的
@@ -163,6 +180,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
             };
             (text, pieces, warnings)
         }
+        // 带 WEBVTT 头的字幕文件：文本里本来就有说话人和时刻，不需要任何读取服务
+        Ok(utopia_ingest::Read::Reading(reading)) => reading_pieces(reading, state.chunk_tokens)?,
         // 没有文本层的扫描件、图片：工作区配了版面识别服务就交给它读（0040 第二刀），
         // 按页分段切块，每块记着页码和框。录音交给会标说话人的转写模型（第三刀），
         // 每块记着起止时刻和说话人。没配的照旧往上抛，由外面降级
@@ -185,14 +204,7 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
                 }
                 (_, None) => return Err(e),
             };
-            if reading.text.trim().is_empty() {
-                return Err(utopia_ingest::Unreadable(
-                    "The reader found no text in this file".into(),
-                )
-                .into());
-            }
-            let pieces = reading.chunk(state.chunk_tokens);
-            (reading.text, pieces, Vec::new())
+            reading_pieces(reading, state.chunk_tokens)?
         }
     };
     let text_len = text.chars().count() as i32;

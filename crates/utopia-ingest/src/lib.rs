@@ -161,6 +161,41 @@ mod reader_tests {
     }
 }
 
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn a_webvtt_file_is_read_as_a_transcript_and_a_headerless_one_as_text() {
+        let webvtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Jan Stoffregen>Morning.</v>\n";
+        let headerless = "Jens Dannen: Mine.\n\nManuel Fuss: Hello.";
+
+        let transcript = read("Daily.VTT", webvtt.as_bytes()).unwrap();
+        let text = read("notes.vtt", headerless.as_bytes()).unwrap();
+
+        assert!(
+            matches!(&transcript, Read::Reading(r) if r.text == "Jan Stoffregen: Morning."),
+            "{transcript:?}"
+        );
+        assert!(
+            matches!(&text, Read::Parsed(doc) if doc.text == format!("{headerless}\n")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn a_webvtt_header_in_a_text_file_stays_text() {
+        let webvtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Jan Stoffregen>Morning.</v>\n";
+
+        let text = read("notes.txt", webvtt.as_bytes()).unwrap();
+
+        assert!(
+            matches!(&text, Read::Parsed(doc) if doc.text.contains("00:00:01.000 --> 00:00:02.000")),
+            "{text:?}"
+        );
+    }
+}
+
 mod blocks;
 mod chunker;
 pub mod html;
@@ -172,6 +207,7 @@ pub mod provenance;
 mod reading;
 mod table;
 pub mod transcript;
+pub mod vtt;
 
 pub use chunker::{chunk_segments, chunk_text, chunk_with_budget, ChunkPiece, BUDGET_TOKENS};
 /// Decode fetched text with the same encoding detection as file ingestion.
@@ -311,7 +347,30 @@ fn looks_binary(bytes: &[u8]) -> bool {
     }
 }
 
-/// 支持的格式（P1）：pdf / docx / xlsx·xls·ods / pptx / md / txt / html / csv / json / yaml / xml / log。
+#[derive(Debug)]
+pub enum Read {
+    Parsed(ParsedDoc),
+    Reading(Reading),
+}
+
+/// 读一个文件：带 `WEBVTT` 头的字幕按转写读（带说话人和时刻），其余照 [`parse`]
+pub fn read(filename: &str, bytes: &[u8]) -> anyhow::Result<Read> {
+    let is_vtt = filename
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vtt"));
+    let has_header = || {
+        crate::decode_text(bytes)
+            .trim_start_matches('\u{feff}')
+            .starts_with("WEBVTT")
+    };
+    if is_vtt && has_header() {
+        return Ok(Read::Reading(vtt::reading(bytes)?));
+    }
+    parse(filename, bytes).map(Read::Parsed)
+}
+
+/// 支持的格式（P1）：pdf / docx / xlsx·xls·ods / pptx / md / txt / html / csv / json / yaml / xml / log / vtt。
 ///
 /// 要模型读的（扫描件、图片、录音）返回挂着 [`NeedsReader`] 的错误；读不了的挂 [`Unreadable`]
 pub fn parse(filename: &str, bytes: &[u8]) -> anyhow::Result<ParsedDoc> {
