@@ -29,6 +29,8 @@ import {
   localDate,
 } from "../ui";
 import { fetchMe } from "../authSession";
+import { QueryError } from "../ui/QueryView";
+import { KbPending } from "./KbPending";
 
 function joinInfo(row: MyKb): string {
   if (row.my_role === "owner") return S.account.deploymentAdmin;
@@ -67,7 +69,14 @@ export function MyKbs() {
     wsRole.data?.role === "admin" ||
     wsRole.data?.role === "owner";
 
-  if (!workspace || mine.isPending) return <Loading>{S.nav.loading}</Loading>;
+  if (!workspace) return <KbPending />;
+  if (mine.isPending) return <Loading>{S.nav.loading}</Loading>;
+  if (mine.isError)
+    return (
+      <div className="p-8">
+        <QueryError onRetry={() => void mine.refetch()} />
+      </div>
+    );
 
   const q = filter.trim().toLowerCase();
   const rows = (mine.data?.kbs ?? []).filter(

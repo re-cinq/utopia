@@ -24,6 +24,7 @@ import { toast } from "../toast";
 import { useGuardedMutate } from "../useGuardedMutate";
 import { invalidateDomains } from "../queryClient";
 import {
+  BlockLoading,
   Button,
   Checkbox,
   DangerConfirm,
@@ -887,13 +888,14 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
 
       {/* One table, each column's width fixed: role and action each sit in their own column, not drifting with name length */}
       {members.isError && (
-        <div role="alert" className="text-small text-danger">
-          {members.error.message}
+        <div className="flex items-center gap-3">
+          <div role="alert" className="text-small text-danger">
+            {members.error.message}
+          </div>
+          <Button onClick={() => void members.refetch()}>{S.queryView.retry}</Button>
         </div>
       )}
-      {members.isPending && (
-        <p role="status" className="text-small text-ink-2">{S.nav.loading}</p>
-      )}
+      {members.isPending && <BlockLoading />}
       {members.isSuccess && (
       <div className="glass overflow-hidden rounded-panel">
         <Table>

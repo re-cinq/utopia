@@ -34,7 +34,8 @@ import {
 } from "lucide-react";
 import { api, type SourceView } from "../api";
 import { S } from "../i18n";
-import { RAIL_CLS, RailItem } from "../ui";
+import { RAIL_CLS, RailItem, SkeletonRows } from "../ui";
+import { QueryError } from "../ui/QueryView";
 
 /** Left column selection: all / manual upload / a particular source id */
 /** "deleted" = tombstone view (#268): documents that were deleted but can still be restored or purged */
@@ -146,7 +147,6 @@ export function SourcesRail({
   });
 
   const sourceList = sources.data?.sources ?? [];
-  const uploadsCount = uploads.data?.total ?? 0;
 
   return (
     <aside className={`${RAIL_CLS} flex flex-col`}>
@@ -177,10 +177,13 @@ export function SourcesRail({
           active={active === "uploads"}
           onClick={() => onSelect("uploads")}
           icon={<Upload size={14} />}
-          count={uploadsCount}
+          count={uploads.data?.total}
+          countPending={uploads.isPending}
         >
           {S.library.uploads}
         </RailItem>
+        {sources.isPending && <SkeletonRows rows={3} density="nav" />}
+        {sources.isError && <QueryError onRetry={() => void sources.refetch()} />}
         {sourceList.map((s) => {
           const Icon = sourceIcon(s);
           return (

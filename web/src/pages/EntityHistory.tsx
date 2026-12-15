@@ -11,6 +11,7 @@ import { S } from "../i18n";
 import { predicateSentence } from "../predicateText";
 import { useKbId } from "../kb";
 import { LinkButton, Pager } from "../ui";
+import { keepWithinKb } from "../ui/queryViewState";
 
 const PER = 20;
 
@@ -171,7 +172,7 @@ export function EntityHistory({ kbId, entityId }: { kbId: string; entityId: stri
   const q = useQuery({
     queryKey: ["entityHistory", kbId, entityId, page],
     queryFn: () => api.entityHistory(kbId, entityId, page, PER),
-    placeholderData: (previous) => previous,
+    placeholderData: keepWithinKb(kbId, entityId),
   });
 
   const total = q.data?.total ?? 0;

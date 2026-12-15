@@ -25,6 +25,7 @@ import {
   ErrorText,
   Input,
   Loading,
+  BlockLoading,
   PageHeader,
   Pager,
   RAIL_CLS,
@@ -34,6 +35,9 @@ import {
   cn,
   type ChipTone,
 } from "../ui";
+import { QueryView } from "../ui/QueryView";
+import { KbPending } from "./KbPending";
+import { keepWithinKb } from "../ui/queryViewState";
 import { fetchMe } from "../authSession";
 
 const PAGE = 25;
@@ -107,7 +111,7 @@ export function Mappings() {
         offset: page * PAGE,
       }),
     enabled: !!kb,
-    placeholderData: (previous) => previous,
+    placeholderData: keepWithinKb(kb?.id ?? ""),
   });
 
   const batch = useMutation({
@@ -117,7 +121,7 @@ export function Mappings() {
     onSettled: () => invalidateDomains(queryClient, ["review"], kb!.id),
   });
 
-  if (!kb) return <Loading>{S.nav.loading}</Loading>;
+  if (!kb) return <KbPending />;
 
   const counts = data.data?.counts;
   const selectable =
@@ -279,17 +283,21 @@ export function Mappings() {
             <p className="text-small text-ink-2">{S.mapping.lastRunMissing}</p>
           )}
 
-          {data.isPending ? (
-            <Loading>{S.nav.loading}</Loading>
-          ) : data.data && data.data.items.length === 0 ? (
-            <div className="py-12">
-              <EmptyState icon={<Database size={20} />}>
-                {q || status !== "all"
-                  ? S.mapping.emptyFiltered
-                  : S.mapping.empty}
-              </EmptyState>
-            </div>
-          ) : (
+          <QueryView
+            query={data}
+            loading={<BlockLoading rows={6} />}
+            isEmpty={(result) => result.items.length === 0}
+            empty={
+              <div className="py-12">
+                <EmptyState icon={<Database size={20} />}>
+                  {q || status !== "all"
+                    ? S.mapping.emptyFiltered
+                    : S.mapping.empty}
+                </EmptyState>
+              </div>
+            }
+          >
+            {() => (
             /* A panel holds several rows, not one card per row (DESIGN.md 6): this page is
                a team of definitions awaiting a stance, a uniform group, with the same look as the library, search and members */
             <div className="glass rounded-panel divide-y divide-line">
@@ -319,7 +327,8 @@ export function Mappings() {
                 />
               ))}
             </div>
-          )}
+            )}
+          </QueryView>
           <Pager
             total={data.data?.total ?? 0}
             pageSize={PAGE}
@@ -655,17 +664,28 @@ function DataSources({
   const mountedIds = new Set(
     (mounted.data?.data_sources ?? []).map((d) => d.id),
   );
-  const mountable = (available.data?.data_sources ?? []).filter(
-    (d) => !mountedIds.has(d.id),
-  );
   const hasMounted = (mounted.data?.data_sources.length ?? 0) > 0;
+  const mountable = !mounted.isSuccess
+    ? []
+    : (available.data?.data_sources ?? []).filter((d) => !mountedIds.has(d.id));
 
   return (
     <div className="space-y-4">
       <p className="text-small text-ink-2">{S.mapping.sourcesHint}</p>
 
+      <QueryView
+        query={mounted}
+        loading={<BlockLoading />}
+        isEmpty={(result) => result.data_sources.length === 0}
+        empty={
+          <p className="glass rounded-panel px-4 py-6 text-body text-ink-2">
+            {S.mapping.sourcesEmpty}
+          </p>
+        }
+      >
+        {({ data_sources }) => (
       <div className="glass rounded-panel divide-y divide-line">
-        {(mounted.data?.data_sources ?? []).map((d) => (
+        {data_sources.map((d) => (
           <div key={d.id} className="px-4 py-3 flex items-center gap-3">
             <div className="min-w-0 flex-1">
               <div className="text-body text-ink">{d.name}</div>
@@ -690,12 +710,9 @@ function DataSources({
             </Button>
           </div>
         ))}
-        {!hasMounted && (
-          <p className="px-4 py-6 text-body text-ink-2">
-            {S.mapping.sourcesEmpty}
-          </p>
-        )}
       </div>
+        )}
+      </QueryView>
 
       {mountable.length > 0 && (
         <div className="flex items-center gap-2">

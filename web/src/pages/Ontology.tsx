@@ -62,12 +62,12 @@ import {
   Button,
   Chip,
   DangerConfirm,
+  BlockLoading,
   Dialog,
   Disclosure,
   IconButton,
   Input,
   LinkButton,
-  Loading,
   PageHeader,
   Pager,
   RAIL_CLS,
@@ -91,6 +91,9 @@ import {
   pageSlice,
   rowClass,
 } from "../ui";
+import { QueryView } from "../ui/QueryView";
+import { KbPending } from "./KbPending";
+import { keepWithinKb } from "../ui/queryViewState";
 
 /** Left-column row height (py-2 + 13px text + space-y gap) and the reserved space at the bottom (new-row + pager) */
 const RAIL_ROW_H = 34;
@@ -260,7 +263,7 @@ export function Ontology() {
   });
   const afterOntologyChange = () => runCheck.mutate();
 
-  if (!kb) return <Loading>{S.nav.loading}</Loading>;
+  if (!kb) return <KbPending />;
   if (data.isError) return <div role="alert" className="p-8 text-body text-danger">{(data.error as Error).message}</div>;
 
   /* Even when the ontology has not arrived yet, **still build this page**.
@@ -949,14 +952,20 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
   const q = useQuery({
     queryKey: ["type-entity-evidence", kbId, type.id, page],
     queryFn: () => api.typeEntityEvidence(kbId, type.id, page, PER),
+    placeholderData: keepWithinKb(kbId),
   });
   const total = q.data?.total ?? 0;
   const rows = q.data?.entities ?? [];
-  // This section is itself the Instances tab: when there are no instances it says so in one line, without repeating a title of the same name
-  if (!q.isPending && total === 0)
-    return <p className="text-small text-ink-2">{S.ontology.schemaNoInstances}</p>;
 
   return (
+    // This section is itself the Instances tab: when there are no instances it says so in one line, without repeating a title of the same name
+    <QueryView
+      query={q}
+      loading={<BlockLoading />}
+      isEmpty={(data) => data.total === 0}
+      empty={<p className="text-small text-ink-2">{S.ontology.schemaNoInstances}</p>}
+    >
+      {() => (
     // Laid flat inside the panel: the panel is already a surface, so no cards are nested inside it
     <div>
       <div>
@@ -1039,6 +1048,8 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
       </div>
       <Pager total={total} pageSize={PER} page={page} onPage={setPage} />
     </div>
+      )}
+    </QueryView>
   );
 }
 
@@ -2174,9 +2185,13 @@ function QuestionsPanel({
           {S.ontology.addQuestion}
         </Button>
       </div>
-      {rows.length === 0 ? (
-        <p className="text-body text-ink-2">{S.ontology.noQuestions}</p>
-      ) : (
+      <QueryView
+        query={questions}
+        loading={<BlockLoading />}
+        isEmpty={() => rows.length === 0}
+        empty={<p className="text-body text-ink-2">{S.ontology.noQuestions}</p>}
+      >
+        {() => (
         <div className="space-y-1">
           {rows.map((q) => (
             <div key={q.id} className="flex items-center gap-2 text-body">
@@ -2250,7 +2265,8 @@ function QuestionsPanel({
             </div>
           ))}
         </div>
-      )}
+        )}
+      </QueryView>
       {deleting && (
         <DangerConfirm
           title={S.ontology.deleteQuestionTitle}
@@ -2730,9 +2746,12 @@ function ImportHistory({ kbId }: { kbId: string }) {
       {history.isLoading ? (
         <p className="text-small text-ink-2">{S.nav.loading}</p>
       ) : history.error ? (
-        <p role="alert" className="text-small text-danger">
-          {history.error.message}
-        </p>
+        <div className="flex items-center gap-3">
+          <p role="alert" className="text-small text-danger">
+            {history.error.message}
+          </p>
+          <Button onClick={() => void history.refetch()}>{S.queryView.retry}</Button>
+        </div>
       ) : !rows.length ? (
         <p className="text-small text-ink-2">{S.ontology.importNoHistory}</p>
       ) : (

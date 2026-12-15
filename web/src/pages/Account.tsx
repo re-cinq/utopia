@@ -9,6 +9,7 @@ import {
   Loading,
   PageHeader,
 } from "../ui";
+import { QueryError } from "../ui/QueryView";
 import { toast } from "../toast";
 import { Avatar } from "./UserMenu";
 import { SsoAccount } from "./Sso";
@@ -39,6 +40,12 @@ export function Account() {
     },
   });
 
+  if (me.isError && !me.data)
+    return (
+      <div className="p-8">
+        <QueryError onRetry={() => void me.refetch()} />
+      </div>
+    );
   if (!me.data) return <Loading>{S.nav.loading}</Loading>;
   const displayName = name ?? me.data.display_name;
   const nameDirty = displayName.trim() !== me.data.display_name && displayName.trim();

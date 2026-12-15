@@ -6,7 +6,7 @@ import { S } from "../i18n";
 import { useKbId } from "../kb";
 import { originHint, originLabel } from "../origin";
 import { fmtTime } from "../time";
-import { GroupLabel, LinkButton, PageHeader, Pager, pageSlice } from "../ui";
+import { GroupLabel, LinkButton, PageHeader, Pager, Skeleton, pageSlice } from "../ui";
 import { AddOntologyRegressionDialog } from "./AddOntologyRegressionDialog";
 import { QuotedText } from "../ui/citation";
 import { SourcesRail } from "./SourcesRail";
@@ -150,6 +150,11 @@ export function DocViewer() {
                     **Width follows the screen**: each one is a triple, and in a narrow column one would wrap onto three lines,
                     and readers go back and forth between the source text and it, so the more it wraps, the harder it is to match up. At 384, most
                     triples take one or two lines */}
+                {extractions.isPending && (
+                  <aside className="w-64 shrink-0 xl:w-80 2xl:w-96">
+                    <Skeleton className="h-4 w-full" />
+                  </aside>
+                )}
                 {extractions.error && (
                   <aside
                     role="alert"

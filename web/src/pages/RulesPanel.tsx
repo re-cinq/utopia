@@ -38,7 +38,10 @@ import {
   THead,
   Tr,
   localDate,
+  BlockLoading,
+  TableLoading,
 } from "../ui";
+import { QueryView } from "../ui/QueryView";
 import { toast } from "../toast";
 import { useGuardedMutate } from "../useGuardedMutate";
 import { usePendingIds } from "../usePendingIds";
@@ -216,12 +219,14 @@ function Matches({ kbId, ruleId }: { kbId: string; ruleId: string }) {
     queryKey: ["ruleMatches", kbId, ruleId],
     queryFn: () => api.ruleMatches(kbId, ruleId),
   });
-  const rows = q.data?.matches ?? [];
-  const total = q.data?.total ?? 0;
-  if (!rows.length) {
-    return <p className="text-small text-ink-2">{S.ontology.ruleMatchesEmpty}</p>;
-  }
   return (
+    <QueryView
+      query={q}
+      loading={<BlockLoading />}
+      isEmpty={(data) => data.matches.length === 0}
+      empty={<p className="text-small text-ink-2">{S.ontology.ruleMatchesEmpty}</p>}
+    >
+      {({ matches: rows, total }) => (
     <div className="space-y-2">
       {rows.map((m) => (
         <div key={m.derived_id} className="space-y-1">
@@ -258,6 +263,8 @@ function Matches({ kbId, ruleId }: { kbId: string; ruleId: string }) {
         </p>
       )}
     </div>
+      )}
+    </QueryView>
   );
 }
 
@@ -267,11 +274,14 @@ function History({ kbId, ruleId, attributes }: { kbId: string; ruleId: string; a
     queryKey: ["ruleVersions", kbId, ruleId],
     queryFn: () => api.ruleVersions(kbId, ruleId),
   });
-  const versions = q.data?.versions ?? [];
-  if (!versions.length) {
-    return <p className="text-small text-ink-2">{S.ontology.ruleHistoryEmpty}</p>;
-  }
   return (
+    <QueryView
+      query={q}
+      loading={<BlockLoading />}
+      isEmpty={(data) => data.versions.length === 0}
+      empty={<p className="text-small text-ink-2">{S.ontology.ruleHistoryEmpty}</p>}
+    >
+      {({ versions }) => (
     <div className="space-y-4">
       {versions.map((v) => {
         const label = (id: string | null) => (id ? (v.labels[id] ?? id) : "");
@@ -323,6 +333,8 @@ function History({ kbId, ruleId, attributes }: { kbId: string; ruleId: string; a
         );
       })}
     </div>
+      )}
+    </QueryView>
   );
 }
 
@@ -509,7 +521,7 @@ export function RulesPanel({
         </div>
       </div>
 
-      {!list.length ? (
+      <QueryView query={rules} loading={<TableLoading />}>{() => !list.length ? (
         <p className="text-small text-ink-2">
           {/* Zero rules is not the same as "all filtered out": the former should lead to creating one, the latter to changing the filter */}
           {needle ? S.ontology.rulesNoMatch : S.ontology.rulesEmpty}
@@ -621,7 +633,7 @@ export function RulesPanel({
             </TBody>
           </Table>
         </div>
-      )}
+      )}</QueryView>
 
       <Dialog open={!!inspecting} onOpenChange={(open) => !open && setDependenciesOf(null)}
         closeLabel={S.ui.close} title={inspecting?.name ?? ""} description={S.ontology.ruleDependenciesHint}>

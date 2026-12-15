@@ -16,6 +16,7 @@ import { ApiError, api } from "../api";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { buttonLike, cn } from "../ui";
+import { KbLoading } from "./KbPending";
 import { kbStore, wsStore } from "../wsStore";
 
 /** The landing page when the KB does not exist or there is no permission. **Must not be just an empty graph**: the most common failure of a shared link
@@ -63,8 +64,7 @@ export function KbScope() {
     const status = kb.error instanceof ApiError ? kb.error.status : 500;
     return <KbNoAccess status={status} />;
   }
-  // While loading, draw nothing: this layer is only a scope, and flashing a spinner would look like the page is jumping
-  if (!kb.data) return null;
+  if (!kb.data) return <KbLoading />;
   return <Outlet />;
 }
 
@@ -86,7 +86,7 @@ export function KbRedirect({
     | "review"
     | "settings";
 }) {
-  const { kb } = useKb();
+  const { kb, settled } = useKb();
   const navigate = useNavigate();
   useEffect(() => {
     if (!kb) return;
@@ -96,5 +96,5 @@ export function KbRedirect({
       replace: true,
     });
   }, [kb, page, navigate]);
-  return null;
+  return settled && !kb ? <KbNoAccess status={404} /> : <KbLoading />;
 }

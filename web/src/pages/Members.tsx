@@ -24,9 +24,11 @@ import {
   Td,
   Th,
   Tr,
+  TableLoading,
   cn,
   pageSlice,
 } from "../ui";
+import { QueryView } from "../ui/QueryView";
 import { fetchMe } from "../authSession";
 
 const ROLES = ["owner", "admin", "editor", "viewer"] as const;
@@ -284,7 +286,7 @@ export function Members({ workspaceId }: { workspaceId: string }) {
       {error && <p className="text-body text-danger">{error}</p>}
 
       {/* One table: each column's width is fixed, and the role and actions each sit in their own column, so they no longer drift with name length */}
-      <div className="glass rounded-panel overflow-hidden">
+      <QueryView query={members} loading={<TableLoading />}>{() => <div className="glass rounded-panel overflow-hidden">
         <Table>
           <THead>
             <Tr>
@@ -356,7 +358,7 @@ export function Members({ workspaceId }: { workspaceId: string }) {
         {memberList.length === 0 && (
           <p className="px-4 py-6 text-body text-ink-2">{S.ui.noMatches}</p>
         )}
-      </div>
+      </div>}</QueryView>
       <Pager
         total={memberList.length}
         pageSize={MEMBER_PAGE}

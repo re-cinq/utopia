@@ -62,6 +62,10 @@ export const en = {
     siteUrl: "https://utopia.bi",
     docsUrl: "https://utopia.bi/docs",
   },
+  queryView: {
+    loadError: "Could not load this. Try again.",
+    retry: "Retry",
+  },
   /** Wording for server validation errors. key = the code the server sends; a missing entry falls back to the English original, so nothing breaks.
       Contract guards (only reachable by calling the wrong API) are deliberately not here: their readers are developers */
   err: {
