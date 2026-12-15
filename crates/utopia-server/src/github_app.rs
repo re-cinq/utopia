@@ -4,6 +4,7 @@ use jsonwebtoken::EncodingKey;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Mutex;
 
 pub struct GithubApp {
     pub host: String,
@@ -86,6 +87,137 @@ pub fn parse_apps(json: &str) -> anyhow::Result<GithubApps> {
         );
     }
     Ok(GithubApps(apps))
+}
+
+pub fn app_jwt(app: &GithubApp, now: i64) -> anyhow::Result<String> {
+    let claims = serde_json::json!({"iss": app.app_id, "iat": now - 60, "exp": now + 540});
+    Ok(jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &claims,
+        &app.signing_key,
+    )?)
+}
+
+/// Mints short-lived installation tokens through the GitHub API at `api_base`.
+pub struct TokenMinter {
+    http: reqwest::Client,
+    api_base: String,
+    cached: Mutex<HashMap<(u64, String), Grant>>,
+}
+
+const REUSE_MARGIN_SECONDS: i64 = 300;
+
+#[derive(Clone)]
+struct Grant {
+    token: String,
+    expires_at: i64,
+}
+
+#[derive(Deserialize)]
+struct GrantResponse {
+    token: Option<String>,
+    expires_at: Option<String>,
+}
+
+impl Grant {
+    fn is_fresh(&self, now: i64) -> bool {
+        self.expires_at - now > REUSE_MARGIN_SECONDS
+    }
+}
+
+impl TryFrom<GrantResponse> for Grant {
+    type Error = anyhow::Error;
+
+    fn try_from(response: GrantResponse) -> anyhow::Result<Self> {
+        let token = response
+            .token
+            .ok_or_else(|| anyhow::anyhow!("github answered without a token"))?;
+        let raw_expiry = response
+            .expires_at
+            .ok_or_else(|| anyhow::anyhow!("github answered without an expires_at"))?;
+        let expires_at = chrono::DateTime::parse_from_rfc3339(&raw_expiry)
+            .map_err(|_| {
+                anyhow::anyhow!("github answered with an unreadable expires_at {raw_expiry:?}")
+            })?
+            .timestamp();
+        Ok(Self { token, expires_at })
+    }
+}
+
+fn repo_name(repo: &str) -> anyhow::Result<&str> {
+    let (_, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("repo {repo:?} must be owner/name"))?;
+    Ok(name)
+}
+
+fn grant_request_body(repo_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "repositories": [repo_name],
+        "permissions": {
+            "contents": "read",
+            "issues": "read",
+            "pull_requests": "read",
+            "metadata": "read"
+        }
+    })
+}
+
+impl TokenMinter {
+    pub fn new(http: reqwest::Client, api_base: String) -> Self {
+        Self {
+            http,
+            api_base,
+            cached: Mutex::default(),
+        }
+    }
+
+    pub async fn installation_token(
+        &self,
+        app: &GithubApp,
+        installation_id: u64,
+        repo: &str,
+        now: i64,
+    ) -> anyhow::Result<String> {
+        let repo_name = repo_name(repo)?;
+        let key = (installation_id, repo.to_string());
+        let reusable = self.cached.lock().unwrap().get(&key).cloned();
+        if let Some(grant) = reusable.filter(|grant| grant.is_fresh(now)) {
+            return Ok(grant.token);
+        }
+        let grant = self
+            .request_grant(app, installation_id, repo_name, now)
+            .await?;
+        self.cached.lock().unwrap().insert(key, grant.clone());
+        Ok(grant.token)
+    }
+
+    async fn request_grant(
+        &self,
+        app: &GithubApp,
+        installation_id: u64,
+        repo_name: &str,
+        now: i64,
+    ) -> anyhow::Result<Grant> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/app/installations/{installation_id}/access_tokens",
+                self.api_base
+            ))
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .bearer_auth(app_jwt(app, now)?)
+            .json(&grant_request_body(repo_name))
+            .send()
+            .await?;
+        let status = resp.status();
+        anyhow::ensure!(status.is_success(), {
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let reason = body["message"].as_str().unwrap_or_default();
+            format!("github refused the installation token exchange ({status}): {reason}")
+        });
+        resp.json::<GrantResponse>().await?.try_into()
+    }
 }
 
 #[cfg(test)]

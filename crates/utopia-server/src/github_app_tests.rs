@@ -1,7 +1,9 @@
 //! The GitHub Apps config is refused loudly when an app is ambiguous or unusable,
 //! so a bad deployment fails at startup instead of at the first token mint.
-use super::{parse_apps, GithubApps};
+use super::{app_jwt, parse_apps, GithubApps, TokenMinter};
 use serde_json::{json, Value};
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TEST_KEY: &str = "
 -----BEGIN PRIVATE KEY-----
@@ -32,6 +34,18 @@ oDCRgFtA9xVNSmQjWMbxgt/VWXzAOu7m5Au16i1hwqilusJROnrL78lOr9pKZkEn
 1YKSX6ZEzye6Qy6NFreVFAN8YTWuR3pL5ck+qZZ60SBqgJqr85kjv4Wrg0Zq9lTp
 EFySiChv3t8ZqlC/CzUivaw=
 -----END PRIVATE KEY-----
+";
+
+const TEST_PUBLIC_KEY: &str = "
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAp6v2EGQUh+hLZNcLnuLL
+53Q3VT6Gs9TPuH0oVpHux51SjqVvkRczZ9g/ty2ulPQ2mD+yeN5BWyKqOr0qHNrm
+KVx4WnYQ++sYH379oTaM+MVKhG5v+v5FuBD8MFyVqQmuOCAi0s4B9d9DZeDreEGJ
+DeBCARZ6lQQ2bG7bbY1RxN4M01eDIbjQM/z68p8+ZTvu6r2c/lgnk7kezj887pAY
+0Si0XtQtP5B4MlUG0M0F5I9qbMWuPEulxeaOCWmHmJnqgVmJpBtE1l/ILhFWLfH4
+8THIAlvv2XifhG7icvWOGj9Cfhs2Au2bgbJ7vAE7ax63GT+9UHaIAxvPCkB6GdYm
+oQIDAQAB
+-----END PUBLIC KEY-----
 ";
 
 fn app(host: &str) -> Value {
@@ -135,4 +149,236 @@ fn debug_output_redacts_webhook_secrets() {
     let apps = load(vec![entry]).unwrap();
     let printed = format!("{:?}", apps.for_host("acme.ghe.com").unwrap());
     assert!(!printed.contains("whsec"), "{printed}");
+}
+
+const NOW: i64 = 1_700_000_000;
+const EXPIRES_IN_AN_HOUR: &str = "2023-11-14T23:13:20Z";
+const EXPIRES_IN_FIVE_MINUTES: &str = "2023-11-14T22:17:20Z";
+
+fn github_com() -> GithubApps {
+    load(vec![app("github.com")]).unwrap()
+}
+
+fn minter(server: &MockServer) -> TokenMinter {
+    TokenMinter::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        server.uri(),
+    )
+}
+
+fn decode_app_jwt(jwt: &str) -> jsonwebtoken::TokenData<Value> {
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.validate_exp = false;
+    validation.required_spec_claims.clear();
+    jsonwebtoken::decode::<Value>(
+        jwt,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(TEST_PUBLIC_KEY.trim().as_bytes()).unwrap(),
+        &validation,
+    )
+    .unwrap()
+}
+
+fn grant_request(repo_name: &str) -> Value {
+    json!({
+        "repositories": [repo_name],
+        "permissions": {
+            "contents": "read",
+            "issues": "read",
+            "pull_requests": "read",
+            "metadata": "read"
+        }
+    })
+}
+
+fn grant(token: &str, expires_at: &str) -> Value {
+    json!({"token": token, "expires_at": expires_at})
+}
+
+async fn mount_answer(server: &MockServer, status: u16, answer: Value, requests: u64) {
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(answer))
+        .expect(requests)
+        .mount(server)
+        .await;
+}
+
+async fn mint(minter: &TokenMinter, repo: &str) -> anyhow::Result<String> {
+    minter
+        .installation_token(github_com().for_host("github.com").unwrap(), 42, repo, NOW)
+        .await
+}
+
+async fn mint_error(server: &MockServer, repo: &str) -> String {
+    mint(&minter(server), repo).await.unwrap_err().to_string()
+}
+
+async fn mint_twice(server: &MockServer) -> (String, String) {
+    let minter = minter(server);
+    (
+        mint(&minter, "owner/name").await.unwrap(),
+        mint(&minter, "owner/name").await.unwrap(),
+    )
+}
+
+#[test]
+fn the_app_jwt_is_rs256_and_lives_under_ten_minutes() {
+    let jwt = app_jwt(github_com().for_host("github.com").unwrap(), NOW).unwrap();
+
+    let decoded = decode_app_jwt(&jwt);
+
+    assert_eq!(decoded.header.alg, jsonwebtoken::Algorithm::RS256);
+    assert_eq!(
+        decoded.claims,
+        json!({"iss": 123, "iat": NOW - 60, "exp": NOW + 540})
+    );
+}
+
+#[tokio::test]
+async fn a_token_is_scoped_to_the_one_repo_and_read_permissions_and_signed_by_the_app() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .and(body_json(grant_request("name")))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(grant("ghs_test", EXPIRES_IN_AN_HOUR)),
+        )
+        .mount(&server)
+        .await;
+
+    let token = mint(&minter(&server), "owner/name").await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let authorization = requests[0].headers["authorization"].to_str().unwrap();
+    let claims = decode_app_jwt(authorization.strip_prefix("Bearer ").unwrap()).claims;
+    assert_eq!(
+        (token, claims),
+        (
+            "ghs_test".to_string(),
+            json!({"iss": 123, "iat": NOW - 60, "exp": NOW + 540})
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_token_with_an_hour_left_is_reused() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 201, grant("ghs_test", EXPIRES_IN_AN_HOUR), 1).await;
+
+    let tokens = mint_twice(&server).await;
+
+    server.verify().await;
+    assert_eq!(tokens, ("ghs_test".to_string(), "ghs_test".to_string()));
+}
+
+#[tokio::test]
+async fn a_token_close_to_expiry_is_not_reused() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 201, grant("ghs_test", EXPIRES_IN_FIVE_MINUTES), 2).await;
+
+    let tokens = mint_twice(&server).await;
+
+    server.verify().await;
+    assert_eq!(tokens, ("ghs_test".to_string(), "ghs_test".to_string()));
+}
+
+#[tokio::test]
+async fn a_token_for_one_repo_is_not_handed_out_for_another() {
+    let server = MockServer::start().await;
+    for repo in ["a", "b"] {
+        Mock::given(method("POST"))
+            .and(path("/app/installations/42/access_tokens"))
+            .and(body_json(grant_request(repo)))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(grant(&format!("ghs_{repo}"), EXPIRES_IN_AN_HOUR)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let minter = minter(&server);
+
+    let first = mint(&minter, "owner/a").await.unwrap();
+    let second = mint(&minter, "owner/b").await.unwrap();
+
+    server.verify().await;
+    assert_eq!((first, second), ("ghs_a".to_string(), "ghs_b".to_string()));
+}
+
+#[tokio::test]
+async fn a_github_refusal_of_the_token_exchange_keeps_githubs_reason() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 404, json!({"message": "Not Found"}), 1).await;
+
+    assert_eq!(
+        mint_error(&server, "acme/widgets").await,
+        "github refused the installation token exchange (404 Not Found): Not Found"
+    );
+}
+
+#[tokio::test]
+async fn a_jwt_github_cannot_decode_is_refused_with_its_reason() {
+    let server = MockServer::start().await;
+    mount_answer(
+        &server,
+        401,
+        json!({"message": "A JSON web token could not be decoded"}),
+        1,
+    )
+    .await;
+
+    assert_eq!(
+        mint_error(&server, "owner/name").await,
+        "github refused the installation token exchange (401 Unauthorized): A JSON web token could not be decoded"
+    );
+}
+
+#[tokio::test]
+async fn a_repo_that_is_not_owner_slash_name_is_refused_before_any_request() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 201, json!({}), 0).await;
+
+    assert_eq!(
+        mint_error(&server, "name").await,
+        "repo \"name\" must be owner/name"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn an_answer_without_a_token_is_refused() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 201, json!({"expires_at": EXPIRES_IN_AN_HOUR}), 1).await;
+
+    assert_eq!(
+        mint_error(&server, "owner/name").await,
+        "github answered without a token"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_without_an_expiry_is_refused_and_not_cached() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 201, json!({"token": "ghs_x"}), 2).await;
+    let minter = minter(&server);
+
+    let refusals = [
+        mint(&minter, "owner/name").await.unwrap_err().to_string(),
+        mint(&minter, "owner/name").await.unwrap_err().to_string(),
+    ];
+
+    server.verify().await;
+    assert_eq!(refusals, ["github answered without an expires_at"; 2]);
+}
+
+#[tokio::test]
+async fn an_expiry_that_is_not_rfc3339_is_refused() {
+    let server = MockServer::start().await;
+    mount_answer(&server, 201, grant("ghs_x", "tomorrow"), 1).await;
+
+    assert_eq!(
+        mint_error(&server, "owner/name").await,
+        "github answered with an unreadable expires_at \"tomorrow\""
+    );
 }
