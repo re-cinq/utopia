@@ -2653,6 +2653,8 @@ export const api = {
         method: "POST",
       },
     ),
+  githubAppStatus: () =>
+    request<GithubAppHostStatus[]>(`/api/v1/github-app/status`),
   googleDriveStatus: () =>
     request<{ enabled: boolean }>(`/api/v1/google-drive/status`),
   googleDriveConnect: (kbId: string, sourceId: string) =>
@@ -3187,4 +3189,18 @@ function consumeChatStream(
     controller.abort();
     void reader?.cancel().catch(() => {});
   };
+}
+
+export interface GithubAppInstallation {
+  installation_id: number;
+  account_login: string;
+  account_type: string;
+  repository_selection: "all" | "selected";
+  suspended: boolean;
+}
+
+export interface GithubAppHostStatus {
+  host: string;
+  install_url: string;
+  installations: GithubAppInstallation[];
 }

@@ -33,6 +33,10 @@ export type CreatableSourceKind = (typeof CREATABLE_SOURCE_KINDS)[number];
 /** Two kinds that cannot be created by a person can still exist in the library: `memory`, which each knowledge base has built in, and `upload`, from old data */
 export type SourceKind = CreatableSourceKind | "memory" | "upload";
 
+export function isGithubKind(kind: string): boolean {
+  return kind === "github_issues" || kind === "github_repo";
+}
+
 /**
  * The few fields that GitHub, GitLab and Jira source sync cannot do without: if they are left empty, creation still succeeds and it is stored, but every sync afterwards
  *  only reports an error. If the repo is `owner/name`, paste a whole GitHub link in and the backend likewise rejects it on every round.
@@ -41,7 +45,7 @@ export function hasSyncFields(
   kind: string,
   f: { repo?: string; jiraUrl?: string; jiraProject?: string; token?: string },
 ): boolean {
-  if (kind === "github_issues" || kind === "github_repo") {
+  if (isGithubKind(kind)) {
     return /^[^/\s]+\/[^/\s]+$/.test(f.repo?.trim() ?? "");
   }
   // A GitLab project path can have several levels of subgroups: group/sub/name

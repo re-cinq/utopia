@@ -55,3 +55,9 @@ it.each([
 ])("githubHost turns %j into %j", (host, expected) => {
   expect(githubHost(host)).toEqual(expected);
 });
+
+it("a blank auth header sends no auth_header", () => {
+  const saved = { repo: "o/r" };
+  const sent = githubRepoConfig(saved, { ...emptyForm, authHeader: "   " });
+  expect(sent).not.toHaveProperty("auth_header");
+});

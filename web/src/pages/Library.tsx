@@ -19,6 +19,7 @@ import { S } from "../i18n";
 import {
   CREATABLE_SOURCE_KINDS,
   hasSyncFields,
+  isGithubKind,
   type CreatableSourceKind,
 } from "../sourceKinds";
 import { useKb, useKbId } from "../kb";
@@ -93,6 +94,11 @@ type ScheduleMode = "manual" | "interval" | "daily" | "weekly" | "advanced";
 
 /** Saved schedule → the picker's initial state (echoed in edit mode; a cron it cannot recognize falls back to Advanced). */
 const CRON_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
+
+function GithubTokenHint({ kind }: { kind: string }) {
+  if (!isGithubKind(kind)) return null;
+  return <p className="text-fine text-ink-2">{S.library.githubAppTokenHint}</p>;
+}
 
 export function scheduleToPickerState(initial?: ScheduleValue) {
   const base = {
@@ -1883,6 +1889,7 @@ function SourceModal({
                   onChange={(e) => setAuthHeader(e.target.value)}
                 />,
               )}
+              <GithubTokenHint kind={kind} />
               {kind === "github_issues" || kind === "gitlab_issues" ? (
                 <Checkbox
                   className="mb-4"
@@ -2177,6 +2184,7 @@ function SourceEditModal({
                   onChange={(e) => setAuthHeader(e.target.value)}
                 />,
               )}
+              <GithubTokenHint kind={kind} />
               {kind === "github_issues" || kind === "gitlab_issues" ? (
                 <Checkbox
                   className="mb-4"

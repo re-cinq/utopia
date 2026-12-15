@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { hasSyncFields } from "./sourceKinds";
+import { hasSyncFields, isGithubKind } from "./sourceKinds";
 
 it.each([
   ["github_issues", { repo: " " }, false],
@@ -18,4 +18,13 @@ it.each([
   ["folder", {}, true],
 ])("a %s source with %j can sync: %s", (kind, fields, expected) => {
   expect(hasSyncFields(kind, fields)).toBe(expected);
+});
+
+it.each([
+  ["github_issues", true],
+  ["github_repo", true],
+  ["gitlab_repo", false],
+  ["folder", false],
+])("isGithubKind of %s is %s", (kind, expected) => {
+  expect(isGithubKind(kind)).toBe(expected);
 });
