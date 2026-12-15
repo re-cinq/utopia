@@ -6,7 +6,7 @@
 // One alert = one failure, frozen once written; there is no "resolved".
 // "Read" is per person: one person having read it does not mean it should vanish from everyone else's unread list.
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Bell } from "lucide-react";
 
 import { api, type AlertGroup } from "../api";
@@ -183,7 +183,6 @@ function AlertRow({
 function Panel() {
   const [q, setQ] = useState("");
   const [page, setPage] = useState(0);
-  const qc = useQueryClient();
 
   // After searching, go back to the first page: if you stay on page 4 of a result that has only 2 pages,
   // the panel shows blank, and the person reads it as "no alerts"
@@ -206,20 +205,18 @@ function Panel() {
         from: g.earliest_at,
         to: g.latest_at,
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
+    meta: { invalidates: ["alert"] },
   });
   const readAll = useMutation({
     mutationFn: () => api.alertsReadAll(),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
+    meta: { invalidates: ["alert"] },
   });
   // The time window starts from the earliest failure in this group: failures before that are not part of this one
   const requeue = useMutation({
     mutationFn: (g: AlertGroup) =>
       api.requeueJobs(g.kb_id, { failed_since: g.earliest_at }),
-    onSuccess: (r) => {
-      toast.success(S.alerts.requeued(r.requeued));
-      qc.invalidateQueries({ queryKey: ["jobs"] });
-    },
+    meta: { invalidates: ["alert"] },
+    onSuccess: (r) => toast.success(S.alerts.requeued(r.requeued)),
     onError: (e) => toast.error(String(e)),
   });
 

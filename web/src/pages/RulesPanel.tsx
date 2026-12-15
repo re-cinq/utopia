@@ -9,7 +9,7 @@
  *  Styling follows the five rules in web/DESIGN.md: five font-size tiers, six spacing tiers, colours only via tokens, and controls and states
  *  always come from ui/. */
 import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Pencil, Play, Plus, Search, Trash2 } from "lucide-react";
 import {
   api,
@@ -344,7 +344,6 @@ export function RulesPanel({
   relations: RelationTypeView[];
   onError: (e: unknown) => void;
 }) {
-  const qc = useQueryClient();
   const rules = useQuery({
     queryKey: ["rules", kbId],
     queryFn: () => api.rules(kbId),
@@ -367,12 +366,6 @@ export function RulesPanel({
     row?.scrollIntoView({ block: "center" });
     row?.focus();
   }, [kbId, navigation]);
-
-  const invalidate = () => {
-    qc.invalidateQueries({ queryKey: ["rules", kbId] });
-    qc.invalidateQueries({ queryKey: ["graph"] });
-    qc.invalidateQueries({ queryKey: ["entity", kbId] });
-  };
 
   const save = useMutation({
     mutationFn: async () => {
@@ -417,23 +410,23 @@ export function RulesPanel({
             ...conclusion,
           }));
     },
+    meta: { invalidates: ["graph"] },
     onSuccess: () => {
       toast.success(S.ontology.ruleSaved);
       setDraft(null);
-      invalidate();
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const run = useMutation({
     mutationFn: () => api.runRules(kbId),
+    meta: { invalidates: ["graph"] },
     onSuccess: (r) => {
       toast.success(S.ontology.ruleRunDone(r.hits, r.inserted, r.invalidated));
       // An expansion that is not complete has to be said separately: inferring fewer results looks the same as "not satisfied" in the outcome
       if (r.capped) toast.error(S.ontology.ruleRunCapped(r.capped));
       // A chain that did not run to the end is also "fewer inferred", the same kind of hint as an unfinished combination expansion (0030)
       if (r.rounds_capped) toast.error(S.ontology.ruleRunRoundsCapped(r.rounds));
-      invalidate();
     },
     onError,
   });
@@ -442,7 +435,7 @@ export function RulesPanel({
     mutationKey: ["rule-toggle", kbId],
     mutationFn: (r: BusinessRule) =>
       api.updateRule(kbId, r.id, { enabled: !r.enabled }),
-    onSuccess: invalidate,
+    meta: { invalidates: ["graph"] },
     onError,
   });
 
@@ -451,10 +444,8 @@ export function RulesPanel({
 
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteRule(kbId, id),
-    onSuccess: () => {
-      toast.success(S.ontology.ruleDeleted);
-      invalidate();
-    },
+    meta: { invalidates: ["graph"] },
+    onSuccess: () => toast.success(S.ontology.ruleDeleted),
     onError,
   });
 
@@ -676,7 +667,7 @@ export function RulesPanel({
 
       {metadataRule && (
         <RuleMetadataDialog key={`${kbId}/${metadataRule.id}`} kbId={kbId} rule={metadataRule}
-          attributes={attributes} onClose={() => setMetadataRule(null)} onSaved={invalidate} />
+          attributes={attributes} onClose={() => setMetadataRule(null)} />
       )}
       {draft && (
         <RuleDialog
@@ -1036,14 +1027,15 @@ function RuleConclusion({ rule: r, attributes }: { rule: BusinessRule; attribute
   return <>{S.ontology.ruleUnknownExpression}</>;
 }
 
-function RuleMetadataDialog({ kbId, rule, attributes, onClose, onSaved }: {
-  kbId: string; rule: BusinessRule; attributes: RelationTypeView[]; onClose: () => void; onSaved: () => void;
+function RuleMetadataDialog({ kbId, rule, attributes, onClose }: {
+  kbId: string; rule: BusinessRule; attributes: RelationTypeView[]; onClose: () => void;
 }) {
   const [name, setName] = useState(rule.name);
   const [description, setDescription] = useState(rule.description ?? "");
   const save = useMutation({
     mutationFn: () => api.updateRule(kbId, rule.id, metadataPatch(name, description)),
-    onSuccess: () => { toast.success(S.ontology.ruleSaved); onSaved(); onClose(); },
+    meta: { invalidates: ["graph"] },
+    onSuccess: () => { toast.success(S.ontology.ruleSaved); onClose(); },
   });
   return <Dialog open onOpenChange={(open) => !open && onClose()} title={S.ontology.ruleEditing}
     closeLabel={S.ui.close} width="lg" footer={<>

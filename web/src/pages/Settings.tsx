@@ -147,6 +147,7 @@ function SourceGrants({ sourceId }: { sourceId: string }) {
 
   const grant = useMutation({
     mutationFn: (wsId: string) => api.grantDataSource(sourceId, wsId),
+    meta: { invalidates: ["source"] },
     onSuccess: () => {
       setPicked("");
       setNotice(null);
@@ -156,6 +157,7 @@ function SourceGrants({ sourceId }: { sourceId: string }) {
   });
   const revoke = useMutation({
     mutationFn: (wsId: string) => api.revokeDataSource(sourceId, wsId),
+    meta: { invalidates: ["source"] },
     // Say how many were removed: revoking authorization also cuts off mounts in use,
     // and a silent cut is worse than the cut itself
     onSuccess: (r) => {

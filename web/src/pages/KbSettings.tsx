@@ -22,6 +22,7 @@ import { RemoveNameConfirm } from "../components/RemoveNameConfirm";
 import { LANG_NAMES, S } from "../i18n";
 import { toast } from "../toast";
 import { useGuardedMutate } from "../useGuardedMutate";
+import { invalidateDomains } from "../queryClient";
 import {
   Button,
   Checkbox,
@@ -75,21 +76,16 @@ type Section = "general" | "members" | "glossary" | "activity" | "danger";
     along would let a rename overwrite someone else's just-changed toggle. Each of the four cards has its own
     mutation, so 'saving' and 'saved' are also per card. */
 function useKbPatch(kbId: string, onError: (m: string | null) => void) {
-  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.updateKb(kbId, patch),
-    onSuccess: () => {
-      onError(null);
-      queryClient.invalidateQueries({ queryKey: ["kbOne", kbId] });
-      queryClient.invalidateQueries({ queryKey: ["kbs"] });
-    },
+    meta: { invalidates: ["session"] },
+    onSuccess: () => onError(null),
     onError: (e) => onError((e as Error).message),
   });
 }
 
 export function KbSettings() {
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   /* The library id comes from the path. **It used to be `?kb=`**: that was the only place the library traveled before this routing refactor;
      now the whole area sits under /kb/$kbId, so it no longer needs its own slot */
   const { kbId } = useParams({ from: "/app/kb/$kbId/settings" });
@@ -102,10 +98,8 @@ export function KbSettings() {
   });
   const requeue = useMutation({
     mutationFn: () => api.requeueJobs(kbId!),
-    onSuccess: (r) => {
-      toast.success(S.kbset.requeued(r.requeued));
-      queryClient.invalidateQueries({ queryKey: ["jobs", "failed", kbId] });
-    },
+    meta: { invalidates: ["alert"] },
+    onSuccess: (r) => toast.success(S.kbset.requeued(r.requeued)),
     onError: (e) => toast.error(String(e)),
   });
   const kb = useQuery({
@@ -170,11 +164,13 @@ export function KbSettings() {
   const saveAutomation = useKbPatch(kbId!, setError);
   const saveLang = useKbPatch(kbId!, setError);
 
+  const queryClient = useQueryClient();
   const removeKb = useMutation({
     mutationFn: () => api.deleteKb(kbId!),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["kbs"] });
-      navigate({ to: "/kb/$kbId/library", params: { kbId } });
+    onSuccess: async () => {
+      await navigate({ to: "/library" });
+      queryClient.removeQueries({ queryKey: ["kbOne", kbId] });
+      return invalidateDomains(queryClient, ["session"], kbId!);
     },
   });
 
@@ -810,6 +806,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
   const setMember = useMutation({
     mutationFn: ({ userId, role }: { userId: string; role: string }) =>
       api.setKbMember(kbId, userId, role),
+    meta: { invalidates: ["session"] },
     onSuccess: () => {
       setAddUserId("");
       invalidate();
@@ -819,6 +816,7 @@ function KbMembers({ kbId, isOpen }: { kbId: string; isOpen: boolean }) {
   const remove = useMutation({
     mutationKey: ["kb-member-remove", kbId],
     mutationFn: (userId: string) => api.removeKbMember(kbId, userId),
+    meta: { invalidates: ["session"] },
     onSuccess: invalidate,
     onError: (err: Error) => toast.error(err.message),
   });

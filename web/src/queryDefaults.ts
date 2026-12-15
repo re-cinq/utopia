@@ -13,7 +13,7 @@
 //   so that clearing at login must not be skipped. deployment is invalidated by its own mutation on the settings page.
 // - **Covered by the event stream**: documents, graph, review, pending, sources, mappings. Current KB, immediately;
 //   the stream only subscribes to the **current** KB, so it is not Infinity: after more than 30 seconds, mounting again refetches,
-//   `setKb` actively invalidates the target KB by `STREAM_KEYS` when switching KBs, and an open after a dropped connection also refreshes the current KB.
+//   `setKb` actively invalidates the target KB by `KB_DOMAINS` when switching KBs, and an open after a dropped connection also refreshes the current KB.
 //   staleTime only decides freshness; it does not poll automatically or trigger a refetch.
 // - **The rest**: a global default of 15 seconds. While fresh, navigating back and forth does not refetch; once stale, mounting again refetches.
 //   Keys that need to be shorter (readiness, 10 seconds) are written in their own place; only ones shorter than this are worth setting separately.
@@ -26,7 +26,7 @@ export const DEFAULT_STALE_MS = 15_000;
 /** Keys covered by the event stream: after this window, mounting again refetches; switching KB and reconnecting have their own active invalidation */
 export const STREAM_STALE_MS = 30_000;
 
-/** Key heads that the event stream invalidates (see `useKbEvents`); switching KB also invalidates the target KB by this table */
+/** Key heads that the event stream keeps fresh (see `useKbEvents`), so they get the longer stale window */
 export const STREAM_KEYS = [
   "documents",
   "graph",

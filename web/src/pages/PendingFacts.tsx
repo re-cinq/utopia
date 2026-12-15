@@ -5,7 +5,7 @@ import { Button, CARD_ACTIONS, Status } from "../ui";
    in testing, the `Acme --?--> 深圳` entry was one a person would reject at once on reading the source sentence.
    Two places share the same row component: the "pending" tier on the Review page, and the card that follows a remember step in Chat. */
 import { fmtObjectValue } from "../objectValue";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, type PendingFactItem } from "../api";
 import { S } from "../i18n";
 import { toast } from "../toast";
@@ -149,7 +149,6 @@ export function PendingFactRow({
  *  Extraction is asynchronous: the card grows only when the task completes (the SSE `pending` event invalidates the query and refetches);
  *  replaying an old session also fetches by chunk, so any still awaiting a nod are shown, and once all are handled they take up no space. */
 export function NodCard({ kbId, chunkId }: { kbId: string; chunkId: string }) {
-  const queryClient = useQueryClient();
   const canDecide = useCanDecide(kbId);
   const q = useQuery({
     queryKey: ["pending", kbId, chunkId],
@@ -158,11 +157,8 @@ export function NodCard({ kbId, chunkId }: { kbId: string; chunkId: string }) {
   const decide = useMutation({
     mutationFn: ({ id, action }: { id: string; action: "confirm" | "reject" }) =>
       api.decidePending(kbId, id, action),
+    meta: { invalidates: ["pending", "graph"] },
     onError: (e: Error) => toast.error(e.message),
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["pending", kbId] });
-      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
-    },
   });
   const items = q.data?.items ?? [];
   if (items.length === 0) return null;

@@ -8,6 +8,7 @@ import { useMutation } from "@tanstack/react-query";
 import { api, type EntityTypeView, type RelationTypeView } from "../api";
 import { S } from "../i18n";
 import { toast } from "../toast";
+import type { Domain } from "../queryGroups";
 import {
   Checkbox,
   ColorPicker,
@@ -59,6 +60,8 @@ export function parentOptions(
   walk(null, 0);
   return out;
 }
+
+export const ONTOLOGY_EDIT_DOMAINS: readonly Domain[] = ["graph", "review", "ontology_proposals"];
 
 const toggleIn = (
   set: React.Dispatch<React.SetStateAction<string[]>>,
@@ -131,6 +134,7 @@ export function ClassDialog({
             disjoint,
             description,
           }),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (res) => {
       toast.success(existing ? S.toast.saved : S.toast.created);
       onSaved(existing ? undefined : (res as { id?: string })?.id);
@@ -139,6 +143,7 @@ export function ClassDialog({
   });
   const remove = useMutation({
     mutationFn: () => api.deleteEntityType(kbId, existing!.id),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: () => {
       toast.success(S.toast.deleted);
       onDeleted();
@@ -386,6 +391,7 @@ export function PropertyDialog({
         ? api.updateRelationType(kbId, existing.id, body)
         : api.createRelationType(kbId, { key, ...body });
     },
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (res) => {
       toast.success(existing ? S.toast.saved : S.toast.created);
       onSaved(existing ? undefined : (res as { id?: string })?.id);
@@ -394,6 +400,7 @@ export function PropertyDialog({
   });
   const remove = useMutation({
     mutationFn: () => api.deleteRelationType(kbId, existing!.id),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: () => {
       toast.success(S.toast.deleted);
       onDeleted();
@@ -652,6 +659,7 @@ export function AttributeDialog({
             datatype,
             unit,
           }),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: () => {
       toast.success(existing ? S.toast.saved : S.toast.created);
       onSaved();
@@ -660,6 +668,7 @@ export function AttributeDialog({
   });
   const remove = useMutation({
     mutationFn: () => api.deleteRelationType(kbId, existing!.id),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: () => {
       toast.success(S.toast.deleted);
       onDeleted();
@@ -823,6 +832,7 @@ export function ConnectDialog({
         ranges,
       });
     },
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: () => {
       const rel = relations.find((r) => r.id === relationId);
       toast.success(S.ontology.schemaConnected(rel?.label ?? ""));

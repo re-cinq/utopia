@@ -2,7 +2,7 @@
 // The entity panel only displays; previously the two rename fields were embedded under the panel header and the interval form inside the fact row,
 // now each opens its own window. The fields and the submit logic are moved over as they were.
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, type EntityFact, type GraphNode } from "../api";
 import { S } from "../i18n";
 import { toast } from "../toast";
@@ -24,7 +24,6 @@ export function EntityDialog({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const qc = useQueryClient();
   const [name, setName] = useState(entity.name);
   const [typeId, setTypeId] = useState("");
   // The type dropdown needs the full ontology, not just the few that appear in the current view
@@ -47,12 +46,9 @@ export function EntityDialog({
       if (typeId && typeId !== currentId) body.type_id = typeId;
       return api.updateEntity(kbId, entityId, body);
     },
-    onSuccess: (r) => {
+    meta: { invalidates: ["graph"] },
+    onSuccess: () => {
       toast.success(S.graph.editSaved);
-      // After changing the type or name, the graph node and the ontology counts must move with it
-      qc.invalidateQueries({ queryKey: ["entity", kbId, entityId] });
-      qc.invalidateQueries({ queryKey: ["graph", kbId] });
-      qc.invalidateQueries({ queryKey: ["ontology", kbId] });
       onSaved();
     },
     onError: (err: Error) => toast.error(err.message),
@@ -109,7 +105,6 @@ export function FactTimeDialog({
   fact: EntityFact;
   onClose: () => void;
 }) {
-  const qc = useQueryClient();
   const [from, setFrom] = useState(
     fmtTime(fact.valid_from, fact.valid_from_precision) ?? "",
   );
@@ -144,15 +139,13 @@ export function FactTimeDialog({
         note: note.trim() || undefined,
       });
     },
+    meta: { invalidates: ["graph", "review"] },
     onSuccess: (r) => {
       // The consequences of reconciliation must be stated: changing the start may incidentally close a successor's open interval,
       // or it may create a conflict that a person has to rule on. If this is not said, the graph changes by itself and nobody knows why
       if (r.conflicts) toast.success(S.graph.timeSavedConflicts(r.conflicts));
       else if (r.closed) toast.success(S.graph.timeSavedClosed(r.closed));
       else toast.success(S.graph.timeSaved);
-      qc.invalidateQueries({ queryKey: ["entity", kbId] });
-      qc.invalidateQueries({ queryKey: ["graph"] });
-      qc.invalidateQueries({ queryKey: ["review", kbId] });
       onClose();
     },
     onError: (e: Error) => toast.error(e.message),
