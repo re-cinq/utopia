@@ -19,6 +19,7 @@ import { S } from "../i18n";
 import {
   CREATABLE_SOURCE_KINDS,
   hasSyncFields,
+  isGithubKind,
   type CreatableSourceKind,
 } from "../sourceKinds";
 import { useKb, useKbId } from "../kb";
@@ -93,6 +94,15 @@ type ScheduleMode = "manual" | "interval" | "daily" | "weekly" | "advanced";
 
 /** Saved schedule → the picker's initial state (echoed in edit mode; a cron it cannot recognize falls back to Advanced). */
 const CRON_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
+
+function GithubTokenHint({ kind, editing = false }: { kind: string; editing?: boolean }) {
+  if (!isGithubKind(kind)) return null;
+  return (
+    <p className="text-fine text-ink-2">
+      {editing ? S.library.githubKeepTokenHint : S.library.githubAppTokenHint}
+    </p>
+  );
+}
 
 export function scheduleToPickerState(initial?: ScheduleValue) {
   const base = {
@@ -1883,6 +1893,7 @@ function SourceModal({
                   onChange={(e) => setAuthHeader(e.target.value)}
                 />,
               )}
+              <GithubTokenHint kind={kind} />
               {kind === "github_issues" || kind === "gitlab_issues" ? (
                 <Checkbox
                   className="mb-4"
@@ -1953,6 +1964,7 @@ function SourceEditModal({
   // GitLab's project path is stored in `project` (same name as Jira's project key but a different meaning), and this form shares the one field
   const [repo, setRepo] = useState((kind.startsWith("gitlab_") ? cfg.project : cfg.repo) ?? "");
   const [host, setHost] = useState(cfg.host ?? "");
+  const [clearToken, setClearToken] = useState(false);
   const [includePrs, setIncludePrs] = useState(
     Boolean(kind === "gitlab_issues" ? cfg.include_merge_requests : cfg.include_pull_requests),
   );
@@ -2008,7 +2020,9 @@ function SourceEditModal({
                     repo: repo.trim(),
                     ...githubHost(host),
                     // Empty = the backend keeps the value already in the library (credentials go in but never come out)
-                    ...(authHeader.trim() ? { auth_header: authHeader.trim() } : {}),
+                    ...(clearToken
+                      ? { auth_header: null }
+                      : authHeader.trim() ? { auth_header: authHeader.trim() } : {}),
                     include_pull_requests: includePrs,
                   }
                 : kind === "gitlab_issues"
@@ -2021,7 +2035,7 @@ function SourceEditModal({
                 : kind === "github_repo" || kind === "gitlab_repo"
                   ? githubRepoConfig(
                       cfg,
-                      { repo, host, authHeader, include: includeGlobs, exclude: excludeGlobs },
+                      { repo, host, authHeader, include: includeGlobs, exclude: excludeGlobs, clearToken },
                       kind === "gitlab_repo" ? "project" : "repo",
                     )
                   : undefined;
@@ -2177,6 +2191,15 @@ function SourceEditModal({
                   onChange={(e) => setAuthHeader(e.target.value)}
                 />,
               )}
+              <GithubTokenHint kind={kind} editing />
+              {isGithubKind(kind) && (
+                <Checkbox
+                  className="mb-4"
+                  checked={clearToken}
+                  onChange={(v) => setClearToken(v)}
+                  label={S.library.githubClearToken}
+                />
+              )}
               {kind === "github_issues" || kind === "gitlab_issues" ? (
                 <Checkbox
                   className="mb-4"
@@ -2223,6 +2246,7 @@ function SourceEditModal({
                 S.library.authHeaderEditField,
                 <Input className="w-full font-mono"
                   type="password"
+                  disabled={clearToken}
                   placeholder={S.library.authKeepHint}
                   value={authHeader}
                   onChange={(e) => setAuthHeader(e.target.value)}

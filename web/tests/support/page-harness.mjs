@@ -1,6 +1,9 @@
 // Boot code shared by the page tests that render one page in Chromium against a vite dev server.
 // Run with the optional Chromium setup used by chat-pagination.test.mjs (CHAT_PLAYWRIGHT_PATH, CHAT_CHROMIUM_PATH).
+import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
@@ -63,16 +66,21 @@ const entryPlugin = (entry) => ({
   },
 });
 
-/** Starts vite and Chromium for `entry`, closing both after the test `t`. Register `page.route` handlers first, then `open(path)` */
-export async function launchPage(t, entry) {
+/** Starts vite and Chromium for `entry` (plus any `extraPlugins`, e.g. one that exports a private component), closing both after the test `t`. Register `page.route` handlers first, then `open(path)` */
+export async function launchPage(t, entry, extraPlugins = []) {
+  // A private dependency cache per server: parallel page tests with different configs would otherwise re-optimize each other's dependencies mid-load.
+  const cacheDir = await mkdtemp(join(tmpdir(), "vite-page-tests-"));
   const server = await createServer({
-    root, configFile: false, plugins: [entryPlugin(entry)],
+    root, cacheDir, configFile: false, plugins: [entryPlugin(entry), ...extraPlugins],
     resolve: { alias: { "@": `${root}src` } }, esbuild: { jsx: "automatic" },
     optimizeDeps: { include: ["react/jsx-dev-runtime"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
   });
   await server.listen();
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(cacheDir, { recursive: true, force: true });
+  });
   const browser = await chromium.launch({ executablePath: process.env.CHAT_CHROMIUM_PATH || undefined, headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage();

@@ -487,6 +487,17 @@ pub async fn due_sources(pool: &PgPool) -> AppResult<Vec<Source>> {
         .collect())
 }
 
+/// The GitHub sources (repo files and issues) reading this repo, whatever the case of its `owner/name`.
+pub async fn github_sources_for_repo(pool: &PgPool, full_name: &str) -> AppResult<Vec<Source>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM sources
+          WHERE kind IN ('github_repo', 'github_issues') AND lower(config->>'repo') = lower($1)",
+    )
+    .bind(full_name)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Status, task and worker notification are committed together; if it is already queued or running, returns false.
 pub async fn enqueue_sync(pool: &PgPool, id: Uuid) -> AppResult<bool> {
     let mut tx = pool.begin().await?;

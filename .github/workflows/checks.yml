@@ -250,6 +250,20 @@ jobs:
               exit 1
             fi
           done
+      - name: By default Utopia has no GitHub Apps file and mounts no GitHub Apps secret (RC-074)
+        run: |
+          got=$(helm template utopia deploy/chart -n utopia --show-only templates/deployment.yaml | ruby -ryaml -e 'd = YAML.load_stream(STDIN.read).find { |x| x && x["kind"] == "Deployment" }; s = d.dig("spec", "template", "spec"); c = s.dig("containers", 0); puts [c["env"].any? { |v| v["name"] == "UTOPIA_GITHUB_APPS_FILE" }, s["volumes"].any? { |v| v["name"] == "github-apps" }].join(" ")')
+          if [ "$got" != "false false" ]; then
+            echo "Expected no UTOPIA_GITHUB_APPS_FILE and no github-apps volume by default; got: ${got:-<missing>}"
+            exit 1
+          fi
+      - name: A named GitHub Apps secret is mounted read-only and named in UTOPIA_GITHUB_APPS_FILE (RC-074)
+        run: |
+          got=$(helm template utopia deploy/chart -n utopia --set githubApps.secretName=utopia-github-apps --show-only templates/deployment.yaml | ruby -ryaml -e 'd = YAML.load_stream(STDIN.read).find { |x| x && x["kind"] == "Deployment" }; s = d.dig("spec", "template", "spec"); c = s.dig("containers", 0); f = c["env"].find { |v| v["name"] == "UTOPIA_GITHUB_APPS_FILE" }&.dig("value"); m = c["volumeMounts"].find { |v| v["name"] == "github-apps" }; v = s["volumes"].find { |x| x["name"] == "github-apps" }; puts [f, m&.dig("mountPath"), m&.dig("readOnly"), v&.dig("secret", "secretName")].join(" ")')
+          if [ "$got" != "/etc/utopia/github-apps/apps.json /etc/utopia/github-apps true utopia-github-apps" ]; then
+            echo "Expected the github-apps secret mounted read-only at /etc/utopia/github-apps and UTOPIA_GITHUB_APPS_FILE naming apps.json in it; got: ${got:-<missing>}"
+            exit 1
+          fi
       - name: A restored database names utopia as its main database and no secret, so monitoring reads it (RC-060)
         run: |
           got=$(helm template utopia deploy/chart -n utopia -f deploy/clusters/internal-cluster.values.yaml \

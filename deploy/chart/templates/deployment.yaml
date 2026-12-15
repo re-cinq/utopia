@@ -95,9 +95,17 @@ spec:
             - name: UTOPIA_GOOGLE_DRIVE_REDIRECT_URI
               value: {{ include "utopia.url" . }}/api/v1/google-drive/callback
             {{- end }}
+            {{- if .Values.githubApps.secretName }}
+            # One GitHub App per host (RC-074); the file is the secret's apps.json.
+            - name: UTOPIA_GITHUB_APPS_FILE
+              value: /etc/utopia/github-apps/apps.json
+            {{- end }}
           volumeMounts:
             - { name: data, mountPath: /app/data }
             - { name: tmp, mountPath: /tmp }
+            {{- if .Values.githubApps.secretName }}
+            - { name: github-apps, mountPath: /etc/utopia/github-apps, readOnly: true }
+            {{- end }}
           # /api/v1/health touches no database, but under heavy job load the
           # server answers it in more than the default 1 s. Give both probes
           # room so a busy pod is not taken out of the Service or restarted.
@@ -125,6 +133,10 @@ spec:
           persistentVolumeClaim: { claimName: utopia-data }
         - name: tmp
           emptyDir: {}
+        {{- with .Values.githubApps.secretName }}
+        - name: github-apps
+          secret: { secretName: {{ . }} }
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

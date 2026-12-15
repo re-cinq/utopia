@@ -437,6 +437,19 @@ pub(crate) struct GithubApi {
     pub key_prefix: String,
 }
 
+impl GithubApi {
+    pub fn host(&self) -> &str {
+        match self.key_prefix.trim_end_matches('/') {
+            "" => "github.com",
+            authority => authority,
+        }
+    }
+}
+
+pub(crate) fn normalized_host(host: Option<&str>) -> anyhow::Result<String> {
+    Ok(github_api(host)?.host().to_string())
+}
+
 pub(crate) fn github_api(host: Option<&str>) -> anyhow::Result<GithubApi> {
     let raw = host.map(str::trim).unwrap_or_default();
     if raw.is_empty() {

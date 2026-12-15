@@ -34,6 +34,7 @@ import {
   PageHeader,
   chipLike,} from "../ui";
 import { QueryError, QueryView } from "../ui/QueryView";
+import { GithubAppSection } from "./GithubAppSection";
 import { KbPending } from "./KbPending";
 import { Members } from "./Members";
 import { SsoAdmin } from "./Sso";
@@ -315,6 +316,8 @@ export function DeploymentAdmin() {
           <Skeleton className="h-8 w-32" />
         )}
       </SettingsCard>
+
+      <GithubAppSection />
 
       <SettingsCard
         title={S.settings.deployment.workers}
