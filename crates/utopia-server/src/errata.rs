@@ -3,7 +3,7 @@
 //! Per document, once: facts the structure flagged are sent for review first, and the rest are sampled; one request carries at most [`FACTS_PER_REQUEST`] facts,
 //! and a document gets at most [`REQUESTS_PER_DOCUMENT`] requests. This is the "per-document budget". The model uses the JSON action
 //! protocol (`utopia_extract::errata`), and each decision is recorded in the store as an action (`utopia_store::errata`). Retract, change,
-//! and add carry the document's own wording; anything that affects things outside the graph is left to a person (the gate of 0027).
+//! and add carry the document's own wording; a request shows the part of the document each fact was read from, not a prefix of it (RC-073); anything that affects things outside the graph is left to a person (the gate of 0027).
 //!
 //! Metrics are recorded on `errata_runs`: how many facts were looked at, how many questions were asked, and the tokens the endpoint reported. How much precision
 //! was gained and how many wrong retractions were made is worked out by the typed benchmark from these numbers and the judgments.
@@ -16,6 +16,7 @@ use utopia_extract::errata::{
 use utopia_store::errata::{self, ActionInput, Candidate, Proposed};
 use uuid::Uuid;
 
+use crate::errata_text::{request_text, Evidence, RequestText, Unoffered};
 use crate::extraction::chat_retrying_rate_limits_at;
 use crate::llm_util;
 use crate::state::AppState;
@@ -30,8 +31,11 @@ pub const SAMPLE: usize = 10;
 pub const FACTS_PER_REQUEST: usize = 20;
 /// Maximum questions asked per document (the second vote on retract/change is counted separately, at most once per batch)
 pub const REQUESTS_PER_DOCUMENT: usize = 2;
-/// Maximum characters of body text carried; longer documents are truncated, and the cut-off part is not visible in this round
+/// Maximum characters of the document shown in one request (RC-073): the parts the facts were read from first, then chunks not offered before.
+/// Also the cap on the text used to pick the property shortlist
 pub const DOC_CHARS: usize = 16_000;
+/// Characters shown around one fact's quote (RC-073), so a full batch of facts fits within [`DOC_CHARS`]
+pub const PART_CHARS: usize = DOC_CHARS / FACTS_PER_REQUEST;
 
 /// The tally for a document once reviewed
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -180,7 +184,14 @@ pub async fn review_document(
                 quote: c.quote.as_deref(),
             })
             .collect();
-        let messages = build_errata_messages(document, glossary, &items, &kb.ontology_lang);
+        let shown = request_text_for(pool, document_id, batch).await?;
+        let messages = build_errata_messages(
+            &shown.text,
+            glossary,
+            &items,
+            &kb.ontology_lang,
+            !shown.offered.is_empty(),
+        );
         outcome.requests += 1;
         let reply =
             match chat_retrying_rate_limits_at(state, settings, client, &messages, Some(0.0)).await
@@ -196,6 +207,7 @@ pub async fn review_document(
             prompt_tokens += u.prompt_tokens;
             completion_tokens += u.completion_tokens;
         }
+        errata::mark_offered(pool, run, &shown.offered).await?;
         let parsed = match parse_errata_response(&reply.text, &items) {
             Ok(p) => p,
             Err(e) => {
@@ -219,7 +231,7 @@ pub async fn review_document(
             .collect();
         if !doubted.is_empty() {
             let ids: Vec<i64> = doubted.iter().map(|f| f.id).collect();
-            let messages = build_confirm_messages(document, &doubted);
+            let messages = build_confirm_messages(&shown.text, &doubted);
             outcome.requests += 1;
             let reply =
                 match chat_retrying_rate_limits_at(state, settings, client, &messages, Some(0.0))
@@ -290,7 +302,10 @@ pub async fn review_document(
         if !skipped.is_empty() {
             errata::record_no_verdicts(pool, kb_id, run, document_id, &skipped).await?;
         }
-        for a in &parsed.additions {
+        // An addition is kept when its quote is in text this request showed for the first time, or nowhere in the document (recorded as a refusal)
+        for a in parsed.additions.iter().filter(|a| {
+            errata::quote_in(&shown.new_text, &a.quote) || !errata::quote_in(&text, &a.quote)
+        }) {
             let r = errata::record(
                 pool,
                 kb_id,
@@ -326,6 +341,48 @@ pub async fn review_document(
         Some(e) => Err(e),
         None => Ok(outcome),
     }
+}
+
+/// What one batch shows the model: the part each fact came from, then unoffered chunks while there is room
+async fn request_text_for(
+    pool: &sqlx::PgPool,
+    document_id: Uuid,
+    batch: &[Candidate],
+) -> anyhow::Result<RequestText> {
+    // Evidence is recorded against the statement a typed fact was read from, so its rows are mapped back to the fact
+    let fact_of_statement: HashMap<Uuid, Uuid> = batch
+        .iter()
+        .filter_map(|c| Some((c.statement_id?, c.fact_id)))
+        .collect();
+    let fact_ids: Vec<Uuid> = batch
+        .iter()
+        .flat_map(|c| [Some(c.fact_id), c.statement_id])
+        .flatten()
+        .collect();
+    let evidence: Vec<Evidence> = errata::evidence_of(pool, document_id, &fact_ids)
+        .await?
+        .into_iter()
+        .map(|row| Evidence {
+            fact_id: fact_of_statement
+                .get(&row.fact_id)
+                .copied()
+                .unwrap_or(row.fact_id),
+            chunk_id: row.chunk_id,
+            seq: row.seq,
+            text: row.text,
+            quote: row.quote,
+        })
+        .collect();
+    let unoffered: Vec<Unoffered> = errata::unoffered_chunks(pool, document_id)
+        .await?
+        .into_iter()
+        .map(|chunk| Unoffered {
+            chunk_id: chunk.chunk_id,
+            seq: chunk.seq,
+            text: chunk.text,
+        })
+        .collect();
+    Ok(request_text(&evidence, &unoffered, DOC_CHARS, PART_CHARS))
 }
 
 /// Number of properties carried per errata request (when vectors are present)

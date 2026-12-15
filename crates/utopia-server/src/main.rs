@@ -9,6 +9,7 @@ mod decay_sweep;
 mod dispatch_in_turn;
 mod docs_corpus;
 mod errata;
+mod errata_text;
 mod error;
 mod extraction;
 mod extraction_open;
