@@ -854,6 +854,8 @@ export const en = {
       disconnected: "Google Drive disconnected.",
     },
     tokenField: "GitHub token (optional, never shown again)",
+    githubKeepTokenHint: "Leave empty to keep the stored token, if there is one.",
+    githubClearToken: "Stop using a stored token and read through the GitHub App",
     githubAppTokenHint: "Leave empty to read through the GitHub App, if an admin installed it on this repository's owner.",
     gitlabTokenField: "GitLab token with read_api (optional, never shown again)",
     includePullRequests: "Treat pull requests as tickets too",

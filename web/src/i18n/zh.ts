@@ -781,6 +781,8 @@ export const zh: Strings = {
       disconnected: "Google Drive 已断开。",
     },
     tokenField: "GitHub 令牌（可选，不再显示）",
+    githubKeepTokenHint: "留空则保留已存储的令牌（如果有）。",
+    githubClearToken: "不再使用已存储的令牌，改为通过 GitHub App 读取",
     githubAppTokenHint: "留空则通过 GitHub App 读取（前提是管理员已将其安装到该仓库的所有者账号上）。",
     gitlabTokenField: "带 read_api 的 GitLab 令牌（可选，不再显示）",
     includePullRequests: "把 PR 也当工单收进来",

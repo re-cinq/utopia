@@ -27,7 +27,7 @@ export const globList = (value: string) => {
  *  GitLab stores the project path in `project`, GitHub stores it in `repo` */
 export function githubRepoConfig(
   saved: NonNullable<SourceView["config"]>,
-  form: { repo: string; authHeader: string; include: string; exclude: string; host?: string },
+  form: { repo: string; authHeader: string; include: string; exclude: string; host?: string; clearToken?: boolean },
   key: "repo" | "project" = "repo",
 ) {
   const { host: _savedHost, ...kept } = saved;
@@ -35,7 +35,9 @@ export function githubRepoConfig(
     ...kept,
     [key]: form.repo.trim(),
     ...(key === "repo" ? githubHost(form.host ?? "") : {}),
-    ...(form.authHeader.trim() ? { auth_header: form.authHeader.trim() } : {}),
+    ...(form.clearToken
+      ? { auth_header: null }
+      : form.authHeader.trim() ? { auth_header: form.authHeader.trim() } : {}),
     include: globList(form.include),
     exclude: globList(form.exclude),
   };
