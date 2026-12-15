@@ -1762,7 +1762,7 @@ export function Review() {
       ),
     enabled: !!kb,
     // When paging, do not flash the previous page into a blank: the count and skeleton are still there, only the items change
-    placeholderData: keepWithinKb(kb?.id ?? ""),
+    placeholderData: keepWithinKb(kb?.id ?? "", queueSel),
   });
   // Decision ledger: server-side paging, fetched only when selected
   const history = useQuery({

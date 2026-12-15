@@ -369,7 +369,7 @@ export function Library() {
         offset: page * PAGE_SIZE,
       }),
     enabled: !!kb,
-    placeholderData: keepWithinKb(kb?.id ?? ""),
+    placeholderData: keepWithinKb(kb?.id ?? "", selection),
   });
   const sources = useQuery({
     queryKey: ["sources", kb?.id],

@@ -952,7 +952,7 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
   const q = useQuery({
     queryKey: ["type-entity-evidence", kbId, type.id, page],
     queryFn: () => api.typeEntityEvidence(kbId, type.id, page, PER),
-    placeholderData: keepWithinKb(kbId),
+    placeholderData: keepWithinKb(kbId, type.id),
   });
   const total = q.data?.total ?? 0;
   const rows = q.data?.entities ?? [];
