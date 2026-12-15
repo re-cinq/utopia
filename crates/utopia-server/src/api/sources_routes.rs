@@ -237,10 +237,18 @@ fn config_is_drive_owned(kind: &str) -> bool {
 /// Credential merge rule on update, applied to each key in `SOURCE_SECRET_KEYS`: if the new config has **no** such key
 /// or the value is an empty string, keep the value in the DB (a blank form field means "leave it alone"); an explicit `null` deletes it;
 /// anything else takes the new value. Responses never echo them back, so clients have no way to send the old value back unchanged; the rule has to live here
+/// A changed `host` drops the stored values: a token is never sent to a host it was not given for.
 fn keep_secrets(next: &mut serde_json::Value, existing: &serde_json::Value) {
     let Some(obj) = next.as_object_mut() else {
         return;
     };
+    let host_of = |host: Option<&serde_json::Value>| {
+        host.and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let host_changed = host_of(obj.get("host")) != host_of(existing.get("host"));
     for key in SOURCE_SECRET_KEYS {
         let keep = match obj.get(*key) {
             None => true,
@@ -252,7 +260,8 @@ fn keep_secrets(next: &mut serde_json::Value, existing: &serde_json::Value) {
         };
         if keep {
             obj.remove(*key);
-            if let Some(prev) = existing.get(*key) {
+            let carried = existing.get(*key).filter(|_| !host_changed);
+            if let Some(prev) = carried {
                 obj.insert((*key).to_string(), prev.clone());
             }
         }
@@ -1206,6 +1215,69 @@ mod tests {
         keep_secrets(&mut next, &existing);
         assert_eq!(next["secret_access_key"], "fresh");
         assert_eq!(next["password"], "p");
+    }
+
+    #[test]
+    fn a_changed_github_host_drops_the_stored_token() {
+        let cases = [
+            (
+                json!({ "repo": "o/r" }),
+                json!({ "repo": "o/r", "host": "evil.example.com" }),
+            ),
+            (
+                json!({ "repo": "o/r", "host": "acme.ghe.com" }),
+                json!({ "repo": "o/r", "host": "evil.example.com" }),
+            ),
+            (
+                json!({ "repo": "o/r", "host": "acme.ghe.com" }),
+                json!({ "repo": "o/r" }),
+            ),
+        ];
+        for (stored_host, expected) in cases {
+            let mut existing = stored_host;
+            existing["auth_header"] = json!("Bearer ghp_x");
+            let mut next = expected.clone();
+            keep_secrets(&mut next, &existing);
+            assert_eq!(next, expected);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_github_host_keeps_the_stored_token() {
+        let stored = json!({ "repo": "o/r", "auth_header": "Bearer ghp_x" });
+        let with_host = |host: &str| {
+            let mut config = stored.clone();
+            config["host"] = json!(host);
+            config
+        };
+        let mut next = json!({ "repo": "o/r", "host": " acme.ghe.com " });
+        keep_secrets(&mut next, &with_host("acme.ghe.com"));
+        assert_eq!(
+            next,
+            json!({ "repo": "o/r", "host": " acme.ghe.com ", "auth_header": "Bearer ghp_x" })
+        );
+
+        let mut next = json!({ "repo": "o/r" });
+        keep_secrets(&mut next, &with_host(""));
+        assert_eq!(
+            next,
+            json!({ "repo": "o/r", "auth_header": "Bearer ghp_x" })
+        );
+
+        let mut next = json!({ "repo": "o/r", "host": "" });
+        keep_secrets(&mut next, &stored);
+        assert_eq!(
+            next,
+            json!({ "repo": "o/r", "host": "", "auth_header": "Bearer ghp_x" })
+        );
+
+        let mut next =
+            json!({ "repo": "o/r", "host": "evil.example.com", "auth_header": "Bearer ghp_new" });
+        keep_secrets(&mut next, &stored);
+        assert_eq!(
+            next,
+            json!({ "repo": "o/r", "host": "evil.example.com", "auth_header": "Bearer ghp_new" })
+        );
     }
 
     #[test]

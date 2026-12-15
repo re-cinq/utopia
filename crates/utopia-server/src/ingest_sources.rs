@@ -946,17 +946,23 @@ async fn sync_github_issues(
     source: &Source,
     since: Option<DateTime<Utc>>,
 ) -> anyhow::Result<SyncStats> {
-    // api.github.com is a fixed public host, so it is held to content-level strictness (`Reach::Content`)
-    let http = crate::http_fetch::client_for(
-        &reqwest::Url::parse("https://api.github.com/")?,
-        crate::http_fetch::Reach::Content,
-        crate::http_fetch::Limits::default(),
-    )
-    .await?;
-    sync_github_issues_with_client(state, source, since, &http, "https://api.github.com").await
+    let api = crate::github_issues::github_api(source.config["host"].as_str())?;
+    let http = github_client(&api).await?;
+    sync_github_issues_with_client(state, source, since, &http, &api.base).await
 }
 
-// The HTTP seam lets regression tests run the same sync and persist path; production still always hits the public GitHub API.
+/// The client is built for the host's own reach: public GitHub gets content-level
+/// strictness, an enterprise host whatever `github_api` decided.
+async fn github_client(api: &crate::github_issues::GithubApi) -> anyhow::Result<reqwest::Client> {
+    Ok(crate::http_fetch::client_for(
+        &reqwest::Url::parse(&api.base)?,
+        api.reach,
+        crate::http_fetch::Limits::default(),
+    )
+    .await?)
+}
+
+// The HTTP seam lets regression tests run the same sync and storage path; production passes the base from `github_api`.
 async fn sync_github_issues_with_client(
     state: &AppState,
     source: &Source,
@@ -984,6 +990,7 @@ async fn sync_github_issues_with_client(
         .as_bool()
         .unwrap_or(false);
 
+    let key_prefix = crate::github_issues::github_api(source.config["host"].as_str())?.key_prefix;
     let base = format!("{api_base}/repos/{repo}");
 
     let window = crate::github_issues::fetch_window(
@@ -1024,7 +1031,7 @@ async fn sync_github_issues_with_client(
         let es: Vec<&crate::github_issues::Event> = events.iter().collect();
         let body = crate::github_issues::render(issue, &cs, &es);
         // The logical identity includes the repository: when two repos are attached to one knowledge base, #18 does not overwrite the other
-        let key = format!("github:{repo}#{}", issue.number);
+        let key = format!("github:{key_prefix}{repo}#{}", issue.number);
         let filename = format!("{}-{}.md", issue.number, slugify(&issue.title));
         let action = ingest_item(
             state,
@@ -1045,18 +1052,12 @@ async fn sync_github_issues_with_client(
 /// GitHub repository files: one recursive fetch of the whole tree of the default branch, one document per path.
 /// The blob SHA in the tree alone tells "unchanged"; only changed ones have their commit date and content fetched one by one.
 async fn sync_github_repo(state: &AppState, source: &Source) -> anyhow::Result<SyncStats> {
-    // Same convention as github_issues: the fixed public host is held to content-level strictness
-    let url = reqwest::Url::parse("https://api.github.com/")?;
-    let http = crate::http_fetch::client_for(
-        &url,
-        crate::http_fetch::Reach::Content,
-        crate::http_fetch::Limits::default(),
-    )
-    .await?;
-    sync_github_repo_with_client(state, source, &http, "https://api.github.com").await
+    let api = crate::github_issues::github_api(source.config["host"].as_str())?;
+    let http = github_client(&api).await?;
+    sync_github_repo_with_client(state, source, &http, &api.base).await
 }
 
-// The HTTP seam lets regression tests run the same sync and persist path; production still always hits the public GitHub API.
+// The HTTP seam lets regression tests run the same sync and storage path; production passes the base from `github_api`.
 async fn sync_github_repo_with_client(
     state: &AppState,
     source: &Source,
@@ -1077,6 +1078,7 @@ async fn sync_github_repo_with_client(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let filter = gr::FileFilter::from_config(&source.config)?;
+    let key_prefix = crate::github_issues::github_api(source.config["host"].as_str())?.key_prefix;
     let base = format!("{api_base}/repos/{repo}");
     let tree_url = reqwest::Url::parse(&format!("{base}/git/trees/HEAD?recursive=1"))?;
     let tree: gr::TreeResponse = get_checked(http, tree_url, auth, None)
@@ -1086,7 +1088,7 @@ async fn sync_github_repo_with_client(
     let (truncated, chosen) = (tree.truncated, gr::choose(tree.tree, &filter));
     let keys: Vec<String> = chosen
         .iter()
-        .map(|e| format!("github:{repo}:{}", e.path))
+        .map(|e| format!("github:{key_prefix}{repo}:{}", e.path))
         .collect();
     let mut stats = SyncStats::default();
     for (entry, key) in chosen.iter().zip(&keys) {
@@ -2051,6 +2053,9 @@ mod source_filename_tests;
 #[path = "github_sync_tests.rs"]
 mod github_sync_tests;
 
+#[cfg(test)]
+#[path = "github_host_tests.rs"]
+mod github_host_tests;
 #[cfg(test)]
 #[path = "github_repo_sync_tests.rs"]
 mod github_repo_sync_tests;

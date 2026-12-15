@@ -248,6 +248,7 @@ export interface SourceView {
     repo?: string;
     /** github_issues: a PR is also an issue in the GitHub model, not collected by default */
     include_pull_requests?: boolean;
+    host?: string;
     /** gitlab_issues: merge requests are not collected by default, same reason as GitHub PRs */
     include_merge_requests?: boolean;
     /** github_repo / gitlab_repo: when given, it replaces the default glob list entirely (markdown; hidden directories, node_modules, vendor) */
