@@ -35,11 +35,12 @@ fn voice(payload: &str) -> (Option<String>, String) {
         return (None, plain_text(payload));
     };
     let name = tag.split_once(' ').map_or("", |(_, name)| name);
-    (Some(plain_text(name)), plain_text(spoken))
+    let name = plain_text(name);
+    ((!name.is_empty()).then_some(name), plain_text(spoken))
 }
 
 fn plain_text(markup: &str) -> String {
-    decode_entities(&strip_tags(markup))
+    crate::mineru::without_nul(&decode_entities(&strip_tags(markup)))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -125,9 +126,13 @@ fn cue_times(number: usize, timing: &str) -> anyhow::Result<(u64, u64)> {
 fn clock_ms(clock: &str) -> Option<u64> {
     let (whole, millis) = clock.split_once('.')?;
     let seconds = whole.split(':').try_fold(0u64, |total, part| {
-        Some(total * 60 + part.parse::<u64>().ok()?)
+        total
+            .checked_mul(60)?
+            .checked_add(part.parse::<u64>().ok()?)
     })?;
-    Some(seconds * 1000 + millis.parse::<u64>().ok()?)
+    seconds
+        .checked_mul(1000)?
+        .checked_add(millis.parse::<u64>().ok()?)
 }
 
 #[cfg(test)]
@@ -203,6 +208,36 @@ mod tests {
             "Cue 2 ends before it starts: 00:00:05.000 --> 00:00:04.000"
         );
         assert!(err.is::<Unreadable>());
+    }
+
+    #[test]
+    fn a_cue_time_too_large_for_milliseconds_refuses_the_file() {
+        let timing = "99999999999999999:00:00.000 --> 99999999999999999:00:01.000";
+        let vtt = format!("WEBVTT\n\n{timing}\n<v Jan Stoffregen>Morning.</v>\n");
+        let err = reading(vtt.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), format!("Invalid cue timing: {timing}"));
+        assert!(err.is::<Unreadable>());
+    }
+
+    #[test]
+    fn nul_characters_are_dropped_from_cue_text() {
+        let vtt =
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Jan Stoffregen>Mor&#0;ning\u{0}.</v>\n";
+        let r = reading(vtt.as_bytes()).unwrap();
+        assert_eq!(r.text, "Jan Stoffregen: Morning.");
+    }
+
+    #[test]
+    fn an_empty_voice_tag_reads_without_prefix() {
+        let vtt = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:02.500\n<v>Hello.</v>\n\n\
+00:00:03.000 --> 00:00:04.200\n<v >Again.</v>\n";
+        let r = reading(vtt.as_bytes()).unwrap();
+        assert_eq!(r.text, "Hello. Again.");
+        assert_eq!(
+            r.chunk(300)[0].provenance.anchor,
+            Some(json!({ "start_ms": 1000, "end_ms": 4200, "speaker": [] }))
+        );
     }
 
     #[test]
