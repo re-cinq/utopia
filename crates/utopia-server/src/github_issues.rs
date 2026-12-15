@@ -446,6 +446,10 @@ impl GithubApi {
     }
 }
 
+pub(crate) fn normalized_host(host: Option<&str>) -> anyhow::Result<String> {
+    Ok(github_api(host)?.host().to_string())
+}
+
 pub(crate) fn github_api(host: Option<&str>) -> anyhow::Result<GithubApi> {
     let raw = host.map(str::trim).unwrap_or_default();
     if raw.is_empty() {

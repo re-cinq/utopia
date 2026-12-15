@@ -1,5 +1,5 @@
 //! Signatures are real HMAC-SHA256 values over the raw delivery bytes.
-use super::signature_matches;
+use super::{signature_matches, wakes};
 use crate::github_app::{tests::load, GithubApp, GithubApps};
 use serde_json::{json, Value};
 
@@ -119,4 +119,64 @@ fn a_delivery_signed_with_the_previous_secret_is_accepted() {
         DOCUMENTED_BODY,
         Some(DOCUMENTED_HEADER)
     ));
+}
+
+#[test]
+fn a_source_without_a_host_is_on_github_com() {
+    let absent = json!({"repo": "acme/widgets"});
+    let empty = json!({"repo": "acme/widgets", "host": ""});
+
+    let wakes_on = |config: &Value, host| wakes("push", "github_repo", config, host);
+
+    assert_eq!(
+        [
+            wakes_on(&absent, "github.com"),
+            wakes_on(&empty, "github.com"),
+            wakes_on(&absent, "acme.ghe.com"),
+            wakes_on(&empty, "acme.ghe.com"),
+        ],
+        [true, true, false, false]
+    );
+}
+
+#[test]
+fn a_source_with_an_unusable_host_never_wakes() {
+    let wakes_on = |host: &str| {
+        let config = json!({"repo": "acme/widgets", "host": host});
+        wakes("push", "github_repo", &config, host)
+    };
+
+    assert_eq!([wakes_on("http://x"), wakes_on("x/y")], [false, false]);
+}
+
+#[test]
+fn include_pull_requests_must_be_true_not_just_present() {
+    let wakes_with = |flag: Value| {
+        let config = json!({"repo": "acme/widgets", "include_pull_requests": flag});
+        wakes("pull_request", "github_issues", &config, "github.com")
+    };
+
+    assert_eq!(
+        [
+            wakes_with(json!("true")),
+            wakes_with(json!(1)),
+            wakes_with(Value::Null),
+            wakes_with(json!(true)),
+        ],
+        [false, false, false, true]
+    );
+}
+
+#[test]
+fn an_unknown_event_wakes_nothing() {
+    let config = json!({"repo": "acme/widgets", "include_pull_requests": true});
+
+    let woken: Vec<bool> = ["release", "star"]
+        .into_iter()
+        .flat_map(|event| {
+            ["github_repo", "github_issues"].map(|kind| wakes(event, kind, &config, "github.com"))
+        })
+        .collect();
+
+    assert_eq!(woken, [false; 4]);
 }

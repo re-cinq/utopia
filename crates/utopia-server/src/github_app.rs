@@ -42,7 +42,8 @@ impl GithubApps {
     }
 
     pub fn for_host(&self, host: &str) -> Option<&ConfiguredApp> {
-        self.0.get(&normalized_host(host).ok()?)
+        self.0
+            .get(&crate::github_issues::normalized_host(Some(host)).ok()?)
     }
 }
 
@@ -54,12 +55,6 @@ struct AppConfig {
     private_key: String,
     webhook_secret: String,
     webhook_secret_previous: Option<String>,
-}
-
-fn normalized_host(host: &str) -> anyhow::Result<String> {
-    Ok(crate::github_issues::github_api(Some(host))?
-        .host()
-        .to_string())
 }
 
 /// Reads the Apps named by `UTOPIA_GITHUB_APPS_FILE`; no path means no Apps.

@@ -38,6 +38,7 @@ struct Fixture {
     pool: sqlx::PgPool,
     state: AppState,
     host: String,
+    repo: String,
     _dir: tempfile::TempDir,
 }
 
@@ -58,6 +59,7 @@ impl Fixture {
             pool,
             state,
             host,
+            repo: format!("acme/repo-{}", &run[20..]),
             _dir: dir,
         }))
     }
@@ -119,9 +121,89 @@ impl Fixture {
         .await
     }
 
+    /// A source of its own KB, reading this fixture's repo on `host` unless the config says otherwise
+    async fn add_source(&self, kind: &str, config: Value) -> anyhow::Result<Uuid> {
+        let (org, ws, kb, source) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let org_name = format!("webhook-wake-{}", self.host);
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES('{org}','{org_name}');
+             INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','webhook-wake');
+             INSERT INTO knowledge_bases(id,workspace_id,name) VALUES('{kb}','{ws}','webhook-wake');"
+        ))
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("INSERT INTO sources(id,kb_id,kind,name,config) VALUES($1,$2,$3,'fixture',$4)")
+            .bind(source)
+            .bind(kb)
+            .bind(kind)
+            .bind(config)
+            .execute(&self.pool)
+            .await?;
+        Ok(source)
+    }
+
+    async fn reads_repo(&self, kind: &str) -> anyhow::Result<Uuid> {
+        self.add_source(kind, json!({"repo": self.repo, "host": self.host}))
+            .await
+    }
+
+    /// The sync jobs waiting for these sources, one entry per job
+    async fn sync_jobs(&self, sources: &[Uuid]) -> anyhow::Result<Vec<Uuid>> {
+        let mut queued: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT (payload->>'source_id')::uuid FROM jobs
+              WHERE kind = 'sync_source' AND (payload->>'source_id')::uuid = ANY($1)",
+        )
+        .bind(sources)
+        .fetch_all(&self.pool)
+        .await?;
+        queued.sort();
+        Ok(queued)
+    }
+
+    async fn content_event(
+        &self,
+        event: &str,
+        delivery: &str,
+        repo: &str,
+        extra: Value,
+    ) -> StatusCode {
+        let mut payload = json!({"repository": {"full_name": repo, "default_branch": "main"}});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        self.post(
+            &self.host,
+            Some(event),
+            Some(delivery),
+            APP_SECRET,
+            &payload,
+        )
+        .await
+    }
+
+    async fn push_to_main(&self, repo: &str) -> StatusCode {
+        self.content_event(
+            "push",
+            &Uuid::now_v7().to_string(),
+            repo,
+            json!({"ref": "refs/heads/main"}),
+        )
+        .await
+    }
+
     async fn cleanup(&self) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM github_installations WHERE host = $1")
             .bind(&self.host)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM organizations WHERE name = $1")
+            .bind(format!("webhook-wake-{}", self.host))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -308,5 +390,283 @@ async fn installation_created_records_it_without_an_installer() -> anyhow::Resul
             vec![None]
         )
     );
+    Ok(())
+}
+
+macro_rules! fixture {
+    () => {
+        match Fixture::new().await? {
+            Some(fixture) => fixture,
+            None => return Ok(()),
+        }
+    };
+}
+
+#[tokio::test]
+async fn a_push_to_a_non_default_branch_enqueues_nothing() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+
+    let status = fx
+        .content_event(
+            "push",
+            &Uuid::now_v7().to_string(),
+            &fx.repo,
+            json!({"ref": "refs/heads/feature"}),
+        )
+        .await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!((status, jobs), (StatusCode::ACCEPTED, Vec::<Uuid>::new()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_issues_event_does_not_wake_a_github_repo_source() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+
+    fx.content_event(
+        "issues",
+        &Uuid::now_v7().to_string(),
+        &fx.repo,
+        json!({"action": "opened"}),
+    )
+    .await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_push_does_not_wake_a_github_issues_source() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_issues").await?;
+
+    fx.push_to_main(&fx.repo).await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pull_request_event_does_not_wake_a_source_that_skips_pull_requests() -> anyhow::Result<()>
+{
+    let fx = fixture!();
+    let default_config = fx.reads_repo("github_issues").await?;
+    let explicit_off = fx
+        .add_source(
+            "github_issues",
+            json!({"repo": fx.repo, "host": fx.host, "include_pull_requests": false}),
+        )
+        .await?;
+
+    fx.content_event(
+        "pull_request",
+        &Uuid::now_v7().to_string(),
+        &fx.repo,
+        json!({"action": "opened"}),
+    )
+    .await;
+
+    let jobs = fx.sync_jobs(&[default_config, explicit_off]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_for_a_repo_on_another_host_enqueues_nothing() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx
+        .add_source(
+            "github_repo",
+            json!({"repo": fx.repo, "host": "acme.ghe.com"}),
+        )
+        .await?;
+
+    fx.push_to_main(&fx.repo).await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_for_another_repo_enqueues_nothing() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+
+    fx.push_to_main(&format!("{}-other", fx.repo)).await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, Vec::<Uuid>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_already_queued_source_is_not_queued_twice() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+
+    fx.push_to_main(&fx.repo).await;
+    fx.push_to_main(&fx.repo).await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, vec![source]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_delivery_does_not_wake_anything_twice() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+    let delivery = Uuid::now_v7().to_string();
+
+    let first = fx
+        .content_event(
+            "push",
+            &delivery,
+            &fx.repo,
+            json!({"ref": "refs/heads/main"}),
+        )
+        .await;
+    sqlx::query("UPDATE sources SET last_sync_status = 'ok' WHERE id = $1")
+        .bind(source)
+        .execute(&fx.pool)
+        .await?;
+    let second = fx
+        .content_event(
+            "push",
+            &delivery,
+            &fx.repo,
+            json!({"ref": "refs/heads/main"}),
+        )
+        .await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(
+        (first, second, jobs),
+        (StatusCode::ACCEPTED, StatusCode::OK, vec![source])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_push_wakes_exactly_the_matching_sources() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let mut matching = vec![
+        fx.reads_repo("github_repo").await?,
+        fx.reads_repo("github_repo").await?,
+    ];
+    matching.sort();
+    let issues = fx.reads_repo("github_issues").await?;
+    let other_repo = fx
+        .add_source(
+            "github_repo",
+            json!({"repo": format!("{}-other", fx.repo), "host": fx.host}),
+        )
+        .await?;
+
+    let status = fx.push_to_main(&fx.repo).await;
+
+    let jobs = fx
+        .sync_jobs(&[matching[0], matching[1], issues, other_repo])
+        .await?;
+    fx.cleanup().await?;
+    assert_eq!((status, jobs), (StatusCode::ACCEPTED, matching));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_issue_comment_wakes_the_issues_source() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_issues").await?;
+
+    fx.content_event(
+        "issue_comment",
+        &Uuid::now_v7().to_string(),
+        &fx.repo,
+        json!({"action": "created"}),
+    )
+    .await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, vec![source]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pull_request_wakes_a_source_that_reads_pull_requests() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx
+        .add_source(
+            "github_issues",
+            json!({"repo": fx.repo, "host": fx.host, "include_pull_requests": true}),
+        )
+        .await?;
+
+    fx.content_event(
+        "pull_request",
+        &Uuid::now_v7().to_string(),
+        &fx.repo,
+        json!({"action": "opened"}),
+    )
+    .await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, vec![source]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repo_named_in_other_case_still_wakes_its_source() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx
+        .add_source(
+            "github_repo",
+            json!({"repo": fx.repo.replace("acme/", "Acme/").to_uppercase(), "host": fx.host}),
+        )
+        .await?;
+
+    fx.push_to_main(&fx.repo).await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, vec![source]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_push_without_a_default_branch_enqueues_nothing_and_is_acknowledged() -> anyhow::Result<()>
+{
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+    let payload = json!({"ref": "refs/heads/main", "repository": {"full_name": fx.repo}});
+
+    let status = fx
+        .post(
+            &fx.host,
+            Some("push"),
+            Some(&Uuid::now_v7().to_string()),
+            APP_SECRET,
+            &payload,
+        )
+        .await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!((status, jobs), (StatusCode::ACCEPTED, Vec::<Uuid>::new()));
     Ok(())
 }
