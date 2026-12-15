@@ -39,6 +39,12 @@ oidc:
 googleDrive:
   enabled: false
 
+# A Secret holding apps.json: one GitHub App per host, with its id, slug,
+# private key and webhook secret (RC-074). Empty means no App: GitHub sources
+# read with the token pasted into them, as before.
+githubApps:
+  secretName: ""
+
 resources:
   requests: { cpu: 250m, memory: 512Mi }
   limits: { cpu: "1", memory: 2Gi }
