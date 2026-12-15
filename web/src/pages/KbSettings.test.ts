@@ -13,7 +13,7 @@ const hooks = vi.hoisted(() => ({
   kbId: "kb-a",
   data: undefined as Kb | undefined,
   query: undefined as { queryFn: () => Promise<Kb> } | undefined,
-  invalidate: vi.fn(),
+  invalidates: undefined as readonly string[] | undefined,
   states: [] as unknown[],
   dependencies: [] as Array<readonly unknown[]>,
   effects: [] as Array<() => void>,
@@ -45,7 +45,7 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
 }));
 vi.mock("@tanstack/react-query", () => ({
-  useQueryClient: () => ({ invalidateQueries: hooks.invalidate }),
+  useQueryClient: () => ({}),
   useQuery: (query: { queryKey: string[]; queryFn: () => Promise<Kb> }) => {
     if (query.queryKey[0] !== "kbOne") return { data: { failed: 0 } };
     hooks.query = query;
@@ -54,7 +54,9 @@ vi.mock("@tanstack/react-query", () => ({
   useMutation: (options: {
     mutationFn: (patch: Record<string, unknown>) => Promise<unknown>;
     onSuccess: (result: unknown) => void;
+    meta?: { invalidates?: readonly string[] };
   }) => {
+    if (options.meta) hooks.invalidates = options.meta.invalidates;
     const [status, setStatus] = useState({ isPending: false, isSuccess: false });
     return {
       ...status,
@@ -84,7 +86,6 @@ beforeEach(() => {
     kbId: initial.id, data: undefined, query: undefined,
     states: [], dependencies: [], effects: [], saving: undefined,
   });
-  hooks.invalidate.mockReset();
   vi.spyOn(api, "kbDetail").mockImplementation(async () => ({ ...server }));
   vi.spyOn(api, "updateKb").mockImplementation(async (_id, patch) => {
     server = { ...server, ...patch };
@@ -133,9 +134,7 @@ async function save(title: string) {
   expect(button.disabled).toBe(false);
   button.onClick!({} as Parameters<NonNullable<ComponentProps<typeof Button>["onClick"]>>[0]);
   await hooks.saving;
-  expect(hooks.invalidate.mock.calls).toEqual([
-    [{ queryKey: ["kbOne", hooks.kbId] }], [{ queryKey: ["kbs"] }],
-  ]);
+  expect(hooks.invalidates).toEqual(["session"]);
   await refresh();
 }
 

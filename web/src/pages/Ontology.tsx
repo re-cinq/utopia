@@ -43,6 +43,7 @@ import {
 import { OntologyTables, treeParent } from "./ontologyTables";
 import { S } from "../i18n";
 import { useKb } from "../kb";
+import { invalidateDomains } from "../queryClient";
 import { toast } from "../toast";
 import { EvidenceCard } from "../components/EvidenceCard";
 import { fmtObjectValue } from "../objectValue";
@@ -53,6 +54,7 @@ import {
   AttributeDialog,
   ClassDialog,
   ConnectDialog,
+  ONTOLOGY_EDIT_DOMAINS,
   PropertyDialog,
 } from "./ontologyDialogs";
 import {
@@ -234,11 +236,6 @@ export function Ontology() {
     enabled: !!kb,
   });
 
-  const refresh = () => {
-    queryClient.invalidateQueries({ queryKey: ["ontology", kb?.id] });
-    // After accepting or rejecting, the two numbers for "what the ontology still lacks" also change
-    queryClient.invalidateQueries({ queryKey: ["questionReport", kb?.id] });
-  };
   // Errors go uniformly through the global toast, no longer through an inline error row on the page
   const onError = (e: unknown) => toast.error((e as Error).message);
 
@@ -249,6 +246,7 @@ export function Ontology() {
   // which is more annoying than not popping up at all
   const runCheck = useMutation({
     mutationFn: () => api.runConsistencyCheck(kb!.id),
+    meta: { invalidates: ["review"] },
     onSuccess: (r) => {
       if (r.defects_new > 0) {
         toast.info(S.ontology.schemaCheckDefects(r.defects_new), {
@@ -260,10 +258,7 @@ export function Ontology() {
     },
     // A failure of the check itself must not cover up "saved successfully": the ontology write has already landed on disk, and silent retry is left to the next change
   });
-  const afterOntologyChange = () => {
-    refresh();
-    runCheck.mutate();
-  };
+  const afterOntologyChange = () => runCheck.mutate();
 
   if (!kb) return <Loading>{S.nav.loading}</Loading>;
   if (data.isError) return <div role="alert" className="p-8 text-body text-danger">{(data.error as Error).message}</div>;
@@ -511,11 +506,11 @@ export function Ontology() {
           <div>
             {sel.kind === "import" ? (
               <div>
-                <ImportPanel kbId={kb.id} onChanged={refresh} onError={onError} />
+                <ImportPanel kbId={kb.id} onError={onError} />
               </div>
             ) : sel.kind === "refine" ? (
               <div>
-                <RefinePanel kbId={kb.id} onChanged={refresh} onError={onError} />
+                <RefinePanel kbId={kb.id} onError={onError} />
               </div>
             ) : sel.kind === "uniqueness" ? (
               <div>
@@ -526,7 +521,7 @@ export function Ontology() {
                   pending={uniqueness.isPending}
                   onChanged={() => {
                     uniqueness.refetch();
-                    refresh();
+                    invalidateDomains(queryClient, ONTOLOGY_EDIT_DOMAINS, kb.id);
                   }}
                   onError={onError}
                 />
@@ -549,7 +544,6 @@ export function Ontology() {
                 <MissesPanel
                   key={kb.id}
                   kbId={kb.id}
-                  onChanged={refresh}
                   onError={onError}
                 />
                 <QuestionsPanel kbId={kb.id} onError={onError} />
@@ -1609,11 +1603,9 @@ function PropertyDefinition({
  */
 function RefinePanel({
   kbId,
-  onChanged,
   onError,
 }: {
   kbId: string;
-  onChanged: () => void;
   onError: (e: Error) => void;
 }) {
   const [preview, setPreview] = useState<TypeSuggestion[] | null>(null);
@@ -1629,10 +1621,10 @@ function RefinePanel({
   });
   const run = useMutation({
     mutationFn: () => api.typeResolutionApply(kbId),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (d) => {
       setOutcome(d);
       setPreview(null);
-      onChanged();
     },
     onError,
   });
@@ -1642,18 +1634,16 @@ function RefinePanel({
       to_type_id: string;
       entity_ids: string[];
     }) => api.approveRefinement(kbId, v),
-    onSuccess: () => {
-      toast.success(S.toast.saved);
-      onChanged();
-    },
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
+    onSuccess: () => toast.success(S.toast.saved),
     onError,
   });
   const undo = useMutation({
     mutationFn: (batch: string) => api.typeResolutionUndo(kbId, batch),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (d) => {
       toast.success(S.ontology.refineUndone(d.reverted));
       setOutcome(null);
-      onChanged();
     },
     onError,
   });
@@ -2070,7 +2060,6 @@ function QuestionsPanel({
   kbId: string;
   onError: (e: unknown) => void;
 }) {
-  const qc = useQueryClient();
   // After calling the agent, wait for it to ask questions: look again every few seconds, and stop once a proposed one appears
   const [awaiting, setAwaiting] = useState<{ since: number; had: number } | null>(null);
   const questions = useQuery({
@@ -2088,10 +2077,6 @@ function QuestionsPanel({
     if (now > awaiting.had || Date.now() - awaiting.since > 120_000) setAwaiting(null);
   }, [awaiting, questions.data]);
   const [draft, setDraft] = useState("");
-  const refresh = () => {
-    qc.invalidateQueries({ queryKey: ["questions", kbId] });
-    qc.invalidateQueries({ queryKey: ["questionReport", kbId] });
-  };
   const askForQuestions = useMutation({
     mutationFn: () => api.proposeQuestions(kbId),
     onSuccess: () => {
@@ -2106,30 +2091,28 @@ function QuestionsPanel({
   const decide = useMutation({
     mutationFn: ({ q, status }: { q: CompetencyQuestion; status: "accepted" | "rejected" }) =>
       api.updateQuestion(kbId, q.id, { status }),
-    onSuccess: refresh,
+    meta: { invalidates: ["ontology_proposals"] },
     onError,
   });
   const add = useMutation({
     mutationFn: (question: string) => api.createQuestion(kbId, { question }),
+    meta: { invalidates: ["ontology_proposals"] },
     onSuccess: () => {
       toast.success(S.ontology.questionAdded);
       setDraft("");
-      refresh();
     },
     onError,
   });
   const retire = useMutation({
     mutationFn: (q: CompetencyQuestion) =>
       api.updateQuestion(kbId, q.id, { status: "retired" }),
-    onSuccess: () => {
-      toast.success(S.ontology.questionRetired);
-      refresh();
-    },
+    meta: { invalidates: ["ontology_proposals"] },
+    onSuccess: () => toast.success(S.ontology.questionRetired),
     onError,
   });
   const remove = useMutation({
     mutationFn: (q: CompetencyQuestion) => api.deleteQuestion(kbId, q.id),
-    onSuccess: refresh,
+    meta: { invalidates: ["ontology_proposals"] },
     onError,
   });
   const rows = (questions.data ?? []).filter((q) => q.status !== "rejected");
@@ -2276,11 +2259,9 @@ function QuestionsPanel({
 
 function MissesPanel({
   kbId,
-  onChanged,
   onError,
 }: {
   kbId: string;
-  onChanged: () => void;
   onError: (e: unknown) => void;
 }) {
   // How much the documents say that the ontology still cannot hold (the two things the agent reads): an empty ontology does not mean "the corpus is covered"
@@ -2290,14 +2271,13 @@ function MissesPanel({
   }).data?.uncovered;
   const queryClient = useQueryClient();
   const proposalKey = ["storedProposals", kbId];
-  // Poll briefly for the first visible result. Each committed round also refreshes this query through the KB event stream.
+  // Each committed round refreshes this query through the KB event stream, which also ends the wait
   const [awaitingAgent, setAwaitingAgent] = useState<{
     before: OntologyProposals | undefined;
   } | null>(null);
   const { data: proposals } = useQuery({
     queryKey: proposalKey,
     queryFn: () => api.storedProposals(kbId),
-    refetchInterval: awaitingAgent ? 4000 : false,
   });
   useEffect(() => {
     if (awaitingAgent && proposals !== awaitingAgent.before && proposalCount(proposals) > 0) {
@@ -2320,19 +2300,6 @@ function MissesPanel({
     onError,
   });
   type Section = "map_to" | "entity_types" | "relation_types" | "attribute_types";
-  const drop = async (section: Section, key: string) => {
-    // Discard any response started before the decision so it cannot put the decided proposal back.
-    await queryClient.cancelQueries({ queryKey: proposalKey });
-    queryClient.setQueryData<OntologyProposals>(
-      proposalKey,
-      (prev) =>
-        prev && {
-          ...prev,
-          [section]: (prev[section] ?? []).filter((x) => x.key !== key),
-        },
-    );
-    void queryClient.invalidateQueries({ queryKey: proposalKey });
-  };
   // Rejecting, even with a reason: changing the status does not delete the row, and the reason is something the next round of the agent can read (0061)
   const rejectProposal = useMutation({
     mutationFn: ({
@@ -2344,10 +2311,8 @@ function MissesPanel({
       key: string;
       reason?: string;
     }) => api.decideProposal(kbId, section, key, "rejected", reason),
-    onSuccess: async (_d, v) => {
-      toast.success(S.ontology.rejectedProposal);
-      await drop(v.section, v.key);
-    },
+    meta: { invalidates: ["ontology_proposals"] },
+    onSuccess: () => toast.success(S.ontology.rejectedProposal),
     onError,
   });
   const reject = (section: Section, key: string) => {
@@ -2358,12 +2323,11 @@ function MissesPanel({
   const adopt = useMutation({
     mutationFn: ({ section, key }: { section: Section; key: string }) =>
       api.adoptProposal(kbId, section, key),
-    onSuccess: async (d, v) => {
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
+    onSuccess: (d, v) => {
       // When reusing, anything a person decided differently after the agent read it is kept as the person left it and not written: say so, otherwise once the card goes it looks as if everything was written
       if (d.skipped.length > 0) toast.info(S.ontology.adoptKept(d.skipped.length));
       else toast.success(v.section === "map_to" ? S.toast.saved : S.toast.added);
-      await drop(v.section, v.key);
-      onChanged();
     },
     onError,
   });
@@ -2499,11 +2463,9 @@ function MissesPanel({
 
 function ImportPanel({
   kbId,
-  onChanged,
   onError,
 }: {
   kbId: string;
-  onChanged: () => void;
   onError: (e: unknown) => void;
 }) {
   const [file, setFile] = useState<File | null>(null);
@@ -2527,6 +2489,7 @@ function ImportPanel({
 
   const apply = useMutation({
     mutationFn: (f: File) => api.applyOntologyImport(kbId, f),
+    meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (res) => {
       const p = res.plan;
       toast.success(
@@ -2538,7 +2501,6 @@ function ImportPanel({
       setFile(null);
       preview.reset();
       queryClient.invalidateQueries({ queryKey: ["ontology-imports", kbId] });
-      onChanged();
     },
     onError,
   });

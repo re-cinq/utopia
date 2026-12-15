@@ -192,6 +192,7 @@ pub async fn mount(
         .into());
     }
     utopia_store::datasources::mount(&state.pool, kb_id, ds_id).await?;
+    state.emit_source(kb_id);
     // Mounting ingests the schema: Chat can retrieve the table structure before writing SQL
     //
     // **If this step fails, it must not be reported as a mount failure.** The row above has already been written to kb_data_sources,
@@ -229,6 +230,7 @@ pub async fn unmount(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Admin).await?;
     utopia_store::datasources::unmount(&state.pool, kb_id, ds_id).await?;
+    state.emit_source(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -244,7 +246,10 @@ pub async fn sync_schema(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Admin).await?;
     match sync_schema_doc(&state, kb_id, ds_id).await {
-        Ok(synced) => Ok(Json(json!({ "ok": true, "schema_tables": synced }))),
+        Ok(synced) => {
+            state.emit_source(kb_id);
+            Ok(Json(json!({ "ok": true, "schema_tables": synced })))
+        }
         Err(e) => {
             let name = source_name(&state, ds_id).await;
             crate::alerting::observe_schema_sync_failure(&state, kb_id, ds_id, &name, &e).await;

@@ -37,6 +37,7 @@ import { ReviewOverview } from "./ReviewOverview";
 import { S } from "../i18n";
 import { useKb, useKbId } from "../kb";
 import { toast } from "../toast";
+import type { Domain } from "../queryGroups";
 import { usePendingIds } from "../usePendingIds";
 import {
   Button,
@@ -63,6 +64,8 @@ const DUP_PAGE = 6;
 const FACT_PAGE = 10;
 const MERGE_PAGE = 10;
 const CONFLICT_PAGE = 8;
+const DECISION_DOMAINS: readonly Domain[] = ["review", "pending", "graph"];
+const MERGE_DOMAINS: readonly Domain[] = [...DECISION_DOMAINS, "document"];
 
 export function DuplicateReviewPager({
   totals,
@@ -121,11 +124,8 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
   const queryClient = useQueryClient();
   const remove = useMutation({
     mutationFn: (factId: string) => api.rejectFact(kbId, factId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
-      queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
-      toast.success(S.graph.nameRemoved);
-    },
+    meta: { invalidates: DECISION_DOMAINS },
+    onSuccess: () => toast.success(S.graph.nameRemoved),
     onError: (err: Error) => toast.error(err.message),
   });
   const glossary = useQuery({ queryKey: ["glossary", kbId], queryFn: () => api.glossary(kbId) });
@@ -151,11 +151,9 @@ function NameExamples({ names, selectedFactId, toggle }: { names: NameExample[] 
       });
       await api.rejectFact(kbId, factId);
     },
+    meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => {
       resetRemoval();
-      queryClient.invalidateQueries({ queryKey: ["review", kbId] });
-      queryClient.invalidateQueries({ queryKey: ["reviewSummary", kbId] });
-      queryClient.invalidateQueries({ queryKey: ["glossary", kbId] });
       toast.success(S.graph.nameRemoved);
     },
     onError: (err: Error) => toast.error(err.message),
@@ -1729,13 +1727,6 @@ export function Review() {
     enabled: !!kb && (sel ?? "overview") === "overview",
   });
 
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: ["review", kb?.id] });
-    queryClient.invalidateQueries({ queryKey: ["reviewSummary", kb?.id] });
-    queryClient.invalidateQueries({ queryKey: ["reviewHistory", kb?.id] });
-    queryClient.invalidateQueries({ queryKey: ["graph"] });
-  };
-
   const decide = useMutation({
     mutationKey: ["review-decide", kb?.id],
     mutationFn: ({
@@ -1747,11 +1738,9 @@ export function Review() {
       action: "merge" | "keep";
       options?: DecideReviewOptions;
     }) => api.decideReview(kb!.id, id, action, options),
+    meta: { invalidates: MERGE_DOMAINS },
     onError: (err: Error) => toast.error(err.message),
-    onSettled: () => {
-      invalidate();
-      queryClient.invalidateQueries({ queryKey: ["glossary", kb?.id] });
-    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["glossary", kb?.id] }),
   });
   const pendingDecisions = usePendingIds(["review-decide", kb?.id]);
   const pendingAgentAnswers = usePendingIds(["review-agent-answer", kb?.id]);
@@ -1781,8 +1770,8 @@ export function Review() {
       action: "merge" | "keep" | "revert";
       rationale?: string;
     }) => api.agentAnswer(kb!.id, id, action, rationale),
+    meta: { invalidates: MERGE_DOMAINS },
     onError: (e) => toast.error((e as Error).message),
-    onSettled: invalidate,
   });
   // Batch decisions: one action per batch; on return, each is reported as done or not; those not done stay in the list, those done disappear
   const batch = useMutation({
@@ -1795,6 +1784,7 @@ export function Review() {
       action: "merge" | "keep";
       rationale?: string;
     }) => api.reviewBatch(kb!.id, ids, action, rationale),
+    meta: { invalidates: MERGE_DOMAINS },
     onSuccess: (r) => {
       const failed = r.outcomes.filter((o) => o.error).length;
       if (failed > 0) toast.error(S.review.batchDone(r.decided, failed));
@@ -1804,7 +1794,6 @@ export function Review() {
     onSettled: () => {
       setPicked(new Set());
       setBatchWhy("");
-      invalidate();
     },
   });
   const factAction = useMutation({
@@ -1819,8 +1808,8 @@ export function Review() {
       action === "confirm"
         ? api.confirmFact(kb!.id, id)
         : api.rejectFact(kb!.id, id),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (err: Error) => toast.error(err.message),
-    onSettled: invalidate,
   });
   // Facts awaiting a nod (0015): confirming lands them in the ledger; rejecting is recorded in rejected_facts
   // Nodding is an action that writes the graph: a Viewer sees the proposal but not the buttons (same threshold as the server's Editor check)
@@ -1834,11 +1823,8 @@ export function Review() {
       id: string;
       action: "confirm" | "reject";
     }) => api.decidePending(kb!.id, id, action),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (err: Error) => toast.error(err.message),
-    onSettled: () => {
-      invalidate();
-      queryClient.invalidateQueries({ queryKey: ["pending", kb?.id] });
-    },
   });
   const defectAction = useMutation({
     mutationKey: ["review-defect", kb?.id],
@@ -1849,8 +1835,8 @@ export function Review() {
       id: string;
       resolution: "fixed" | "accepted";
     }) => api.decideDefect(kb!.id, id, resolution),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (err: Error) => toast.error(err.message),
-    onSettled: invalidate,
   });
   const alignmentPhraseAction = useMutation({
     mutationKey: ["review-alignment-phrase", kb?.id],
@@ -1867,35 +1853,35 @@ export function Review() {
     }) => api.decideAlignmentPhrase(kb!.id, id, property, direction, marks),
     // 202// 202: the judgment was accepted; the typed graph is recomputed in the background. When done, the `review` / `graph` events refresh
     // the queue and graph; here we only tell the person 'saved', without making up a number
+    meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.review.alignmentAccepted),
     // A binding can be refused, for one when the signature carries too many statements to bind at once: say why
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
-    onSettled: invalidate,
   });
   const alignmentRuleAction = useMutation({
     mutationKey: ["review-alignment-rule", kb?.id],
     mutationFn: ({ id, approve }: { id: string; approve: boolean }) =>
       api.decideAlignmentRule(kb!.id, id, approve),
+    meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.review.alignmentRuleAccepted),
     onError: (err: Error) => toast.error(err.message),
-    onSettled: invalidate,
   });
   const alignmentKindWordAction = useMutation({
     mutationKey: ["review-alignment-kind-word", kb?.id],
     mutationFn: ({ kindWord, cls }: { kindWord: string; cls: string | null }) =>
       api.decideAlignmentKindWord(kb!.id, kindWord, cls),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (e) => toast.error(
       alignmentErrorMessage(e),
     ),
-    onSettled: invalidate,
   });
   const errataAction = useMutation({
     mutationKey: ["review-errata", kb?.id],
     mutationFn: ({ id, approve }: { id: string; approve: boolean }) =>
       api.decideErrata(kb!.id, id, approve),
+    meta: { invalidates: DECISION_DOMAINS },
     onSuccess: () => toast.success(S.review.errataDecided),
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
-    onSettled: invalidate,
   });
   const violationAction = useMutation({
     mutationKey: ["review-violation", kb?.id],
@@ -1908,21 +1894,21 @@ export function Review() {
       resolution: ViolationResolution;
       opts?: DecideOpts;
     }) => api.decideViolation(kb!.id, id, resolution, opts),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
-    onSettled: invalidate,
   });
   // The check is a synchronous pure computation, so mutate directly without queuing. After it runs, leave the report next to the button:
   // **Zero and zero are not the same**: with no axioms, say 'nothing to judge against', not 'no contradictions found'
   const runCheck = useMutation({
     mutationFn: () => api.runConsistencyCheck(kb!.id),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (err: Error) => toast.error(err.message),
-    onSettled: invalidate,
   });
   const revert = useMutation({
     mutationKey: ["review-revert", kb?.id],
     mutationFn: (mergeId: string) => api.revertMerge(kb!.id, mergeId),
+    meta: { invalidates: MERGE_DOMAINS },
     onError: (err: Error) => toast.error(err.message),
-    onSettled: invalidate,
   });
   const conflictAction = useMutation({
     mutationKey: ["review-conflict", kb?.id],
@@ -1944,8 +1930,8 @@ export function Review() {
         new_from: action === "retime_new" ? closeAt : undefined,
         new_from_precision: action === "retime_new" ? closeAtPrecision : undefined,
       }),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
-    onSettled: invalidate,
   });
 
   const closeFactAction = useMutation({
@@ -1959,8 +1945,8 @@ export function Review() {
       validTo: string;
       precision: string;
     }) => api.closeFact(kb!.id, id, validTo, precision),
+    meta: { invalidates: DECISION_DOMAINS },
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
-    onSettled: invalidate,
   });
 
   // **The badge reads the server's COUNT, not the list length.** This is the root of the earlier 'the library has 164, the screen says

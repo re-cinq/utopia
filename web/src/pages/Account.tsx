@@ -1,6 +1,6 @@
 /* Profile page: avatar (initial placeholder), display name, email, change password. */
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { S } from "../i18n";
 import {
@@ -15,7 +15,6 @@ import { SsoAccount } from "./Sso";
 import { fetchMe } from "../authSession";
 
 export function Account() {
-  const queryClient = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: fetchMe });
 
   const [name, setName] = useState<string | null>(null);
@@ -24,8 +23,8 @@ export function Account() {
 
   const saveName = useMutation({
     mutationFn: (n: string) => api.updateMe(n),
+    meta: { invalidates: ["session"] },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["me"] });
       setName(null);
       toast.success(S.toast.saved);
     },

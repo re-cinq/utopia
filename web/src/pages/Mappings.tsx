@@ -8,6 +8,7 @@
 // What moves is the interface, not the logic: judging whether a definition is right requires seeing the table structure, and that lives on this page.
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateDomains } from "../queryClient";
 import { Database, Plug, Plus, Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { api, type ConceptMapping } from "../api";
@@ -108,15 +109,12 @@ export function Mappings() {
     placeholderData: (previous) => previous,
   });
 
-  const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: ["mappings", kb?.id] });
-
   const batch = useMutation({
     mutationFn: ({ ids, status }: { ids: string[]; status: MappingDecision }) =>
       decideMappings(ids, (id) => api.decideMapping(kb!.id, id, status)),
     onSuccess: () => setPicked(new Set()),
     onError: (e: unknown) => toast.error((e as Error).message),
-    onSettled: refresh,
+    onSettled: () => invalidateDomains(queryClient, ["review"], kb!.id),
   });
 
   if (!kb) return <Loading>{S.nav.loading}</Loading>;
@@ -172,7 +170,7 @@ export function Mappings() {
         />
 
       {tab === "sources" ? (
-        <DataSources kbId={kb.id} onExplored={refresh} />
+        <DataSources kbId={kb.id} />
       ) : (
         <div className="space-y-4">
           {/* The filter is a dropdown, not a row of buttons: the four status tiers are "pick one to look at", the same control (Dropdown)
@@ -318,7 +316,6 @@ export function Mappings() {
                       return next;
                     })
                   }
-                  onChanged={refresh}
                 />
               ))}
             </div>
@@ -345,7 +342,6 @@ function MappingRow({
   batchPending,
   onDecisionPending,
   onPick,
-  onChanged,
 }: {
   kbId: string;
   mapping: ConceptMapping;
@@ -353,7 +349,6 @@ function MappingRow({
   batchPending: boolean;
   onDecisionPending: (pending: boolean) => void;
   onPick: (picked: boolean) => void;
-  onChanged: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -361,8 +356,8 @@ function MappingRow({
   const decide = useMutation({
     mutationFn: (s: "confirmed" | "rejected") =>
       api.decideMapping(kbId, m.id, s),
+    meta: { invalidates: ["review"] },
     onMutate: () => onDecisionPending(true),
-    onSuccess: onChanged,
     onError: (e: unknown) => toast.error((e as Error).message),
     onSettled: () => onDecisionPending(false),
   });
@@ -416,10 +411,7 @@ function MappingRow({
         <EditForm
           kbId={kbId}
           mapping={m}
-          onDone={() => {
-            setEditing(false);
-            onChanged();
-          }}
+          onDone={() => setEditing(false)}
           onCancel={() => setEditing(false)}
         />
       ) : (
@@ -492,6 +484,7 @@ function EditForm({
         summary,
         derived,
       }),
+    meta: { invalidates: ["review"] },
     onSuccess: onDone,
     onError: (e: unknown) => toast.error((e as Error).message),
   });
@@ -610,12 +603,9 @@ function RevisionList({
  *  Registering a new connection is still a deployment-level action: admins get a direct entry point, others are pointed to an admin. */
 function DataSources({
   kbId,
-  onExplored,
 }: {
   kbId: string;
-  onExplored: () => void;
 }) {
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const me = useQuery({ queryKey: ["me"], queryFn: fetchMe });
   const mounted = useQuery({
@@ -630,11 +620,10 @@ function DataSources({
   const [notice, setNotice] = useState<string | null>(null);
   // Kept separate from the notice: one says "it succeeded", the other "it succeeded halfway", and the colours differ too
   const [warning, setWarning] = useState<string | null>(null);
-  const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ["kbDataSources", kbId] });
 
   const mount = useMutation({
     mutationFn: (dsId: string) => api.mountDataSource(kbId, dsId),
+    meta: { invalidates: ["source"] },
     // **Mounted, but the schema did not come through, are two different things.** The server replies ok at this point (the source did mount),
     // so we cannot read `schema_tables: 0` as "ingested 0 tables": that would say it succeeded.
     // Say clearly which half failed; the same event also goes to the alerts centre
@@ -643,25 +632,23 @@ function DataSources({
       setNotice(null);
       setWarning(r.schema_error ? S.mapping.schemaFailed : null);
       if (!r.schema_error) setNotice(S.mapping.schemaSynced(r.schema_tables));
-      invalidate();
     },
     onError: (e: unknown) => toast.error((e as Error).message),
   });
   const unmount = useMutation({
     mutationFn: (dsId: string) => api.unmountDataSource(kbId, dsId),
-    onSettled: invalidate,
+    meta: { invalidates: ["source"] },
   });
   const sync = useMutation({
     mutationFn: (dsId: string) => api.syncDataSourceSchema(kbId, dsId),
+    meta: { invalidates: ["source"] },
     onSuccess: (r) => setNotice(S.mapping.schemaSynced(r.schema_tables)),
     onError: (e: unknown) => toast.error((e as Error).message),
   });
   const explore = useMutation({
     mutationFn: () => api.exploreMappings(kbId),
-    onSuccess: () => {
-      setNotice(S.mapping.exploreQueued);
-      onExplored();
-    },
+    meta: { invalidates: ["review"] },
+    onSuccess: () => setNotice(S.mapping.exploreQueued),
     onError: (e: unknown) => toast.error((e as Error).message),
   });
 

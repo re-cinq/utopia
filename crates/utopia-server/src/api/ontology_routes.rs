@@ -466,6 +466,7 @@ pub async fn update_entity_type(
     let _ = reindex_then_align(&state, kb_id, "align_types").await;
     // Reconciliation may have accepted or opened violation rows in the same transaction -- the review queue changed, so say so (0062)
     state.emit_review(kb_id);
+    state.emit_graph(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -488,6 +489,7 @@ pub async fn delete_entity_type(
     .await;
     // Reconciliation may have accepted or opened violation rows in the same transaction -- the review queue changed, so say so (0062)
     state.emit_review(kb_id);
+    state.emit_graph(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -668,6 +670,7 @@ pub async fn update_relation_type(
     .await;
     // Reconciliation may have accepted or opened violation rows in the same transaction -- the review queue changed, so say so (0062)
     state.emit_review(kb_id);
+    state.emit_graph(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -690,6 +693,7 @@ pub async fn delete_relation_type(
     .await;
     // Reconciliation may have accepted or opened violation rows in the same transaction -- the review queue changed, so say so (0062)
     state.emit_review(kb_id);
+    state.emit_graph(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -840,6 +844,7 @@ pub async fn decide_proposal(
         user.id,
     )
     .await?;
+    state.emit_ontology_proposals(kb_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1004,6 +1009,7 @@ pub async fn type_resolution_apply(
                 "left_alone": outcome.left_alone.len(), "batch": outcome.batch }),
     )
     .await;
+    state.emit_graph(kb_id);
     Ok(Json(json!(outcome)))
 }
 
@@ -1025,6 +1031,7 @@ pub async fn type_resolution_undo(
         json!({ "batch": batch_id, "reverted": reverted }),
     )
     .await;
+    state.emit_graph(kb_id);
     Ok(Json(json!({ "reverted": reverted })))
 }
 
@@ -1081,6 +1088,7 @@ pub async fn approve_refinement(
         json!({ "from": req.from_type_id, "to": req.to_type_id, "moved": moved }),
     )
     .await;
+    state.emit_graph(kb_id);
     Ok(Json(json!({ "moved": moved, "batch": batch })))
 }
 

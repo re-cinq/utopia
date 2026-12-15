@@ -2,7 +2,8 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { STREAM_KEYS } from "./queryDefaults";
+import { invalidateDomains } from "./queryClient";
+import { KB_DOMAINS } from "./queryGroups";
 import { api, type Kb, type Workspace } from "./api";
 import { kbStore, wsStore } from "./wsStore";
 
@@ -102,12 +103,10 @@ export function useKb(): {
   const setKb = useCallback(
     (id: string) => {
       kbStore.set(id);
-      // The event stream only subscribes to the current base, so changes in the target base made while nobody was subscribed were never invalidated. These keys are also no longer
+      // The event stream only subscribes to the current base, so changes in the target base made while nobody was subscribed were never invalidated. The streamed keys are also no longer
       // refetched on mount (queryDefaults.ts), so invalidate them once when switching over. The cost is the one
       // round of requests that switching base already incurs today
-      for (const head of STREAM_KEYS) {
-        queryClient.invalidateQueries({ queryKey: [head, id] });
-      }
+      invalidateDomains(queryClient, KB_DOMAINS, id);
       if (currentKbId && currentKbId !== id) {
         navigate({ to: samePageInKb(pathname, currentKbId, id), replace: false });
       }

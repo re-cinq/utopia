@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearch } from "@tanstack/react-router";
+import { invalidateDomains } from "../queryClient";
+import type { Domain } from "../queryGroups";
 import {
   BookOpen,
   History as HistoryIcon,
@@ -56,6 +58,8 @@ import {
 import { GoogleDrivePanel } from "./GoogleDrivePanel";
 
 const PAGE_SIZE = 15;
+const LIBRARY_DOMAINS: readonly Domain[] = ["source", "document"];
+const LIBRARY_GRAPH_DOMAINS: readonly Domain[] = [...LIBRARY_DOMAINS, "graph"];
 
 
 /** The value the scheduler produces: interval and cron are mutually exclusive. */
@@ -384,13 +388,7 @@ export function Library() {
     return m;
   }, [drops.data]);
 
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: ["documents", kb?.id] });
-    queryClient.invalidateQueries({ queryKey: ["docCount", kb?.id] });
-    queryClient.invalidateQueries({ queryKey: ["sources", kb?.id] });
-    // Re-extraction rewrites this document's discard signals, so they are invalidated together with the document
-    queryClient.invalidateQueries({ queryKey: ["extraction-drops", kb?.id] });
-  };
+  const invalidate = () => invalidateDomains(queryClient, LIBRARY_DOMAINS, kb!.id);
 
   // One-click retry of everything that failed in this scope. **Enqueuing item by item is done on the server**: queuing carries
   // other actions (cancelling a running task, clearing incremental markers); going around it would leave half-finished state
@@ -404,10 +402,8 @@ export function Library() {
             ? "none"
             : selection,
       ),
-    onSuccess: (r) => {
-      toast.success(S.library.retryQueued(r.queued));
-      invalidate();
-    },
+    meta: { invalidates: LIBRARY_DOMAINS },
+    onSuccess: (r) => toast.success(S.library.retryQueued(r.queued)),
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -419,42 +415,43 @@ export function Library() {
       );
       return api.upload(kb!.id, Array.from(files), folder?.id);
     },
-    onSuccess: invalidate,
+    meta: { invalidates: LIBRARY_DOMAINS },
   });
   // Deletion is a tombstone (#268): the prompt offers an "Undo", and clicking it brings everything back the same way
   const restore = useMutation({
     mutationFn: (id: string) => api.restoreDocument(id),
-    onSuccess: () => {
-      toast.success(S.library.restored);
-      invalidate();
-    },
+    meta: { invalidates: LIBRARY_DOMAINS },
+    onSuccess: () => toast.success(S.library.restored),
     onError: (e) => toast.error(String(e)),
   });
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteDocument(id),
+    meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: (r, id) => {
       toast.info(S.library.deletedWithFacts(r.invalidated_facts), {
         label: S.library.undo,
         onClick: () => restore.mutate(id),
       });
-      invalidate();
     },
   });
   // Hard delete (#268, second half): a typed confirmation; for a knowledge base admin; cannot be undone
   const [purging, setPurging] = useState<Doc | null>(null);
   const purge = useMutation({
     mutationFn: (id: string) => api.purgeDocument(id),
+    meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: () => {
       setPurging(null);
       toast.success(S.library.purged);
-      invalidate();
     },
     onError: (e) => toast.error(String(e)),
   });
-  const extract = useMutation({ mutationFn: (id: string) => api.extractDocument(id), onSuccess: invalidate });
+  const extract = useMutation({
+    mutationFn: (id: string) => api.extractDocument(id),
+    meta: { invalidates: LIBRARY_DOMAINS },
+  });
   const reprocess = useMutation({
     mutationFn: (id: string) => api.reprocessDocument(id),
-    onSuccess: invalidate,
+    meta: { invalidates: LIBRARY_DOMAINS },
   });
   // The role in this KB: gates the "rebuild graph" entry (starts at KB admin, consistent with the API side)
   const kbDetail = useQuery({
@@ -468,38 +465,36 @@ export function Library() {
 
   const reExtractSource = useMutation({
     mutationFn: (sourceId: string) => api.reExtractSource(kb!.id, sourceId),
+    meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: (r) => {
       toast.success(S.library.queuedDocs(r.queued));
       setReExtracting(false);
-      invalidate();
     },
     onError: (e) => toast.error((e as Error).message),
   });
   const rebuildGraph = useMutation({
     mutationFn: () => api.rebuildGraph(kb!.id),
+    meta: { invalidates: LIBRARY_GRAPH_DOMAINS },
     onSuccess: (r) => {
       toast.success(S.library.rebuildDone(r.entities_removed, r.facts_removed, r.queued));
       setRebuilding(false);
-      invalidate();
     },
     onError: (e) => toast.error((e as Error).message),
   });
   const syncNow = useMutation({
     mutationFn: (sourceId: string) => api.syncSource(kb!.id, sourceId),
-    onSuccess: invalidate,
+    meta: { invalidates: LIBRARY_DOMAINS },
   });
   const removeSource = useMutation({
     mutationFn: (sourceId: string) => api.deleteSource(kb!.id, sourceId),
-    onSuccess: () => {
-      setSelection("all");
-      invalidate();
-    },
+    meta: { invalidates: LIBRARY_DOMAINS },
+    onSuccess: () => setSelection("all"),
   });
   const cleanupMissing = useMutation({
     mutationFn: (sourceId: string) => api.cleanupMissing(kb!.id, sourceId),
+    meta: { invalidates: LIBRARY_DOMAINS },
     onSuccess: (r) => {
       setCleaning(false);
-      invalidate();
       if (r.more) toast.success(S.library.cleanupMore(r.deleted));
     },
   });

@@ -14,7 +14,7 @@
 import { useEffect } from "react";
 import { partialMatchKey, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import { subscribeEvents } from "./eventStream";
-import { STREAM_KEYS } from "./queryDefaults";
+import { KB_DOMAINS, keysFor, type Domain } from "./queryGroups";
 
 /** The merge window. Facts land much more closely spaced than this, so the delay is invisible to the eye */
 export const SETTLE_MS = 300;
@@ -66,7 +66,9 @@ export function useKbEvents(kbId: string | undefined) {
     // The overview is also handed to the fast layer when due: it rides along the window in flight, without flushing other keys early;
     // the ["graph", kbId] added by reconnection already covers it, so there is no extra fetch.
     const overview = createInvalidationCoalescer((key) => push(key), OVERVIEW_SETTLE_MS);
-    const pushGraph = () => {
+    const pushDomains = (...domains: Domain[]) => push(...keysFor(domains, kbId));
+    const pushGraph = (...domains: Domain[]) => {
+      push(...keysFor(domains, kbId).filter(([head]) => head !== "graph"));
       push(["graph", kbId, "neighborhood"]);
       overview.push(["graph", kbId, "overview"]);
     };
@@ -78,27 +80,19 @@ export function useKbEvents(kbId: string | undefined) {
     const unsubscribe = subscribeEvents(
       `/api/v1/kbs/${kbId}/events`,
       {
-        document: () => {
-          push(["documents", kbId]);
-          pushGraph();
-        },
-        graph: () => {
-          push(["ontologyRegressions", kbId]);
-          pushGraph();
-        },
-        // A mapping exploration run also emits review events: the Pending column has to refresh along with it
-        review: () => push(["review", kbId], ["mappings", kbId], ["ontologyRegressions", kbId]),
-        // A sentence extracted a fact awaiting a person's nod (0015): the confirmation card in the chat grows along with it
-        pending: () => push(["pending", kbId], ["review", kbId]),
-        ontology_proposals: () => push(["storedProposals", kbId]),
-        source: () => push(["sources", kbId], ["documents", kbId]),
+        document: () => pushGraph("document"),
+        graph: () => pushGraph("graph"),
+        review: () => pushDomains("review"),
+        pending: () => pushDomains("pending"),
+        ontology_proposals: () => pushDomains("ontology_proposals"),
+        source: () => pushDomains("source"),
         // Alerts come in on this stream (#1028): a page with a base open no longer opens a separate alerts stream
-        alert: () => push(["alerts"]),
+        alert: () => pushDomains("alert"),
       },
       () => {
         // Events are not replayed, and expiry of staleTime does not make a request by itself. After a disconnect, recovery must refetch;
         // the first normal connection is handled by the page's existing read, but if the first connection failed and then recovered, events may be missed too.
-        push(...STREAM_KEYS.map((head) => [head, kbId]), ["alerts"]);
+        pushDomains(...KB_DOMAINS);
         flushAll();
       },
     );

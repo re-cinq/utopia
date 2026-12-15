@@ -1,6 +1,6 @@
 /** A person writes the expectation; the current model binding is never preselected. */
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { S } from "../i18n";
 import { toast } from "../toast";
@@ -15,7 +15,6 @@ export function AddOntologyRegressionDialog({
   isValue: boolean;
   onClose: () => void;
 }) {
-  const qc = useQueryClient();
   const ontology = useQuery({
     queryKey: ["ontology", kbId],
     queryFn: () => api.ontology(kbId),
@@ -35,8 +34,8 @@ export function AddOntologyRegressionDialog({
       relation_type_id: property,
       direction: isValue ? "forward" : direction,
     }),
+    meta: { invalidates: ["review"] },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["ontologyRegressions", kbId] });
       toast.success(S.ontology.caseAdded);
       onClose();
     },

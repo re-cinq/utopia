@@ -157,17 +157,20 @@ export function Members({ workspaceId }: { workspaceId: string }) {
   const setRole_ = useMutation({
     mutationFn: ({ userId, role }: { userId: string; role: string }) =>
       api.setMemberRole(workspaceId, userId, role),
+    meta: { invalidates: ["session"] },
     onSuccess: refresh,
     onError,
   });
   const setSystemAdmin = useMutation({
     mutationFn: ({ userId, isAdmin }: { userId: string; isAdmin: boolean }) =>
       api.adminSetSystemAdmin(userId, isAdmin),
+    meta: { invalidates: ["session"] },
     onSuccess: refresh,
     onError,
   });
   const remove = useMutation({
     mutationFn: (userId: string) => api.removeMember(workspaceId, userId),
+    meta: { invalidates: ["session"] },
     onSuccess: refresh,
     onError,
   });
@@ -179,6 +182,7 @@ export function Members({ workspaceId }: { workspaceId: string }) {
   );
   const deactivate = useMutation({
     mutationFn: (userId: string) => api.adminDeactivateUser(userId),
+    meta: { invalidates: ["session"] },
     onSuccess: () => {
       refresh();
       queryClient.invalidateQueries({ queryKey: ["deactivatedUsers"] });
@@ -187,10 +191,10 @@ export function Members({ workspaceId }: { workspaceId: string }) {
   });
   const revive = useMutation({
     mutationFn: (userId: string) => api.adminReactivateUser(userId),
+    meta: { invalidates: ["session"] },
     onSuccess: () => {
       refresh();
       queryClient.invalidateQueries({ queryKey: ["deactivatedUsers"] });
-      queryClient.invalidateQueries({ queryKey: ["orgUsers"] });
     },
     onError,
   });
@@ -473,7 +477,6 @@ function CreateUserDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: () => void;
 }) {
-  const queryClient = useQueryClient();
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
@@ -483,12 +486,12 @@ function CreateUserDialog({
   const create = useMutation({
     mutationFn: () =>
       api.adminCreateUser({ email: email.trim(), display_name: name.trim(), password, role }),
+    meta: { invalidates: ["session"] },
     onSuccess: () => {
       setEmail("");
       setName("");
       setPassword("");
       setError(null);
-      queryClient.invalidateQueries({ queryKey: ["orgUsers"] });
       onCreated();
     },
     onError: (e) => setError((e as Error).message),

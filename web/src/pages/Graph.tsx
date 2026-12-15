@@ -9,7 +9,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import Graphology from "graphology";
 import { circular, circlepack } from "graphology-layout";
@@ -2331,14 +2331,10 @@ function DerivedPanel({ kbId, count }: { kbId: string; count: number }) {
 
      Nor does it use the site-wide DangerConfirm: that is the danger tier, with a red heading and possibly requiring the exact text typed,
      reserved for irreversible operations like deleting a base. Re-running inference is heavy but repeatable, and does not reach that tier */
-  const qc = useQueryClient();
   const [armed, setArmed] = useState(false);
   const run = useMutation({
     mutationFn: () => api.runInference(kbId),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["graph"] });
-      qc.invalidateQueries({ queryKey: ["kbOne", kbId] });
-    },
+    meta: { invalidates: ["graph"] },
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -3278,13 +3274,10 @@ function NameSection({
      (red heading, typing the text exactly, reserved for deleting a base), but it must not fire on one click either: a name is a fact (0041), and removing it
      voids that `known_as` edge, **and there is no place on the interface to add the name back**; a wrong click can only be fixed by re-extracting the document */
   const [armed, setArmed] = useState<string | null>(null);
-  const qc = useQueryClient();
   const remove = useMutation({
     mutationFn: (factId: string) => api.rejectFact(kbId, factId),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["entity", kbId, entityId] });
-      toast.success(S.graph.nameRemoved);
-    },
+    meta: { invalidates: ["graph"] },
+    onSuccess: () => toast.success(S.graph.nameRemoved),
     onError: (err: Error) => toast.error(err.message),
   });
   return (
