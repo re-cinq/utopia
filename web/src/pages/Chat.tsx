@@ -52,6 +52,7 @@ import { useKb, useKbId } from "../kb";
 import {
   Button,
   cn,
+  BlockLoading,
   ConvMark,
   DangerConfirm,
   IconButton,
@@ -786,6 +787,7 @@ export function Chat() {
               )}
             </div>
           ))}
+          {convs.isPending && <BlockLoading />}
           {convs.isError && (
             <div role="alert" className="px-3 py-2 text-small text-ink-2">
               <p>{S.ask.conversationsLoadFailed}</p>

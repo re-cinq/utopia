@@ -2060,12 +2060,11 @@ function QuestionsPanel({
 }: {
   kbId: string;
 }) {
-  // After calling the agent, wait for it to ask questions: look again every few seconds, and stop once a proposed one appears
-  const [awaiting, setAwaiting] = useState<{ since: number; had: number } | null>(null);
+  // The KB event stream refreshes the questions once the agent has asked; a proposed one ends the wait
+  const [awaiting, setAwaiting] = useState<{ had: number } | null>(null);
   const questions = useQuery({
     queryKey: ["questions", kbId],
     queryFn: () => api.listQuestions(kbId),
-    refetchInterval: awaiting ? 4000 : false,
   });
   const report = useQuery({
     queryKey: ["questionReport", kbId],
@@ -2074,15 +2073,19 @@ function QuestionsPanel({
   useEffect(() => {
     if (!awaiting || !questions.data) return;
     const now = questions.data.filter((q) => q.status === "proposed").length;
-    if (now > awaiting.had || Date.now() - awaiting.since > 120_000) setAwaiting(null);
+    if (now > awaiting.had) setAwaiting(null);
   }, [awaiting, questions.data]);
+  useEffect(() => {
+    if (!awaiting) return;
+    const timer = setTimeout(() => setAwaiting(null), 120_000);
+    return () => clearTimeout(timer);
+  }, [awaiting]);
   const [draft, setDraft] = useState("");
   const askForQuestions = useMutation({
     mutationFn: () => api.proposeQuestions(kbId),
     onSuccess: () => {
       toast.info(S.ontology.questionsQueued);
       setAwaiting({
-        since: Date.now(),
         had: (questions.data ?? []).filter((q) => q.status === "proposed").length,
       });
     },

@@ -1708,6 +1708,7 @@ async fn propose_questions_with(
     tracing::info!(%kb_id, proposed = proposed.len(), written, malformed, "asking questions finished");
     if written > 0 {
         state.emit_pending(kb_id);
+        state.emit_ontology_proposals(kb_id);
     }
     Ok(written)
 }

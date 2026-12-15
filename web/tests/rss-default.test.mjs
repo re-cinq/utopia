@@ -8,12 +8,13 @@ import { createServer } from "vite";
 // From web/ (no changes to app dependencies or lockfile):
 // npm install --prefix /tmp/utopia-rss-browser-test --no-audit --no-fund --package-lock=false playwright-core@1.58.2
 // RSS_PLAYWRIGHT_PATH=/tmp/utopia-rss-browser-test/node_modules/playwright-core RSS_CHROMIUM_PATH=/home/jik/.cache/ms-playwright/chromium_headless_shell-1223/chrome-headless-shell-linux64/chrome-headless-shell node --test tests/rss-default.test.mjs
-// Point RSS_CHROMIUM_PATH at an installed Chromium on other machines.
+// Point RSS_CHROMIUM_PATH at an installed Chromium on other machines. The CHAT_* paths the other page tests use work too.
 // Regression probes: prefix the test command with RSS_FORM_MUTATION=wrong-default
 // or RSS_FORM_MUTATION=disconnected-payload; each MUST fail. Mutations exist only
 // in Vite's in-memory module transform: production files are never rewritten.
 const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.RSS_PLAYWRIGHT_PATH || "playwright-core");
+const { chromium } = require(process.env.RSS_PLAYWRIGHT_PATH || process.env.CHAT_PLAYWRIGHT_PATH || "playwright-core");
+const chromiumPath = process.env.RSS_CHROMIUM_PATH || process.env.CHAT_CHROMIUM_PATH;
 const root = fileURLToPath(new URL("../", import.meta.url));
 const mutation = process.env.RSS_FORM_MUTATION;
 assert.ok(!mutation || ["wrong-default", "disconnected-payload"].includes(mutation));
@@ -28,10 +29,8 @@ const source = {
   id: 'rss-bar-source', kind: 'rss', name: 'RSS bar test',
   config: { feed_url: 'https://example.com/feed.xml', content_mode: 'full_new_items' },
   last_sync_status: 'never', last_sync_at: null, last_sync_error: null,
-  sync_interval_minutes: null, sync_cron: null, missing_count: 0,
-  rss_full_content_pending_count: 1, rss_full_content_queued_count: 2,
-  rss_full_content_retrying_count: 3, rss_full_content_complete_count: 4,
-  rss_full_content_terminal_count: 5,
+  sync_interval_minutes: null, sync_cron: null, missing_count: 0, last_sync_added: 0,
+  rss_full_content: { state: 'active', pending: 1, queued: 2, retrying: 3, complete: 4, terminal: 5 },
 };
 createRoot(document.getElementById('bar')).render(
   React.createElement(SourceBar, { kbId: 'rss-form-test', source,
@@ -39,8 +38,8 @@ createRoot(document.getElementById('bar')).render(
     onEdit() {}, onCleanup() {}, onToken() {} }));
 createRoot(document.getElementById('root')).render(
   React.createElement(QueryClientProvider, { client },
-    React.createElement(SourceModal, { kbId: 'rss-form-test', onDone: (id, isApi) => {
-      document.getElementById('done').textContent = JSON.stringify({ id, isApi });
+    React.createElement(SourceModal, { kbId: 'rss-form-test', onDone: (id, pushKind) => {
+      document.getElementById('done').textContent = JSON.stringify({ id, pushKind: pushKind ?? null });
     } })));
 `;
 
@@ -95,13 +94,14 @@ test("production SourceModal RSS submissions", { timeout: 90_000 }, async (t) =>
   // Fail before starting Vite if the caller has no usable browser installed.
   const browser = await chromium.launch({
     headless: true,
-    ...(process.env.RSS_CHROMIUM_PATH ? { executablePath: process.env.RSS_CHROMIUM_PATH } : {}),
+    ...(chromiumPath ? { executablePath: chromiumPath } : {}),
   });
   t.after(() => browser.close());
   const server = await createServer({
     root,
     configFile: false,
     plugins: [fixturePlugin()],
+    resolve: { alias: { "@": `${root}src` } },
     esbuild: { jsx: "automatic" },
     server: { host: "127.0.0.1", port: 0, hmr: false },
   });
@@ -152,12 +152,15 @@ test("production SourceModal RSS submissions", { timeout: 90_000 }, async (t) =>
         // Upstream source kinds now live in the real modal's dropdown.
         const dialog = page.getByRole("dialog");
         await dialog.getByRole("button", { name: "Folder", exact: true }).click();
-        await dialog.getByRole("button", { name: "RSS feed", exact: true }).click();
-        const modeSelect = page.locator("select").filter({ has: page.locator('option[value="full_new_items"]') });
-        assert.equal(await modeSelect.count(), 1);
-        assert.equal(await modeSelect.inputValue(), "feed", "RSS must initially display feed-only");
-        if (mode === "full_new_items") await modeSelect.selectOption("full_new_items");
-        assert.equal(await modeSelect.inputValue(), mode);
+        await page.getByRole("menuitemradio", { name: "RSS feed", exact: true }).click();
+        const modeLabel = { feed: "Feed content only", full_new_items: "Full article content (new items)" };
+        const modePicker = (value) => dialog.getByRole("button", { name: modeLabel[value], exact: true });
+        await modePicker("feed").waitFor();
+        if (mode === "full_new_items") {
+          await modePicker("feed").click();
+          await page.getByRole("menuitemradio", { name: modeLabel.full_new_items, exact: true }).click();
+        }
+        await modePicker(mode).waitFor();
         const inputs = page.locator('input:not([type="checkbox"]):not([type="radio"])');
         await inputs.first().fill("  RSS browser test  ");
         await inputs.nth(1).fill("  https://example.com/feed.xml  ");
@@ -171,7 +174,7 @@ test("production SourceModal RSS submissions", { timeout: 90_000 }, async (t) =>
           sync_interval_minutes: null,
           sync_cron: null,
         }], "The selected mode must survive the production createSource POST");
-        assert.deepEqual(JSON.parse(await page.locator("#done").textContent()), { id: "created-rss-source", isApi: false });
+        assert.deepEqual(JSON.parse(await page.locator("#done").textContent()), { id: "created-rss-source", pushKind: null });
         assert.deepEqual(errors, [], "No runtime, console, or unexpected network errors");
       } finally { await context.close(); }
     });
