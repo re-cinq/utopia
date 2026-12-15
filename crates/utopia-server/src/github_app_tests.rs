@@ -1,6 +1,6 @@
 //! The GitHub Apps config is refused loudly when an app is ambiguous or unusable,
 //! so a bad deployment fails at startup instead of at the first token mint.
-use super::{app_jwt, parse_apps, GithubApps, TokenMinter};
+use super::{app_jwt, parse_apps, parse_apps_through, ConfiguredApp, GithubApps};
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -48,7 +48,7 @@ oQIDAQAB
 -----END PUBLIC KEY-----
 ";
 
-fn app(host: &str) -> Value {
+pub(crate) fn app(host: &str) -> Value {
     json!({
         "host": host,
         "app_id": 123,
@@ -63,8 +63,17 @@ fn with(mut app: Value, field: &str, value: Value) -> Value {
     app
 }
 
-fn load(apps: Vec<Value>) -> anyhow::Result<GithubApps> {
+pub(crate) fn load(apps: Vec<Value>) -> anyhow::Result<GithubApps> {
     parse_apps(&Value::Array(apps).to_string())
+}
+
+pub(crate) fn load_served_by(apps: Vec<Value>, api_base: &str) -> anyhow::Result<GithubApps> {
+    parse_apps_through(&Value::Array(apps).to_string(), |host| {
+        let mut api = crate::github_issues::github_api(Some(host))?;
+        api.base = api_base.to_string();
+        api.reach = crate::http_fetch::Reach::Operator;
+        Ok(api)
+    })
 }
 
 fn refusal(apps: Vec<Value>) -> String {
@@ -126,7 +135,7 @@ fn finds_apps_by_normalised_host_and_none_for_an_unconfigured_host() {
     let apps = load(vec![app("github.com"), app("acme.ghe.com")]).unwrap();
     let hosts: Vec<Option<&str>> = ["", "github.com", "https://acme.ghe.com", "other.ghe.com"]
         .into_iter()
-        .map(|host| apps.for_host(host).map(|found| found.host.as_str()))
+        .map(|host| apps.for_host(host).map(|found| found.app.host.as_str()))
         .collect();
     assert_eq!(
         hosts,
@@ -147,7 +156,7 @@ fn debug_output_redacts_webhook_secrets() {
         json!("whsec-old"),
     );
     let apps = load(vec![entry]).unwrap();
-    let printed = format!("{:?}", apps.for_host("acme.ghe.com").unwrap());
+    let printed = format!("{:?}", apps.for_host("acme.ghe.com").unwrap().app);
     assert!(!printed.contains("whsec"), "{printed}");
 }
 
@@ -155,15 +164,16 @@ const NOW: i64 = 1_700_000_000;
 const EXPIRES_IN_AN_HOUR: &str = "2023-11-14T23:13:20Z";
 const EXPIRES_IN_FIVE_MINUTES: &str = "2023-11-14T22:17:20Z";
 
-fn github_com() -> GithubApps {
+pub(crate) fn github_com() -> GithubApps {
     load(vec![app("github.com")]).unwrap()
 }
 
-fn minter(server: &MockServer) -> TokenMinter {
-    TokenMinter::new(
-        reqwest::Client::builder().no_proxy().build().unwrap(),
-        server.uri(),
-    )
+fn minter(server: &MockServer) -> ConfiguredApp {
+    load_served_by(vec![app("github.com")], &server.uri())
+        .unwrap()
+        .0
+        .remove("github.com")
+        .unwrap()
 }
 
 fn decode_app_jwt(jwt: &str) -> jsonwebtoken::TokenData<Value> {
@@ -203,10 +213,8 @@ async fn mount_answer(server: &MockServer, status: u16, answer: Value, requests:
         .await;
 }
 
-async fn mint(minter: &TokenMinter, repo: &str) -> anyhow::Result<String> {
-    minter
-        .installation_token(github_com().for_host("github.com").unwrap(), 42, repo, NOW)
-        .await
+async fn mint(minter: &ConfiguredApp, repo: &str) -> anyhow::Result<String> {
+    minter.installation_token(42, repo, NOW).await
 }
 
 async fn mint_error(server: &MockServer, repo: &str) -> String {
@@ -223,7 +231,7 @@ async fn mint_twice(server: &MockServer) -> (String, String) {
 
 #[test]
 fn the_app_jwt_is_rs256_and_lives_under_ten_minutes() {
-    let jwt = app_jwt(github_com().for_host("github.com").unwrap(), NOW).unwrap();
+    let jwt = app_jwt(&github_com().for_host("github.com").unwrap().app, NOW).unwrap();
 
     let decoded = decode_app_jwt(&jwt);
 

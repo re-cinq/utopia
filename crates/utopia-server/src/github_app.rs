@@ -1,5 +1,6 @@
 //! GitHub App configuration: one App per host, loaded from JSON.
 
+use crate::github_issues::GithubApi;
 use jsonwebtoken::EncodingKey;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -32,10 +33,10 @@ impl fmt::Debug for GithubApp {
 }
 
 #[derive(Debug, Default)]
-pub struct GithubApps(HashMap<String, GithubApp>);
+pub struct GithubApps(HashMap<String, ConfiguredApp>);
 
 impl GithubApps {
-    pub fn for_host(&self, host: &str) -> Option<&GithubApp> {
+    pub fn for_host(&self, host: &str) -> Option<&ConfiguredApp> {
         self.0.get(&normalized_host(host).ok()?)
     }
 }
@@ -57,9 +58,18 @@ fn normalized_host(host: &str) -> anyhow::Result<String> {
 }
 
 pub fn parse_apps(json: &str) -> anyhow::Result<GithubApps> {
+    parse_apps_through(json, |host| crate::github_issues::github_api(Some(host)))
+}
+
+/// `api_of` names the API each App's tokens are minted from; production passes `github_api`.
+pub(crate) fn parse_apps_through(
+    json: &str,
+    api_of: impl Fn(&str) -> anyhow::Result<GithubApi>,
+) -> anyhow::Result<GithubApps> {
     let mut apps = HashMap::new();
     for config in serde_json::from_str::<Vec<AppConfig>>(json)? {
-        let host = normalized_host(&config.host)?;
+        let api = api_of(&config.host)?;
+        let host = api.host().to_string();
         anyhow::ensure!(
             !apps.contains_key(&host),
             "two github apps are configured for host {host:?}"
@@ -74,17 +84,15 @@ pub fn parse_apps(json: &str) -> anyhow::Result<GithubApps> {
             !config.webhook_secret.is_empty(),
             "github app for host {host:?} has an empty webhook_secret"
         );
-        apps.insert(
-            host.clone(),
-            GithubApp {
-                host,
-                app_id: config.app_id,
-                slug: config.slug,
-                signing_key,
-                webhook_secret: config.webhook_secret,
-                webhook_secret_previous: config.webhook_secret_previous,
-            },
-        );
+        let app = GithubApp {
+            host: host.clone(),
+            app_id: config.app_id,
+            slug: config.slug,
+            signing_key,
+            webhook_secret: config.webhook_secret,
+            webhook_secret_previous: config.webhook_secret_previous,
+        };
+        apps.insert(host, ConfiguredApp::new(app, api));
     }
     Ok(GithubApps(apps))
 }
@@ -98,11 +106,20 @@ pub fn app_jwt(app: &GithubApp, now: i64) -> anyhow::Result<String> {
     )?)
 }
 
-/// Mints short-lived installation tokens through the GitHub API at `api_base`.
-pub struct TokenMinter {
-    http: reqwest::Client,
-    api_base: String,
+/// An App with the cache of installation tokens it mints from its own host's API.
+pub struct ConfiguredApp {
+    pub app: GithubApp,
+    api: GithubApi,
     cached: Mutex<HashMap<(u64, String), Grant>>,
+}
+
+impl fmt::Debug for ConfiguredApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfiguredApp")
+            .field("app", &self.app)
+            .field("api_base", &self.api.base)
+            .finish_non_exhaustive()
+    }
 }
 
 const REUSE_MARGIN_SECONDS: i64 = 300;
@@ -144,11 +161,9 @@ impl TryFrom<GrantResponse> for Grant {
     }
 }
 
-fn repo_name(repo: &str) -> anyhow::Result<&str> {
-    let (_, name) = repo
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("repo {repo:?} must be owner/name"))?;
-    Ok(name)
+pub fn split_repo(repo: &str) -> anyhow::Result<(&str, &str)> {
+    repo.split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("repo {repo:?} must be owner/name"))
 }
 
 fn grant_request_body(repo_name: &str) -> serde_json::Value {
@@ -163,50 +178,46 @@ fn grant_request_body(repo_name: &str) -> serde_json::Value {
     })
 }
 
-impl TokenMinter {
-    pub fn new(http: reqwest::Client, api_base: String) -> Self {
+impl ConfiguredApp {
+    fn new(app: GithubApp, api: GithubApi) -> Self {
         Self {
-            http,
-            api_base,
+            app,
+            api,
             cached: Mutex::default(),
         }
     }
 
     pub async fn installation_token(
         &self,
-        app: &GithubApp,
         installation_id: u64,
         repo: &str,
         now: i64,
     ) -> anyhow::Result<String> {
-        let repo_name = repo_name(repo)?;
+        let (_, repo_name) = split_repo(repo)?;
         let key = (installation_id, repo.to_string());
         let reusable = self.cached.lock().unwrap().get(&key).cloned();
         if let Some(grant) = reusable.filter(|grant| grant.is_fresh(now)) {
             return Ok(grant.token);
         }
-        let grant = self
-            .request_grant(app, installation_id, repo_name, now)
-            .await?;
+        let grant = self.request_grant(installation_id, repo_name, now).await?;
         self.cached.lock().unwrap().insert(key, grant.clone());
         Ok(grant.token)
     }
 
     async fn request_grant(
         &self,
-        app: &GithubApp,
         installation_id: u64,
         repo_name: &str,
         now: i64,
     ) -> anyhow::Result<Grant> {
-        let resp = self
-            .http
+        let http = crate::ingest_sources::github_client(&self.api).await?;
+        let resp = http
             .post(format!(
                 "{}/app/installations/{installation_id}/access_tokens",
-                self.api_base
+                self.api.base
             ))
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .bearer_auth(app_jwt(app, now)?)
+            .bearer_auth(app_jwt(&self.app, now)?)
             .json(&grant_request_body(repo_name))
             .send()
             .await?;
@@ -222,4 +233,4 @@ impl TokenMinter {
 
 #[cfg(test)]
 #[path = "github_app_tests.rs"]
-mod tests;
+pub(crate) mod tests;

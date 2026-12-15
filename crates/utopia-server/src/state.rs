@@ -19,6 +19,7 @@ pub struct AppEvent {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub github_apps: Arc<crate::github_app::GithubApps>,
     pub pool: PgPool,
     /// Tool calls, the graph read routes and chunk retrieval go through this pool: it has few connections, and each statement has a `statement_timeout`, so slow reads cannot fill the main pool.
     /// Authentication, audit rows and every write stay on `pool`
@@ -108,6 +109,7 @@ impl AppState {
         let data_dir = PathBuf::from(&cfg.data_dir);
         let blob = Arc::new(crate::blob::LocalBlobStore::new(data_dir.join("files")));
         Self {
+            github_apps: Arc::default(),
             reads_by_external_id: ReadSlots {
                 slots: half_of(&pool),
                 wait: ReadSlots::WAIT,

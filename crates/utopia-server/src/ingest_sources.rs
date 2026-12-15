@@ -953,13 +953,53 @@ async fn sync_github_issues(
 
 /// The client is built for the host's own reach: public GitHub gets content-level
 /// strictness, an enterprise host whatever `github_api` decided.
-async fn github_client(api: &crate::github_issues::GithubApi) -> anyhow::Result<reqwest::Client> {
+pub(crate) async fn github_client(
+    api: &crate::github_issues::GithubApi,
+) -> anyhow::Result<reqwest::Client> {
     Ok(crate::http_fetch::client_for(
         &reqwest::Url::parse(&api.base)?,
         api.reach,
         crate::http_fetch::Limits::default(),
     )
     .await?)
+}
+
+/// The explicit `auth_header` wins; otherwise the deployment's App installation for the repo owner is consulted.
+async fn github_auth(
+    state: &AppState,
+    source: &Source,
+    repo: &str,
+) -> anyhow::Result<Option<String>> {
+    let explicit = source.config["auth_header"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(header) = explicit {
+        return Ok(Some(header.to_string()));
+    }
+    let host = source.config["host"].as_str().unwrap_or_default();
+    let Some(configured) = state.github_apps.for_host(host) else {
+        return Ok(None);
+    };
+    let (owner, _) = crate::github_app::split_repo(repo)?;
+    let installation =
+        utopia_store::github_installations::for_owner(&state.pool, &configured.app.host, owner)
+            .await?;
+    let Some(installation) = installation else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !installation.suspended,
+        "GitHub App installation for {owner} is suspended"
+    );
+    let token = configured
+        .installation_token(
+            installation.installation_id as u64,
+            repo,
+            Utc::now().timestamp(),
+        )
+        .await?;
+    Ok(Some(format!("Bearer {token}")))
 }
 
 // The HTTP seam lets regression tests run the same sync and storage path; production passes the base from `github_api`.
@@ -980,10 +1020,8 @@ async fn sync_github_issues_with_client(
     if repo.split('/').count() != 2 {
         anyhow::bail!("config.repo should look like owner/name, got {repo:?}");
     }
-    let auth = source.config["auth_header"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let auth = github_auth(state, source, repo).await?;
+    let auth = auth.as_deref();
     // PRs are issues in GitHub's model too. Excluded by default: a ticket-system query wants tickets; but some repositories
     // actually record decisions in PR descriptions, so a switch is provided
     let include_prs = source.config["include_pull_requests"]
@@ -1073,10 +1111,8 @@ async fn sync_github_repo_with_client(
     if repo.split('/').count() != 2 {
         anyhow::bail!("config.repo should look like owner/name, got {repo:?}");
     }
-    let auth = source.config["auth_header"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let auth = github_auth(state, source, repo).await?;
+    let auth = auth.as_deref();
     let filter = gr::FileFilter::from_config(&source.config)?;
     let key_prefix = crate::github_issues::github_api(source.config["host"].as_str())?.key_prefix;
     let base = format!("{api_base}/repos/{repo}");
@@ -2056,6 +2092,10 @@ mod github_sync_tests;
 #[cfg(test)]
 #[path = "github_host_tests.rs"]
 mod github_host_tests;
+
+#[cfg(test)]
+#[path = "github_app_sync_tests.rs"]
+mod github_app_sync_tests;
 #[cfg(test)]
 #[path = "github_repo_sync_tests.rs"]
 mod github_repo_sync_tests;
