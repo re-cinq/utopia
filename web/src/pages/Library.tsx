@@ -26,7 +26,7 @@ import { toast } from "../toast";
 import { copyAndSay } from "../clipboard";
 import { pushEndpoint } from "../pushEndpoint";
 import { usePendingIds } from "../usePendingIds";
-import { githubRepoConfig, globList } from "./githubRepoConfig";
+import { githubHost, githubRepoConfig, globList } from "./githubRepoConfig";
 import { SourceDecayFields } from "./SourceDecayFields";
 import { decayChange, decayFormValue, decayIssue } from "./sourceDecay";
 import {
@@ -1352,6 +1352,7 @@ function SourceModal({
   const [endpoint, setEndpoint] = useState("");
   const [authHeader, setAuthHeader] = useState("");
   const [repo, setRepo] = useState("");
+  const [host, setHost] = useState("");
   const [jiraUrl, setJiraUrl] = useState("");
   const [jiraProject, setJiraProject] = useState("");
   const [s3Bucket, setS3Bucket] = useState("");
@@ -1417,6 +1418,7 @@ function SourceModal({
               : kind === "github_issues" || kind === "github_repo"
                 ? {
                     repo: repo.trim(),
+                    ...githubHost(host),
                     ...(authHeader.trim() ? { auth_header: authHeader.trim() } : {}),
                     ...(kind === "github_issues"
                       ? includePrs ? { include_pull_requests: true } : {}
@@ -1861,6 +1863,15 @@ function SourceModal({
                   onChange={(e) => setRepo(e.target.value)}
                 />,
               )}
+              {(kind === "github_issues" || kind === "github_repo") &&
+                field(
+                  S.library.githubHostField,
+                  <Input className="w-full font-mono"
+                    placeholder="github.com"
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                  />,
+                )}
               {field(
                 kind === "gitlab_issues"
                   ? S.library.gitlabIssuesTokenField
@@ -1941,6 +1952,7 @@ function SourceEditModal({
   const [authHeader, setAuthHeader] = useState("");
   // GitLab's project path is stored in `project` (same name as Jira's project key but a different meaning), and this form shares the one field
   const [repo, setRepo] = useState((kind.startsWith("gitlab_") ? cfg.project : cfg.repo) ?? "");
+  const [host, setHost] = useState(cfg.host ?? "");
   const [includePrs, setIncludePrs] = useState(
     Boolean(kind === "gitlab_issues" ? cfg.include_merge_requests : cfg.include_pull_requests),
   );
@@ -1966,12 +1978,14 @@ function SourceEditModal({
     // Changing the repo or toggling whether PRs are collected both replace the set of documents in this source
     (kind === "github_issues" &&
       (repo.trim() !== (cfg.repo ?? "") ||
+        host.trim() !== (cfg.host ?? "") ||
         includePrs !== Boolean(cfg.include_pull_requests))) ||
     (kind === "gitlab_issues" &&
       (repo.trim() !== (cfg.project ?? "") ||
         includePrs !== Boolean(cfg.include_merge_requests))) ||
     ((kind === "github_repo" || kind === "gitlab_repo") &&
       (repo.trim() !== ((kind === "gitlab_repo" ? cfg.project : cfg.repo) ?? "") ||
+        (kind === "github_repo" && host.trim() !== (cfg.host ?? "")) ||
         String(globList(includeGlobs) ?? "") !== String(cfg.include ?? "") ||
         String(globList(excludeGlobs) ?? "") !== String(cfg.exclude ?? "")));
 
@@ -1992,6 +2006,7 @@ function SourceEditModal({
               : kind === "github_issues"
                 ? {
                     repo: repo.trim(),
+                    ...githubHost(host),
                     // Empty = the backend keeps the value already in the library (credentials go in but never come out)
                     ...(authHeader.trim() ? { auth_header: authHeader.trim() } : {}),
                     include_pull_requests: includePrs,
@@ -2006,7 +2021,7 @@ function SourceEditModal({
                 : kind === "github_repo" || kind === "gitlab_repo"
                   ? githubRepoConfig(
                       cfg,
-                      { repo, authHeader, include: includeGlobs, exclude: excludeGlobs },
+                      { repo, host, authHeader, include: includeGlobs, exclude: excludeGlobs },
                       kind === "gitlab_repo" ? "project" : "repo",
                     )
                   : undefined;
@@ -2142,6 +2157,15 @@ function SourceEditModal({
                   onChange={(e) => setRepo(e.target.value)}
                 />,
               )}
+              {(kind === "github_issues" || kind === "github_repo") &&
+                field(
+                  S.library.githubHostField,
+                  <Input className="w-full font-mono"
+                    placeholder="github.com"
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                  />,
+                )}
               {field(
                 kind === "gitlab_issues"
                   ? S.library.gitlabIssuesTokenField
