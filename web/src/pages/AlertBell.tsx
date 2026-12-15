@@ -19,6 +19,7 @@ import { S } from "../i18n";
 import { toast } from "../toast";
 import { usePendingIds } from "../usePendingIds";
 import {
+  BlockLoading,
   Button,
   Chip,
   type ChipTone,
@@ -28,6 +29,7 @@ import {
   LinkButton,
   Pager,
   localDateTime,} from "../ui";
+import { QueryView } from "../ui/QueryView";
 
 const PAGE = 8;
 
@@ -254,19 +256,24 @@ function Panel() {
       </div>
 
       <div className="max-h-[420px] overflow-y-auto">
-        {groups.length === 0 ? (
-          <div className="px-4 py-8 text-center">
-            <p className="text-body text-ink-2">
-              {q ? S.alerts.noMatch : S.alerts.empty}
-            </p>
-            {!q && (
-              <p className="mt-1 text-small text-ink-2">
-                {S.alerts.emptyHint}
+        <QueryView
+          query={list}
+          loading={<div className="px-4 py-4"><BlockLoading /></div>}
+          isEmpty={() => groups.length === 0}
+          empty={
+            <div className="px-4 py-8 text-center">
+              <p className="text-body text-ink-2">
+                {q ? S.alerts.noMatch : S.alerts.empty}
               </p>
-            )}
-          </div>
-        ) : (
-          groups.map((g) => (
+              {!q && (
+                <p className="mt-1 text-small text-ink-2">
+                  {S.alerts.emptyHint}
+                </p>
+              )}
+            </div>
+          }
+        >
+          {() => groups.map((g) => (
             <AlertRow
               key={alertGroupKey(g)}
               g={g}
@@ -274,8 +281,8 @@ function Panel() {
               onRequeue={(x) => requeue.mutate(x)}
               requeuing={requeuingGroups.has(alertGroupKey(g))}
             />
-          ))
-        )}
+          ))}
+        </QueryView>
       </div>
 
       {/* Bottom bar: list-wide actions sit together with paging, furthest from the cursor */}

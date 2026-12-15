@@ -39,14 +39,17 @@ import {
   IconButton,
   Input,
   LinkButton,
-  Loading,
   Pager,
   Segmented,
   StatusCell,
   Textarea,
   PageHeader,
   buttonLike,
+  SkeletonTableRows,
   localDateTime,} from "../ui";
+import { QueryView } from "../ui/QueryView";
+import { KbPending } from "./KbPending";
+import { keepWithinKb } from "../ui/queryViewState";
 import {
   KIND_ICON,
   SOURCE_ICONS,
@@ -366,7 +369,7 @@ export function Library() {
         offset: page * PAGE_SIZE,
       }),
     enabled: !!kb,
-    placeholderData: (prev) => prev,
+    placeholderData: keepWithinKb(kb?.id ?? "", selection),
   });
   const sources = useQuery({
     queryKey: ["sources", kb?.id],
@@ -529,7 +532,7 @@ export function Library() {
   // refresh or a direct open of the link, kb had not arrived at the first render, the early return skipped the hooks below,
   // and the next render had one more hook, so React threw "Rendered more hooks". Navigating within the site
   // kb is already in the cache, so only deep links and refreshes hit it
-  if (!kb) return <Loading>{S.nav.loading}</Loading>;
+  if (!kb) return <KbPending />;
 
   // The server has already cut this page: filter, scope and page number are all in the request
   const pagedDocs = docs.data?.docs ?? [];
@@ -719,7 +722,7 @@ export function Library() {
           {/* This block is a drop zone, not a clickable object: the real feedback is u-highlight while dragging.
               In the normal state, a border lighting up under the pointer would be an interaction hint for a slot that does not accept clicks */}
           <div className={`glass rounded-panel ${dragging ? "u-highlight" : ""}`}>
-            {selection === "deleted" ? (
+            <QueryView query={docs} loading={<SkeletonTableRows />}>{() => selection === "deleted" ? (
               <DeletedTable
                 docs={pagedDocs}
                 sources={sourceList}
@@ -785,7 +788,7 @@ export function Library() {
                   S.library.emptyPull
                 )}
               </div>
-            )}
+            )}</QueryView>
           </div>
 
           <Pager

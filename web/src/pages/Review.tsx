@@ -59,6 +59,7 @@ import {
   localDate,
   type ChipTone,
 } from "../ui";
+import { keepWithinKb } from "../ui/queryViewState";
 
 const DUP_PAGE = 6;
 const FACT_PAGE = 10;
@@ -1761,14 +1762,14 @@ export function Review() {
       ),
     enabled: !!kb,
     // When paging, do not flash the previous page into a blank: the count and skeleton are still there, only the items change
-    placeholderData: (prev) => prev,
+    placeholderData: keepWithinKb(kb?.id ?? "", queueSel),
   });
   // Decision ledger: server-side paging, fetched only when selected
   const history = useQuery({
     queryKey: ["reviewHistory", kb?.id, page],
     queryFn: () => api.reviewHistory(kb!.id, page),
     enabled: !!kb && sel === "decisions",
-    placeholderData: (previous) => previous,
+    placeholderData: keepWithinKb(kb?.id ?? ""),
   });
 
   // Overview: pulled only when it is landed on; after every decision it is invalidated along with it. It counts exactly these things

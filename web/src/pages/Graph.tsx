@@ -102,6 +102,7 @@ import { originHint, originLabel } from "../origin";
 import { S } from "../i18n";
 import { predicateSentence } from "../predicateText";
 import {
+  BlockLoading,
   Button,
   CanvasLoading,
   ExpandCard,
@@ -115,6 +116,8 @@ import {
   ROW_VALUE,
   Row,
   Segmented,
+  Skeleton,
+  Spinner,
   ToolButton,
   ToolDivider,
   ToolTower,
@@ -122,6 +125,8 @@ import {
   GroupLabel,
   chipLike,
   Chip,} from "../ui";
+import { QueryError, QueryView } from "../ui/QueryView";
+import { KbPending } from "./KbPending";
 import {
   Popover,
   PopoverContent,
@@ -1363,8 +1368,7 @@ export function Graph() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data.data, themeTick]);
 
-  if (!kb)
-    return <div className="p-8 text-body text-ink-2">{S.nav.loading}</div>;
+  if (!kb) return <KbPending />;
 
   const empty = data.isSuccess && data.data.nodes.length === 0;
   const nodeCount = data.data?.nodes.length ?? 0;
@@ -1817,6 +1821,13 @@ export function Graph() {
           Kept apart from the empty state: the empty state is a conclusion saying "what to do next", while this ring is a process,
           and if the two looked alike they would be read as the same thing */}
       {data.isPending && <CanvasLoading />}
+      {data.isError && (
+        <div className="absolute inset-0 grid place-items-center pb-20 pointer-events-none">
+          <div className="pointer-events-auto">
+            <QueryError onRetry={() => void data.refetch()} />
+          </div>
+        </div>
+      )}
 
       {/* pb lifts this block 40px above the geometric centre: the visual centre of mass sits a bit higher than the geometric centre,
           so a short text block centred exactly always looks low */}
@@ -1827,17 +1838,21 @@ export function Graph() {
               and "next" differs by person: admins can configure the model directly, others can only go find an admin (#267).
               This step is now decided uniformly by readiness (#313): while documents are being extracted, people should not still be sent to configure the model */}
           <div className="pointer-events-auto">
-            <NextStep
-              {...(step ?? {
-                // The model is there, the documents have come in, extraction has finished, and the graph is still empty
-                line: S.steps.nothingExtracted,
-                action: {
-                  label: S.steps.openLibrary,
-                  to: "/kb/$kbId/library",
-                  params: { kbId },
-                },
-              })}
-            />
+            <QueryView query={readiness} loading={<Spinner size={28} label={S.nav.loading} />}>
+              {() => (
+                <NextStep
+                  {...(step ?? {
+                    // The model is there, the documents have come in, extraction has finished, and the graph is still empty
+                    line: S.steps.nothingExtracted,
+                    action: {
+                      label: S.steps.openLibrary,
+                      to: "/kb/$kbId/library",
+                      params: { kbId },
+                    },
+                  })}
+                />
+              )}
+            </QueryView>
           </div>
         </div>
       )}
@@ -2338,8 +2353,9 @@ function DerivedPanel({ kbId, count }: { kbId: string; count: number }) {
     meta: { invalidates: ["graph"] },
   });
 
-  const on = kb.data?.materialize_inferences ?? false;
-  const last = kb.data?.last_inference_at;
+  const loaded = kb.data;
+  const on = loaded?.materialize_inferences;
+  const last = loaded?.last_inference_at;
   // "How long ago" is easier to read than a timestamp: the question is "is it fresh", not "what time is it"
   const age = last
     ? Math.round((Date.now() - new Date(last).getTime()) / 60000)
@@ -2361,7 +2377,7 @@ function DerivedPanel({ kbId, count }: { kbId: string; count: number }) {
             size="sm"
             className="ml-auto"
             disabled={!on || run.isPending}
-            title={on ? undefined : S.err.inference_off}
+            title={on === false ? S.err.inference_off : undefined}
             onClick={() => setArmed(true)}
           >
             {run.isPending ? S.graph.derivedRunning : S.graph.derivedRun}
@@ -2402,16 +2418,28 @@ function DerivedPanel({ kbId, count }: { kbId: string; count: number }) {
         </div>
         <div className="flex justify-between gap-3">
           <dt className="text-ink-2">{S.graph.derivedStateLabel}</dt>
-          <dd className={on ? "text-ink" : "text-warn"}>
-            {on
-              ? S.graph.derivedOn(kb.data!.inference_interval_minutes)
-              : S.graph.derivedOff}
+          <dd className={on === false ? "text-warn" : "text-ink"}>
+            {loaded ? (
+              loaded.materialize_inferences
+                ? S.graph.derivedOn(loaded.inference_interval_minutes)
+                : S.graph.derivedOff
+            ) : kb.isError ? (
+              <LinkButton onClick={() => void kb.refetch()}>{S.queryView.retry}</LinkButton>
+            ) : (
+              <Skeleton className="h-3 w-16" />
+            )}
           </dd>
         </div>
         <div className="flex justify-between gap-3">
           <dt className="text-ink-2">{S.graph.derivedLastLabel}</dt>
           <dd className="u-num text-ink">
-            {age === null ? S.graph.derivedNever : S.graph.derivedAgo(age)}
+            {!loaded ? (
+              <Skeleton className="h-3 w-16" />
+            ) : age === null ? (
+              S.graph.derivedNever
+            ) : (
+              S.graph.derivedAgo(age)
+            )}
           </dd>
         </div>
       </dl>
@@ -2959,6 +2987,12 @@ function EntityPanel({
     >
       <div className="flex items-start justify-between px-4 py-4 border-b border-line">
         <div>
+          {detail.isPending && (
+            <>
+              <Skeleton className="h-5 w-40" />
+              <Skeleton className="mt-2 h-3 w-28" />
+            </>
+          )}
           {e && (
             <>
               <div className="flex items-center gap-2">
@@ -3042,6 +3076,12 @@ function EntityPanel({
       </div>
 
       <div className="u-scroll flex-1 overflow-y-auto px-2 py-2">
+        {view !== "history" && detail.isPending && <BlockLoading />}
+        {view !== "history" && detail.isError && !detail.data && (
+          <div className="p-2">
+            <QueryError onRetry={() => void detail.refetch()} />
+          </div>
+        )}
         {/* The name comes before the relations: first answer "what is it called", then "who is it related to". Only when the name is the sole entry
             is this section left out: the heading already says it, and listing it again is noise */}
         {view === "relations" && (detail.data?.names.length ?? 0) > 1 && (
@@ -3593,6 +3633,8 @@ function EvidenceList({ kbId, fact }: { kbId: string; fact: EntityFact }) {
     /* Scrolls when there are several passages, rather than making the whole panel grow. A fact may have a dozen or so passages of evidence; spreading them all
        would push every other fact below it off the screen, but expanding one is for reading it, not for losing its context */
     <div className="u-scroll max-h-64 space-y-2 overflow-y-auto">
+      {evidence.isPending && <BlockLoading rows={2} />}
+      {evidence.isError && <QueryError onRetry={() => void evidence.refetch()} />}
       {evidence.data?.evidence.map((ev: Evidence) => (
         /* **One card per passage; the card itself is not a link.**
            Previously the whole block was a `<Link>`: to read the source you moved your hand and jumped to the document page; to select a

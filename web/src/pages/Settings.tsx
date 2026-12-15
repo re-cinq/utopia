@@ -8,7 +8,10 @@ import { useKb } from "../kb";
 import { toast } from "../toast";
 import { usePendingIds } from "../usePendingIds";
 import {
+  BlockLoading,
   Button,
+  Skeleton,
+  TableLoading,
   Checkbox,
   Chip,
   DangerConfirm,
@@ -30,6 +33,8 @@ import {
   Tr,
   PageHeader,
   chipLike,} from "../ui";
+import { QueryError, QueryView } from "../ui/QueryView";
+import { KbPending } from "./KbPending";
 import { Members } from "./Members";
 import { SsoAdmin } from "./Sso";
 import {
@@ -179,11 +184,17 @@ function SourceGrants({ sourceId }: { sourceId: string }) {
         <span className="text-fine text-ink-2">
           {S.settings.datasources.grants}
         </span>
-        {granted.length === 0 ? (
-          <span className="text-fine text-ink-2">
-            {S.settings.datasources.grantsNone}
-          </span>
-        ) : (
+        <QueryView
+          query={grants}
+          loading={<Skeleton className="h-4 w-24" />}
+          isEmpty={(data) => data.workspaces.length === 0}
+          empty={
+            <span className="text-fine text-ink-2">
+              {S.settings.datasources.grantsNone}
+            </span>
+          }
+        >
+          {() => (
           <div className="flex flex-wrap gap-2">
             {granted.map((w) => (
               <span
@@ -200,9 +211,10 @@ function SourceGrants({ sourceId }: { sourceId: string }) {
               </span>
             ))}
           </div>
-        )}
+          )}
+        </QueryView>
       </div>
-      {grantable.length > 0 && (
+      {grants.isSuccess && grantable.length > 0 && (
         <div className="flex items-center gap-2">
           <SearchSelect
             className="flex-1"
@@ -229,11 +241,11 @@ export function DeploymentAdmin() {
     queryFn: api.adminDeployment,
   });
   const [workers, setWorkers] = useState<number | null>(null);
-  const shown = workers ?? dep.data?.worker_concurrency ?? 64;
+  const loaded = dep.data;
+  const shown = workers ?? loaded?.worker_concurrency;
   // Per-model concurrency: a default value + an override for each model in use
   const [modelDefault, setModelDefault] = useState<number | null>(null);
-  const shownDefault =
-    modelDefault ?? dep.data?.default_model_concurrency ?? 10;
+  const shownDefault = modelDefault ?? loaded?.default_model_concurrency;
   const [perModel, setPerModel] = useState<Record<string, number>>({});
   const save = useMutation({
     meta: { errorShown: true },
@@ -260,20 +272,25 @@ export function DeploymentAdmin() {
       queryClient.invalidateQueries({ queryKey: ["deployment"] });
     },
   });
-  const open = dep.data?.open_registration ?? true;
+  const open = loaded?.open_registration;
 
   return (
     /* One concern per card, with the same layout as library settings. Those that take effect immediately (the registration switch, the default ontology language)
        have no footer: they have no 'save' step; numbers that only count after a press have their button in the footer */
     <div className="space-y-4">
+      {dep.isError && <QueryError onRetry={() => void dep.refetch()} />}
       <SettingsCard title={S.settings.cardAccounts}>
-        <Checkbox
-          checked={open}
-          disabled={dep.isPending || save.isPending}
-          onChange={(v) => save.mutate({ open: v })}
-          label={S.settings.deployment.openReg}
-          hint={S.settings.deployment.openRegHint}
-        />
+        {open === undefined ? (
+          <Skeleton className="h-5 w-64" />
+        ) : (
+          <Checkbox
+            checked={open}
+            disabled={save.isPending}
+            onChange={(v) => save.mutate({ open: v })}
+            label={S.settings.deployment.openReg}
+            hint={S.settings.deployment.openRegHint}
+          />
+        )}
       </SettingsCard>
 
       {/* The ontology language for newly created libraries. **Not the interface language**: the interface language is picked by each person in the account menu,
@@ -282,30 +299,34 @@ export function DeploymentAdmin() {
         title={S.settings.deployment.ontologyLang}
         hint={S.settings.deployment.ontologyLangHint}
       >
-        <Segmented
-          size="sm"
-          className="w-fit"
-          disabled={dep.isPending || save.isPending}
-          value={dep.data?.default_ontology_lang ?? "en"}
-          onChange={(l) => save.mutate({ open, ontologyLang: l })}
-          options={(["en", "zh"] as const).map((l) => ({
-            value: l,
-            label: LANG_NAMES[l],
-          }))}
-        />
+        {loaded ? (
+          <Segmented
+            size="sm"
+            className="w-fit"
+            disabled={save.isPending}
+            value={loaded.default_ontology_lang}
+            onChange={(l) => save.mutate({ open: loaded.open_registration, ontologyLang: l })}
+            options={(["en", "zh"] as const).map((l) => ({
+              value: l,
+              label: LANG_NAMES[l],
+            }))}
+          />
+        ) : (
+          <Skeleton className="h-8 w-32" />
+        )}
       </SettingsCard>
 
       <SettingsCard
         title={S.settings.deployment.workers}
         hint={S.settings.deployment.workersHint}
         action={
+          loaded && shown !== undefined ? (
           <>
             <Input size="sm" className="u-input-plain w-16 u-num text-center"
               type="number"
               min={1}
               max={256}
               value={shown}
-              disabled={dep.isPending}
               onChange={(e) =>
                 setWorkers(Math.max(1, Math.min(256, Number(e.target.value) || 1)))
               }
@@ -314,13 +335,16 @@ export function DeploymentAdmin() {
               disabled={
                 save.isPending ||
                 workers === null ||
-                workers === dep.data?.worker_concurrency
+                workers === loaded.worker_concurrency
               }
-              onClick={() => save.mutate({ open, workers: shown })}
+              onClick={() => save.mutate({ open: loaded.open_registration, workers: shown })}
             >
               {S.settings.deployment.workersApply}
             </Button>
           </>
+          ) : (
+            <Skeleton className="h-8 w-16" />
+          )
         }
       />
 
@@ -331,13 +355,13 @@ export function DeploymentAdmin() {
         hint={S.settings.deployment.modelConcurrencyHint}
         note={S.settings.deployment.modelDefault}
         action={
+          loaded && shownDefault !== undefined ? (
           <>
             <Input size="sm" className="u-input-plain w-16 u-num text-center"
               type="number"
               min={1}
               max={256}
               value={shownDefault}
-              disabled={dep.isPending}
               onChange={(e) =>
                 setModelDefault(
                   Math.max(1, Math.min(256, Number(e.target.value) || 1)),
@@ -348,21 +372,24 @@ export function DeploymentAdmin() {
               disabled={
                 save.isPending ||
                 modelDefault === null ||
-                modelDefault === dep.data?.default_model_concurrency
+                modelDefault === loaded.default_model_concurrency
               }
-              onClick={() => save.mutate({ open, defaultModel: shownDefault })}
+              onClick={() => save.mutate({ open: loaded.open_registration, defaultModel: shownDefault })}
             >
               {S.settings.deployment.workersApply}
             </Button>
           </>
+          ) : (
+            <Skeleton className="h-8 w-16" />
+          )
         }
       >
         {/* Each model in use gets its own row: the numbers and buttons on this row belong to this row, not to the footer */}
-        {!!dep.data?.models_in_use?.length && (
+        {loaded && shownDefault !== undefined && !!loaded.models_in_use?.length && (
           <div className="divide-y divide-line">
-            {dep.data.models_in_use.map((m) => {
+            {loaded.models_in_use.map((m) => {
               const cur =
-                dep.data?.model_limits?.find(
+                loaded.model_limits?.find(
                   (l) => l.base_url === m.base_url && l.model === m.model,
                 )?.max_concurrent ?? null;
               const key = `${m.base_url}|${m.model}`;
@@ -399,7 +426,7 @@ export function DeploymentAdmin() {
                       disabled={save.isPending || perModel[key] === undefined}
                       onClick={() =>
                         save.mutate({
-                          open,
+                          open: loaded.open_registration,
                           modelLimit: {
                             base_url: m.base_url,
                             model: m.model,
@@ -416,7 +443,7 @@ export function DeploymentAdmin() {
                         title={S.settings.deployment.modelResetHint}
                         onClick={() =>
                           save.mutate({
-                            open,
+                            open: loaded.open_registration,
                             modelLimit: {
                               base_url: m.base_url,
                               model: m.model,
@@ -789,11 +816,17 @@ function DataSourcesAdmin() {
         </Button>
       </div>
 
-      {rows.length === 0 ? (
-        <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
-          {S.settings.datasources.empty}
-        </div>
-      ) : (
+      <QueryView
+        query={list}
+        loading={<TableLoading />}
+        isEmpty={() => rows.length === 0}
+        empty={
+          <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
+            {S.settings.datasources.empty}
+          </div>
+        }
+      >
+        {() => (
         <div className="glass rounded-panel overflow-hidden">
           <Table>
             <THead>
@@ -858,7 +891,8 @@ function DataSourcesAdmin() {
             </TBody>
           </Table>
         </div>
-      )}
+        )}
+      </QueryView>
 
       {removing && (
         <DangerConfirm
@@ -904,7 +938,10 @@ function GrantsCell({
     queryKey: ["dataSourceGrants", sourceId],
     queryFn: () => api.dataSourceGrants(sourceId),
   });
-  const names = (grants.data?.workspaces ?? []).map((w) => w.name);
+  if (grants.isPending) return <Skeleton className="h-4 w-16" />;
+  if (grants.isError)
+    return <LinkButton onClick={() => void grants.refetch()}>{S.queryView.retry}</LinkButton>;
+  const names = grants.data.workspaces.map((w) => w.name);
   // Unauthorized is a serious state (no one can mount it), so it uses a warning pill; an authorized one is only a plain fact
   return names.length === 0 ? (
     <Chip tone="warn" onClick={onOpen}>
@@ -960,8 +997,7 @@ export function Settings() {
      so the address and the page each said something different */
   const { tab: tabParam } = useSearch({ from: "/account/admin" });
   const tab = tabParam ?? "models";
-  if (!workspace)
-    return <div className="p-8 text-body text-ink-2">{S.nav.loading}</div>;
+  if (!workspace) return <KbPending />;
 
   return <WorkspaceSettings key={workspace.id} workspaceId={workspace.id} tab={tab} />;
 }
@@ -1171,6 +1207,9 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
               </div>
             )}
 
+            {settings.isPending && <BlockLoading rows={6} />}
+            {settings.data && (
+            <>
             {/* The preset that fills both cards' fields with one press: it is not a setting itself, so it sits outside the cards */}
             {!(chatLocked && embedLocked) && (
               <div className="flex flex-wrap gap-2">
@@ -1506,6 +1545,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                 </div>
               </div>
             </SettingsCard>
+            </>
+            )}
           </div>
         )}
       </div>

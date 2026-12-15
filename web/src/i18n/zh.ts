@@ -66,6 +66,10 @@ export const zh: Strings = {
     siteUrl: "https://utopia.bi",
     docsUrl: "https://utopia.bi/docs",
   },
+  queryView: {
+    loadError: "无法加载，请重试。",
+    retry: "重试",
+  },
   err: {
     bad_case_expectation: "请选择属性及方向，或选择预期无绑定。",
 

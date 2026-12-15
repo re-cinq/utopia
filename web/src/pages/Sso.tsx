@@ -9,6 +9,7 @@ import { api } from "../api";
 import { S } from "../i18n";
 import { toast } from "../toast";
 import {
+  BlockLoading,
   Button,
   DangerConfirm,
   LinkButton,
@@ -19,6 +20,7 @@ import {
   THead,
   Tr,
 } from "../ui";
+import { QueryError, QueryView } from "../ui/QueryView";
 
 /** Three rows of info, read-only: issuer / client_id / redirect_uri are set by environment variables and cannot be changed here.
  *  A two-column grid rather than one sentence joined together: the three values differ in length, so each right-hand column truncates more readably */
@@ -68,7 +70,8 @@ export function SsoAdmin() {
     },
   });
 
-  if (status.isPending) return null;
+  if (status.isPending) return <BlockLoading />;
+  if (status.isError) return <QueryError onRetry={() => void status.refetch()} />;
 
   if (!status.data?.enabled) {
     return (
@@ -92,11 +95,17 @@ export function SsoAdmin() {
         />
       )}
 
-      {rows.length === 0 ? (
-        <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
-          {S.settings.sso.empty}
-        </div>
-      ) : (
+      <QueryView
+        query={identities}
+        loading={<BlockLoading />}
+        isEmpty={() => rows.length === 0}
+        empty={
+          <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
+            {S.settings.sso.empty}
+          </div>
+        }
+      >
+        {() => (
         <div className="glass rounded-panel overflow-hidden">
           <Table>
             <THead>
@@ -129,7 +138,8 @@ export function SsoAdmin() {
             </TBody>
           </Table>
         </div>
-      )}
+        )}
+      </QueryView>
 
       {confirming && (
         <DangerConfirm

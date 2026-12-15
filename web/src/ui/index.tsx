@@ -1267,6 +1267,26 @@ export function Spinner({
   );
 }
 
+/** A table that has not arrived: the labelled spinner says it is loading, the rows say it will be a table. */
+export function TableLoading() {
+  return (
+    <div className="glass overflow-hidden rounded-panel">
+      <Spinner size={16} label={S.nav.loading} />
+      <SkeletonTableRows />
+    </div>
+  );
+}
+
+/** A block of rows that has not arrived: the labelled spinner says it is loading, the bars say it will be rows. */
+export function BlockLoading({ rows = 3 }: { rows?: number }) {
+  return (
+    <div className="space-y-2">
+      <Spinner size={16} label={S.nav.loading} />
+      <SkeletonRows rows={rows} />
+    </div>
+  );
+}
+
 export function ErrorText({ children }: { children: ReactNode }) {
   return <p className="text-body text-danger">{children}</p>;
 }
@@ -1498,6 +1518,7 @@ export function RailItem({
   active,
   icon,
   count,
+  countPending,
   dot,
   external,
   className,
@@ -1507,6 +1528,8 @@ export function RailItem({
   active?: boolean;
   icon?: ReactNode;
   count?: number;
+  /** The count has not arrived: a bar stands where the chip will be, rather than saying nothing or a made-up zero */
+  countPending?: boolean;
   /** The status dot on the right (syncing / failed kinds), a class name for the background color */
   dot?: string;
   /** This entry is not handled on this page: add a destination marker, so that clicking does not look like the page did nothing */
@@ -1520,7 +1543,9 @@ export function RailItem({
       className={className}
       // Count appears only when there is something, as a chip; 0 is not written, a column of gray zeros is only noise
       trailing={
-        count !== undefined && count > 0 ? (
+        countPending ? (
+          <Skeleton className="h-4 w-6" />
+        ) : count !== undefined && count > 0 ? (
           <span className={chipLike("neutral", "u-num")}>{count}</span>
         ) : undefined
       }
