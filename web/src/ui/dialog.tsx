@@ -3,19 +3,29 @@
    irreversible decision, and body text showing through from below is a distraction (see the note on .u-modal-panel). */
 import { Dialog as RadixDialog } from "radix-ui";
 import { X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Button, IconButton, Input, cn } from "./index";
 
 export function useAwaitedAction(close: () => void) {
   const [pending, setPending] = useState(false);
+  const running = useRef(false);
+  const settle = () => {
+    running.current = false;
+    setPending(false);
+  };
   const run = (action: () => void | Promise<unknown>) => {
+    if (running.current) return;
     const outcome = action();
     if (!outcome) return;
+    running.current = true;
     setPending(true);
     outcome.then(
-      () => close(),
-      () => setPending(false),
+      () => {
+        settle();
+        close();
+      },
+      settle,
     );
   };
   return { pending, run };
