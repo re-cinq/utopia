@@ -11,13 +11,13 @@ import { api, type TokenView } from "../api";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import {
+  BlockLoading,
   Button,
   Chip,
   Dialog,
   Dropdown,
   Field,
   Input,
-  Loading,
   MultiSearchSelect,
   PageHeader,
   RadioGroup,
@@ -30,6 +30,7 @@ import {
   buttonLike,
   localDate,
 } from "../ui";
+import { QueryView } from "../ui/QueryView";
 import { usePendingIds } from "../usePendingIds";
 import { copyAndSay } from "../clipboard";
 import { kbOptions } from "./kbGroups";
@@ -227,6 +228,14 @@ function TokenRow({
   );
 }
 
+// Live ones first, newest to oldest; revoked ones sink to the bottom but stay listed: the fact that something was revoked must itself stay visible
+function sortedTokens(tokens: TokenView[]): TokenView[] {
+  return [...tokens].sort((a, b) => {
+    if (!!a.revoked_at !== !!b.revoked_at) return a.revoked_at ? 1 : -1;
+    return b.created_at.localeCompare(a.created_at);
+  });
+}
+
 export function Tokens() {
   const queryClient = useQueryClient();
   const { kb, kbs } = useKb();
@@ -268,13 +277,6 @@ export function Tokens() {
     return (id: string) => m.get(id) ?? id.slice(0, 8);
   }, [kbs]);
 
-  if (list.isPending) return <Loading>{S.nav.loading}</Loading>;
-  // Live ones first, newest to oldest; revoked ones sink to the bottom but stay listed: the fact that something was revoked must itself stay visible
-  const rows = [...(list.data?.tokens ?? [])].sort((a, b) => {
-    if (!!a.revoked_at !== !!b.revoked_at) return a.revoked_at ? 1 : -1;
-    return b.created_at.localeCompare(a.created_at);
-  });
-
   const close = () => {
     setCreating(false);
     setIssued(null);
@@ -295,38 +297,45 @@ export function Tokens() {
           }
         />
 
-        {rows.length === 0 ? (
-          <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
-            {S.account.noTokens}
-          </div>
-        ) : (
-          <div className="glass rounded-panel overflow-hidden">
-            <Table>
-              <THead>
-                <Tr>
-                  <Th>{S.account.tokenName}</Th>
-                  <Th>{S.account.tokenScope}</Th>
-                  <Th>{S.account.tokenKbs}</Th>
-                  <Th>{S.account.colLastUsed}</Th>
-                  <Th>{S.account.tokenExpires}</Th>
-                  <Th>{S.account.colCreated}</Th>
-                  <Th />
-                </Tr>
-              </THead>
-              <TBody>
-                {rows.map((t) => (
-                  <TokenRow
-                    key={t.id}
-                    t={t}
-                    kbName={kbName}
-                    busy={revokingIds.has(t.id)}
-                    onRevoke={() => revoke.mutate(t.id)}
-                  />
-                ))}
-              </TBody>
-            </Table>
-          </div>
-        )}
+        <QueryView
+          query={list}
+          loading={<BlockLoading />}
+          isEmpty={(res) => res.tokens.length === 0}
+          empty={
+            <div className="glass rounded-panel p-8 text-center text-body text-ink-2">
+              {S.account.noTokens}
+            </div>
+          }
+        >
+          {(res) => (
+            <div className="glass rounded-panel overflow-hidden">
+              <Table>
+                <THead>
+                  <Tr>
+                    <Th>{S.account.tokenName}</Th>
+                    <Th>{S.account.tokenScope}</Th>
+                    <Th>{S.account.tokenKbs}</Th>
+                    <Th>{S.account.colLastUsed}</Th>
+                    <Th>{S.account.tokenExpires}</Th>
+                    <Th>{S.account.colCreated}</Th>
+                    <Th />
+                  </Tr>
+                </THead>
+                <TBody>
+                  {sortedTokens(res.tokens).map((t) => (
+                    <TokenRow
+                      key={t.id}
+                      t={t}
+                      kbName={kbName}
+                      busy={revokingIds.has(t.id)}
+                      onRevoke={() => revoke.mutate(t.id)}
+                    />
+                  ))}
+                </TBody>
+              </Table>
+            </div>
+          )}
+        </QueryView>
 
         {/* One window with two contents: first the form, and after issuing, the plaintext token. The window does not close in between:
             close it and you can never see it again */}

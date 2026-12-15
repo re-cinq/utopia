@@ -1604,3 +1604,25 @@ fn a_binding_the_ontology_took_back_is_not_put_to_the_agent() {
     };
     assert!(!shape_is_proposable(&kept));
 }
+
+#[tokio::test]
+async fn raising_questions_publishes_an_ontology_proposals_event() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({ "q": [
+        { "question": "Where is each organization located?", "classes": [], "properties": [] }
+    ] })])
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut events = f.state.events.subscribe();
+    assert_eq!(propose_questions(&f.state, f.kb).await?, 1);
+    let mut published = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        published.push((event.kb_id, event.kind));
+    }
+    assert!(
+        published.contains(&(Some(f.kb), "ontology_proposals")),
+        "{published:?}"
+    );
+    f.cleanup().await
+}

@@ -40,6 +40,7 @@ import { toast } from "../toast";
 import type { Domain } from "../queryGroups";
 import { usePendingIds, usePressedAction } from "../usePendingIds";
 import {
+  BlockLoading,
   Button,
   CARD_ACTIONS,
   Checkbox,
@@ -59,6 +60,7 @@ import {
   localDate,
   type ChipTone,
 } from "../ui";
+import { QueryView } from "../ui/QueryView";
 import { keepWithinKb } from "../ui/queryViewState";
 
 const DUP_PAGE = 6;
@@ -2137,6 +2139,7 @@ export function Review() {
           <RailItem
             active={active === "pending"}
             count={counts.pending}
+            countPending={review.isPending}
             onClick={() => select("pending")}
           >
             {S.review.railPending}
@@ -2144,6 +2147,7 @@ export function Review() {
           <RailItem
             active={active === "duplicates"}
             count={counts.duplicates}
+            countPending={review.isPending}
             onClick={() => select("duplicates")}
           >
             {S.review.railDuplicates}
@@ -2151,6 +2155,7 @@ export function Review() {
           <RailItem
             active={active === "conflicts"}
             count={counts.conflicts}
+            countPending={review.isPending}
             onClick={() => select("conflicts")}
           >
             {S.review.railConflicts}
@@ -2158,6 +2163,7 @@ export function Review() {
           <RailItem
             active={active === "unconfirmed"}
             count={counts.unconfirmed}
+            countPending={review.isPending}
             onClick={() => select("unconfirmed")}
           >
             {S.review.railUnconfirmed}
@@ -2165,6 +2171,7 @@ export function Review() {
           <RailItem
             active={active === "lowconf"}
             count={counts.lowconf}
+            countPending={review.isPending}
             onClick={() => select("lowconf")}
           >
             {S.review.railLowConfidence}
@@ -2172,6 +2179,7 @@ export function Review() {
           <RailItem
             active={active === "violations"}
             count={counts.violations}
+            countPending={review.isPending}
             onClick={() => select("violations")}
           >
             {S.review.railViolations}
@@ -2179,6 +2187,7 @@ export function Review() {
           <RailItem
             active={active === "defects"}
             count={counts.defects}
+            countPending={review.isPending}
             onClick={() => select("defects")}
           >
             {S.review.railDefects}
@@ -2186,6 +2195,7 @@ export function Review() {
           <RailItem
             active={active === "alignment"}
             count={counts.alignment}
+            countPending={review.isPending}
             onClick={() => select("alignment")}
           >
             {S.review.railAlignment}
@@ -2193,6 +2203,7 @@ export function Review() {
           <RailItem
             active={active === "errata"}
             count={counts.errata}
+            countPending={review.isPending}
             onClick={() => select("errata")}
           >
             {S.review.railErrata}
@@ -2201,6 +2212,7 @@ export function Review() {
           <RailItem
             active={active === "agent"}
             count={counts.agent}
+            countPending={review.isPending}
             dot={c?.agent_running ? "bg-warn animate-pulse" : undefined}
             onClick={() => select("agent")}
           >
@@ -2218,6 +2230,7 @@ export function Review() {
           <RailItem
             active={active === "merges"}
             count={counts.merges}
+            countPending={review.isPending}
             onClick={() => select("merges")}
           >
             {S.review.railMerges}
@@ -2234,6 +2247,7 @@ export function Review() {
           <RailItem
             active={false}
             count={counts.mappings}
+            countPending={review.isPending}
             onClick={() =>
               navigate({ to: "/kb/$kbId/mappings", params: { kbId } })
             }
@@ -2247,16 +2261,32 @@ export function Review() {
       {/* Right side: only one tier shown at a time, single pagination */}
       <div className="flex-1 min-w-0 overflow-y-auto u-scroll px-8 py-6">
         <div>
-          {review.isPending && (
-            <p className="text-body text-ink-2">{S.nav.loading}</p>
+          {active === "overview" && (
+            <section>
+              <PageHeader title={SECTION.overview.title} sub={SECTION.overview.hint} />
+              <QueryView query={summary} loading={<BlockLoading />}>
+                {(overview) => (
+                  <ReviewOverview
+                    summary={overview}
+                    governance={kb?.governance ?? false}
+                    onPick={select}
+                    onSettings={() =>
+                      navigate({ to: "/kb/$kbId/settings", params: { kbId } })
+                    }
+                  />
+                )}
+              </QueryView>
+            </section>
           )}
-          {review.isError && (
+
+          {active !== "overview" && review.isPending && <BlockLoading />}
+          {active !== "overview" && review.isError && (
             <p className="text-body text-danger">
               {(review.error as Error).message}
             </p>
           )}
 
-          {review.data && (
+          {active !== "overview" && review.data && (
             <section>
               <PageHeader title={SECTION[active].title} sub={SECTION[active].hint} />
 
@@ -2270,24 +2300,6 @@ export function Review() {
                     {queueEmpty ? S.review.empty : S.review.categoryEmpty}
                   </div>
                 )}
-
-              {active === "overview" &&
-                (summary.isPending ? (
-                  <p className="text-body text-ink-2">{S.nav.loading}</p>
-                ) : summary.isError ? (
-                  <p className="text-body text-danger">
-                    {(summary.error as Error).message}
-                  </p>
-                ) : summary.data ? (
-                  <ReviewOverview
-                    summary={summary.data}
-                    governance={kb?.governance ?? false}
-                    onPick={select}
-                    onSettings={() =>
-                      navigate({ to: "/kb/$kbId/settings", params: { kbId } })
-                    }
-                  />
-                ) : null)}
 
               {active === "duplicates" && counts.duplicates > 0 && (
                 <div className="space-y-3">
@@ -2723,7 +2735,7 @@ export function Review() {
               {/* Single pagination: queue/merges are sliced on the client, decisions paginate server-side; the overview has no page */}
               {active === "duplicates" ? (
                 <DuplicateReviewPager totals={duplicateTotals} types={types} page={page} onPage={setPage} />
-              ) : active !== "decisions" && active !== "overview" && (
+              ) : active !== "decisions" && (
                 <Pager
                   total={active === "agent" ? (c?.agent_rows ?? 0) : counts[active]}
                   pageSize={PAGE_SIZE[active]}
