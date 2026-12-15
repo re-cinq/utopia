@@ -161,6 +161,41 @@ mod reader_tests {
     }
 }
 
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn a_webvtt_file_is_read_as_a_transcript_and_a_headerless_one_as_text() {
+        let webvtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Jan Stoffregen>Morning.</v>\n";
+        let headerless = "Jens Dannen: Mine.\n\nManuel Fuss: Hello.";
+
+        let transcript = read("Daily.VTT", webvtt.as_bytes()).unwrap();
+        let text = read("notes.vtt", headerless.as_bytes()).unwrap();
+
+        assert!(
+            matches!(&transcript, Read::Reading(r) if r.text == "Jan Stoffregen: Morning."),
+            "{transcript:?}"
+        );
+        assert!(
+            matches!(&text, Read::Parsed(doc) if doc.text == format!("{headerless}\n")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn a_webvtt_header_in_a_text_file_stays_text() {
+        let webvtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Jan Stoffregen>Morning.</v>\n";
+
+        let text = read("notes.txt", webvtt.as_bytes()).unwrap();
+
+        assert!(
+            matches!(&text, Read::Parsed(doc) if doc.text.contains("00:00:01.000 --> 00:00:02.000")),
+            "{text:?}"
+        );
+    }
+}
+
 mod blocks;
 mod chunker;
 pub mod html;
@@ -172,6 +207,7 @@ pub mod provenance;
 mod reading;
 mod table;
 pub mod transcript;
+pub mod vtt;
 
 pub use chunker::{chunk_segments, chunk_text, chunk_with_budget, ChunkPiece, BUDGET_TOKENS};
 /// Decode fetched text with the same encoding detection as file ingestion.
@@ -311,7 +347,30 @@ fn looks_binary(bytes: &[u8]) -> bool {
     }
 }
 
-/// Supported formats (P1): pdf / docx / xlsx·xls·ods / pptx / md / txt / html / csv / json / yaml / xml / log.
+#[derive(Debug)]
+pub enum Read {
+    Parsed(ParsedDoc),
+    Reading(Reading),
+}
+
+/// Reads a file: a subtitle file with a `WEBVTT` header is read as a transcript (with speakers and times), everything else goes through [`parse`]
+pub fn read(filename: &str, bytes: &[u8]) -> anyhow::Result<Read> {
+    let is_vtt = filename
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vtt"));
+    let has_header = || {
+        crate::decode_text(bytes)
+            .trim_start_matches('\u{feff}')
+            .starts_with("WEBVTT")
+    };
+    if is_vtt && has_header() {
+        return Ok(Read::Reading(vtt::reading(bytes)?));
+    }
+    parse(filename, bytes).map(Read::Parsed)
+}
+
+/// Supported formats (P1): pdf / docx / xlsx·xls·ods / pptx / md / txt / html / csv / json / yaml / xml / log / vtt.
 ///
 /// Those that need a model (scanned documents, images, recordings) return an error with [`NeedsReader`] attached; the ones that cannot be read at all get [`Unreadable`]
 pub fn parse(filename: &str, bytes: &[u8]) -> anyhow::Result<ParsedDoc> {

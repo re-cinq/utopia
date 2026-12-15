@@ -7,7 +7,14 @@ fn main() -> anyhow::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let parsed = utopia_ingest::parse(name, &bytes)?;
-    print!("{}", parsed.text);
+    match utopia_ingest::read(name, &bytes)? {
+        utopia_ingest::Read::Parsed(parsed) => print!("{}", parsed.text),
+        utopia_ingest::Read::Reading(reading) => {
+            println!("{}", reading.text);
+            for piece in reading.chunk(utopia_ingest::BUDGET_TOKENS) {
+                println!("{}", serde_json::to_string(&piece.provenance.anchor)?);
+            }
+        }
+    }
     Ok(())
 }

@@ -10,10 +10,9 @@
 //! The whole recording is one provenance segment, and chunks are cut to a size budget; each chunk's anchor takes the earliest start, the latest end and the
 //! speakers who appear (in order of appearance) across the sentences it covers. A sentence's time is exact to itself; a chunk's time is those sentences joined together.
 
-use crate::provenance::{Origin, Provenance, Segment};
-use crate::reading::{Place, Reading, Region};
+use crate::reading::{Reading, Turns};
 use crate::{NoSpeakers, Unreadable};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// Reads the transcription result. If any sentence has text but no speaker, the whole result is rejected
 pub fn reading(response: &Value, model: &str) -> anyhow::Result<Reading> {
@@ -21,9 +20,9 @@ pub fn reading(response: &Value, model: &str) -> anyhow::Result<Reading> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut text = String::new();
-    let mut regions: Vec<Region> = Vec::new();
-    let mut last_speaker: Option<String> = None;
+    let mut turns = Turns::new(Some(model.to_string()), |speaker| {
+        format!("Speaker {speaker}")
+    });
     for (index, seg) in segments.iter().enumerate() {
         let said = crate::mineru::without_nul(seg["text"].as_str().unwrap_or_default());
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -44,60 +43,23 @@ pub fn reading(response: &Value, model: &str) -> anyhow::Result<Reading> {
         if end_ms < start_ms {
             return Err(invalid_time("ends before it starts").into());
         }
-        let start = text.len();
-        if last_speaker.as_deref() == Some(speaker.as_str()) {
-            text.push(' ');
-        } else {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&format!("Speaker {speaker}: "));
-        }
-        text.push_str(&said);
-        regions.push(Region {
-            range: start..text.len(),
-            place: Place::Time {
-                start_ms: start_ms.round() as u64,
-                end_ms: end_ms.round() as u64,
-                speaker: speaker.clone(),
-            },
-        });
-        last_speaker = Some(speaker);
+        turns.push(
+            Some(speaker),
+            &said,
+            start_ms.round() as u64,
+            end_ms.round() as u64,
+        );
     }
-    if text.is_empty() {
+    turns.finish().ok_or_else(|| {
         // The whole thing has no sentences; a single undivided block of text also cannot tell who is speaking
         if response["text"]
             .as_str()
             .is_some_and(|t| !t.trim().is_empty())
         {
-            return Err(NoSpeakers.into());
+            NoSpeakers.into()
+        } else {
+            Unreadable("No speech was found in this recording".into()).into()
         }
-        return Err(Unreadable("No speech was found in this recording".into()).into());
-    }
-    let (first, last) = (&regions[0], &regions[regions.len() - 1]);
-    let whole = |p: &Place| match p {
-        Place::Time {
-            start_ms, end_ms, ..
-        } => (*start_ms, *end_ms),
-        Place::Page { .. } => (0, 0),
-    };
-    // The segment's anchor first covers the whole recording; after chunking, it is rewritten from the sentences each chunk covers
-    let anchor = json!({
-        "start_ms": whole(&first.place).0,
-        "end_ms": whole(&last.place).1,
-        "speaker": [],
-    });
-    Ok(Reading {
-        segments: vec![Segment {
-            range: 0..text.len(),
-            provenance: Provenance {
-                origin: Origin::Transcribed,
-                model: Some(model.to_string()),
-                anchor: Some(anchor),
-            },
-        }],
-        text,
-        regions,
     })
 }
 
@@ -110,6 +72,8 @@ fn millis(v: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provenance::Origin;
+    use serde_json::json;
 
     fn meeting() -> Value {
         json!({
