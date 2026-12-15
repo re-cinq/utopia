@@ -3,7 +3,7 @@
 use crate::github_issues::GithubApi;
 use jsonwebtoken::EncodingKey;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -33,9 +33,13 @@ impl fmt::Debug for GithubApp {
 }
 
 #[derive(Debug, Default)]
-pub struct GithubApps(HashMap<String, ConfiguredApp>);
+pub struct GithubApps(BTreeMap<String, ConfiguredApp>);
 
 impl GithubApps {
+    pub fn iter(&self) -> impl Iterator<Item = &ConfiguredApp> {
+        self.0.values()
+    }
+
     pub fn for_host(&self, host: &str) -> Option<&ConfiguredApp> {
         self.0.get(&normalized_host(host).ok()?)
     }
@@ -76,7 +80,7 @@ pub(crate) fn parse_apps_through(
     json: &str,
     api_of: impl Fn(&str) -> anyhow::Result<GithubApi>,
 ) -> anyhow::Result<GithubApps> {
-    let mut apps = HashMap::new();
+    let mut apps = BTreeMap::new();
     for config in serde_json::from_str::<Vec<AppConfig>>(json)? {
         let api = api_of(&config.host)?;
         let host = api.host().to_string();
@@ -119,7 +123,7 @@ pub fn app_jwt(app: &GithubApp, now: i64) -> anyhow::Result<String> {
 /// An App with the cache of installation tokens it mints from its own host's API.
 pub struct ConfiguredApp {
     pub app: GithubApp,
-    api: GithubApi,
+    pub(crate) api: GithubApi,
     cached: Mutex<HashMap<(u64, String), Grant>>,
 }
 
@@ -129,6 +133,33 @@ impl fmt::Debug for ConfiguredApp {
             .field("app", &self.app)
             .field("api_base", &self.api.base)
             .finish_non_exhaustive()
+    }
+}
+
+/// GitHub's own description of an installation of an App.
+#[derive(Deserialize)]
+pub struct GithubInstallation {
+    pub account: GithubAccount,
+    pub repository_selection: String,
+    pub suspended_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct GithubAccount {
+    pub login: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AppCallError {
+    NotFound,
+    Other(String),
+}
+
+impl<E: std::fmt::Display> From<E> for AppCallError {
+    fn from(error: E) -> Self {
+        Self::Other(error.to_string())
     }
 }
 
@@ -212,6 +243,42 @@ impl ConfiguredApp {
         let grant = self.request_grant(installation_id, repo_name, now).await?;
         self.cached.lock().unwrap().insert(key, grant.clone());
         Ok(grant.token)
+    }
+
+    pub fn install_url(&self) -> String {
+        format!(
+            "https://{}/apps/{}/installations/new",
+            self.app.host, self.app.slug
+        )
+    }
+
+    pub async fn installation(
+        &self,
+        installation_id: i64,
+        now: i64,
+    ) -> Result<GithubInstallation, AppCallError> {
+        let http = crate::ingest_sources::github_client(&self.api).await?;
+        let resp = http
+            .get(format!(
+                "{}/app/installations/{installation_id}",
+                self.api.base
+            ))
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .bearer_auth(app_jwt(&self.app, now)?)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppCallError::NotFound);
+        }
+        if !status.is_success() {
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let reason = body["message"].as_str().unwrap_or_default();
+            return Err(AppCallError::Other(format!(
+                "github answered {status}: {reason}"
+            )));
+        }
+        Ok(resp.json().await?)
     }
 
     async fn request_grant(

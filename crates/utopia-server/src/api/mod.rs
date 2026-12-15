@@ -11,6 +11,7 @@ mod edge_sets_routes;
 mod events_routes;
 mod export_routes;
 mod glossary_routes;
+mod github_app_routes;
 mod google_drive_routes;
 mod graph_routes;
 mod jobs_routes;
@@ -129,6 +130,8 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         // Google Drive sources (0074): only present if the deployment configured an OAuth client; the callback lands in the connect popup
         .route("/google-drive/status", get(google_drive_routes::status))
         .route("/google-drive/callback", get(google_drive_routes::callback))
+        .route("/github-app/status", get(github_app_routes::status))
+        .route("/github-app/{host}/callback", get(github_app_routes::callback))
         // My own bindings: view and unlink. Binding goes through `/auth/oidc/start?link=1`, and the person completes it themselves
         .route(
             "/auth/oidc/me",

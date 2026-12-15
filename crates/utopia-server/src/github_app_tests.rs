@@ -226,7 +226,26 @@ fn minter(server: &MockServer) -> ConfiguredApp {
         .unwrap()
 }
 
-fn decode_app_jwt(jwt: &str) -> jsonwebtoken::TokenData<Value> {
+pub(crate) fn state_in(
+    pool: sqlx::PgPool,
+    dir: &tempfile::TempDir,
+) -> anyhow::Result<crate::state::AppState> {
+    let cfg = utopia_core::config::AppConfig {
+        data_dir: dir.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let search = std::sync::Arc::new(utopia_search::SearchIndex::open(
+        &dir.path().join("search"),
+    )?);
+    Ok(crate::state::AppState::new(
+        pool,
+        &cfg,
+        search,
+        "test-only".into(),
+    ))
+}
+
+pub(crate) fn decode_app_jwt(jwt: &str) -> jsonwebtoken::TokenData<Value> {
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
     validation.validate_exp = false;
     validation.required_spec_claims.clear();

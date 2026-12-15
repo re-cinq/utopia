@@ -490,7 +490,7 @@ pub async fn select(
 }
 
 /// A small page with no script. The strings are hardcoded here; nothing from the request is concatenated in
-fn page(title: &str, body: &str) -> Html<String> {
+pub(crate) fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\

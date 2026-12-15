@@ -13,7 +13,7 @@ use crate::error::ApiResult;
 use crate::state::AppState;
 use uuid::Uuid;
 
-fn require_admin(user: &User) -> Result<(), AppError> {
+pub(crate) fn require_admin(user: &User) -> Result<(), AppError> {
     if user.is_admin {
         Ok(())
     } else {

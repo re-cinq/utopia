@@ -1,7 +1,7 @@
 //! A GitHub source without its own auth_header reads through the deployment's GitHub App installation
 //! for its repo owner on its host.
 use super::{sync_github_issues_with_client, sync_github_repo_with_client};
-use crate::github_app::tests::{app, load_served_by};
+use crate::github_app::tests::{app, load_served_by, state_in};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use utopia_core::models::Source;
@@ -41,14 +41,7 @@ impl Fixture {
             .await?;
         let source = utopia_store::sources::get(&pool, sid).await?;
         let dir = tempfile::tempdir()?;
-        let cfg = utopia_core::config::AppConfig {
-            data_dir: dir.path().to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let search = Arc::new(utopia_search::SearchIndex::open(
-            &dir.path().join("search"),
-        )?);
-        let state = crate::state::AppState::new(pool, &cfg, search, "test-only".into());
+        let state = state_in(pool, &dir)?;
         Ok(Self {
             state,
             source,
