@@ -341,3 +341,82 @@ async fn a_retraction_the_second_vote_calls_stated_becomes_a_keep() -> anyhow::R
     f.cleanup().await?;
     run
 }
+
+#[tokio::test]
+async fn a_long_document_is_reviewed_against_the_part_each_fact_came_from() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({"a":[[0,"keep"]]})]).await? else {
+        return Ok(());
+    };
+    let run = async {
+        let filler = "The weather was mild and the market was quiet. ".repeat(400);
+        assert!(filler.chars().count() > DOC_CHARS);
+        let evidence_chunk = Uuid::now_v7();
+        sqlx::query("UPDATE chunks SET text=$2 WHERE document_id=$1 AND seq=0")
+            .bind(f.doc)
+            .bind(&filler)
+            .execute(&f.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ($1,$2,$3,1,'Acme is based in London. Jane Roe runs Acme.')",
+        )
+        .bind(evidence_chunk)
+        .bind(f.kb)
+        .bind(f.doc)
+        .execute(&f.pool)
+        .await?;
+        sqlx::query("UPDATE fact_evidence SET chunk_id=$2, quote='Acme is based in London.' WHERE fact_id=$1")
+            .bind(f.fine)
+            .bind(evidence_chunk)
+            .execute(&f.pool)
+            .await?;
+        review(&f.state, f.kb).await?;
+        let prompt = f.prompt_of(0);
+        assert!(prompt.contains("Jane Roe runs Acme."), "{}", prompt.chars().take(400).collect::<String>());
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+#[tokio::test]
+async fn an_addition_quoting_a_chunk_offered_before_is_dropped() -> anyhow::Result<()> {
+    let script = json!({"a":[
+        [0,"keep"],
+        [1,"keep"],
+        [null,"add",{"subject":"Acme","property":"ceo","object":"Jane Roe"},"stated","Jane Roe runs Acme"],
+        [null,"add",{"subject":"Acme","property":"based_in","object":"Paris"},"stated","Acme has moved to Paris"]
+    ]});
+    let Some(f) = Fx::new(vec![script]).await? else {
+        return Ok(());
+    };
+    let run = async {
+        sqlx::query(
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text) VALUES ($1,$2,$3,1,'Acme has moved to Paris.')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(f.kb)
+        .bind(f.doc)
+        .execute(&f.pool)
+        .await?;
+        let evidence_chunk: Uuid =
+            sqlx::query_scalar("SELECT id FROM chunks WHERE document_id=$1 AND seq=0")
+                .bind(f.doc)
+                .fetch_one(&f.pool)
+                .await?;
+        let earlier_run = utopia_store::errata::start_run(&f.pool, f.kb, f.doc, 0, 0).await?;
+        utopia_store::errata::mark_offered(&f.pool, earlier_run, &[evidence_chunk]).await?;
+        review(&f.state, f.kb).await?;
+        let quotes: Vec<String> = sqlx::query_scalar(
+            "SELECT quote FROM errata_actions WHERE document_id=$1 AND action='add'",
+        )
+        .bind(f.doc)
+        .fetch_all(&f.pool)
+        .await?;
+        assert_eq!(quotes, vec!["Acme has moved to Paris".to_string()]);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}

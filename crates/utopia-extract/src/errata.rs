@@ -31,22 +31,38 @@ pub struct ErrataProperty<'a> {
     pub datatype: Option<&'a str>,
 }
 
-pub const ERRATA_SYSTEM: &str = "You review facts that were read from ONE document into a knowledge graph. \
+// Written once as macros so `ERRATA_SYSTEM` (concat!) and the no-additions variant (`replace`) cannot drift apart
+macro_rules! add_permission {
+    () => {
+        "Only after you have answered every fact may you add facts the document states plainly, the ontology can hold, and the list lacks. \
+Do not add a fact whose subject or object is not named in the document.\n"
+    };
+}
+macro_rules! add_row {
+    () => {
+        ",[null,\"add\",{\"subject\":name,\"property\":key,\"object\":name_or_value},reason,quote]"
+    };
+}
+
+pub const ERRATA_SYSTEM: &str = concat!(
+    "You review facts that were read from ONE document into a knowledge graph. \
 You get the document, the ontology's properties, and a numbered list of facts. Some facts carry a FLAG from a structural check: \
 domain = the subject is not a kind of thing the property allows; range = the object is not; \
 name_absent = a name in the fact does not occur in the document; no_date = a date property holds something that is not a date.\n\
 For EVERY fact answer one of:\n\
 - keep: the document states it and the property fits.\n\
 - retract: the document does not state it, or no property in the ontology fits what it states.\n\
-- revise: the document states something close; give the property key and/or the object the document supports (a name that occurs in the document, or a value).\n\
-Only after you have answered every fact may you add facts the document states plainly, the ontology can hold, and the list lacks. \
-Do not add a fact whose subject or object is not named in the document.\n\
+- revise: the document states something close; give the property key and/or the object the document supports (a name that occurs in the document, or a value).\n",
+    add_permission!(),
+    "\
 Every retract, revise and add must quote the document's own words: one contiguous span, verbatim. Never quote words that are not in the document. \
 Prefer keeping a fact over retracting it when the document supports it; removing a correct fact costs more than leaving a doubtful one.\n\
 Write each reason in {LANGUAGE}; do not translate quotes, entity names, ontology keys or JSON action names.\n\
 Answer with JSON only, no prose:\n\
-{\"a\":[[id,\"keep\"],[id,\"retract\",reason,quote],[id,\"revise\",{\"property\":key|null,\"object\":text|null},reason,quote],\
-[null,\"add\",{\"subject\":name,\"property\":key,\"object\":name_or_value},reason,quote]]}";
+{\"a\":[[id,\"keep\"],[id,\"retract\",reason,quote],[id,\"revise\",{\"property\":key|null,\"object\":text|null},reason,quote]",
+    add_row!(),
+    "]}"
+);
 
 fn property_line(p: &ErrataProperty<'_>) -> String {
     let mut line = format!("- {} ({}): {}", p.key, p.label, p.description.trim());
@@ -93,11 +109,19 @@ pub fn build_errata_messages(
     properties: &[ErrataProperty<'_>],
     facts: &[ErrataFact<'_>],
     ontology_lang: &str,
+    may_add: bool,
 ) -> Vec<ChatMessage> {
     let language = if ontology_lang == "zh" {
         "Chinese"
     } else {
         "English"
+    };
+    let system = if may_add {
+        ERRATA_SYSTEM.to_string()
+    } else {
+        ERRATA_SYSTEM
+            .replace(add_permission!(), "Do not add facts.\n")
+            .replace(add_row!(), "")
     };
     let props = properties
         .iter()
@@ -112,7 +136,7 @@ pub fn build_errata_messages(
     vec![
         ChatMessage {
             role: "system".into(),
-            content: ERRATA_SYSTEM.replace("{LANGUAGE}", language),
+            content: system.replace("{LANGUAGE}", language),
         },
         ChatMessage {
             role: "user".into(),
@@ -385,7 +409,7 @@ mod tests {
             datatype: None,
         }];
         let prompt =
-            |lang| build_errata_messages("Acme is based in London.", &props, &facts(), lang);
+            |lang| build_errata_messages("Acme is based in London.", &props, &facts(), lang, true);
         let m = prompt("zh");
         let en = prompt("en");
         assert_eq!(m.len(), 2);
@@ -401,6 +425,16 @@ mod tests {
             u.contains("1: Acme (organization) —based_in→ London (place)\n")
                 || u.ends_with("1: Acme (organization) —based_in→ London (place)")
         );
+    }
+
+    #[test]
+    fn a_request_that_shows_no_new_text_asks_for_no_additions() {
+        let system = &build_errata_messages("Acme is based in London.", &[], &facts(), "en", false)
+            [0]
+        .content;
+        assert!(system.contains("Do not add facts."));
+        assert!(!system.contains("may you add facts"));
+        assert!(!system.contains("\"add\""));
     }
 
     #[test]

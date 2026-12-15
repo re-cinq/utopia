@@ -51,6 +51,7 @@ mod a_batch_decides_like_a_person;
 mod a_batch_gathers_its_neighbours_in_order;
 mod a_bound_statement_becomes_a_typed_fact;
 mod a_busy_recompute_is_left_to_a_queued_job;
+mod a_chunk_offered_for_additions_is_not_offered_again;
 mod a_chunk_says_where_its_words_came_from;
 mod a_clash_needs_both_at_once;
 mod a_contradiction_points_upstream;

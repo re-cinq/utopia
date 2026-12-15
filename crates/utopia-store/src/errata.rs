@@ -202,6 +202,67 @@ pub async fn start_run(
     Ok(id)
 }
 
+/// A live chunk of the document that no errata request has offered for additions yet
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct UnofferedChunk {
+    pub chunk_id: Uuid,
+    pub seq: i32,
+    pub text: String,
+}
+
+/// The document's live chunks not yet offered for additions, in document order
+pub async fn unoffered_chunks(pool: &PgPool, document_id: Uuid) -> AppResult<Vec<UnofferedChunk>> {
+    Ok(sqlx::query_as::<_, UnofferedChunk>(
+        "SELECT c.id AS chunk_id, c.seq, c.text FROM chunks c
+          WHERE c.document_id = $1 AND c.superseded_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM errata_offered_chunks o WHERE o.chunk_id = c.id)
+          ORDER BY c.seq",
+    )
+    .bind(document_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// One place a fact was read from: the chunk (live or superseded), its position and text, and the fact's quote in it
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct EvidenceRow {
+    pub fact_id: Uuid,
+    pub chunk_id: Uuid,
+    pub seq: i32,
+    pub text: String,
+    pub quote: Option<String>,
+}
+
+/// Where these facts were read from in this document
+pub async fn evidence_of(
+    pool: &PgPool,
+    document_id: Uuid,
+    fact_ids: &[Uuid],
+) -> AppResult<Vec<EvidenceRow>> {
+    Ok(sqlx::query_as::<_, EvidenceRow>(
+        "SELECT fe.fact_id, fe.chunk_id, c.seq, c.text, fe.quote
+           FROM fact_evidence fe JOIN chunks c ON c.id = fe.chunk_id
+          WHERE fe.document_id = $1 AND fe.fact_id = ANY($2)
+          ORDER BY c.seq",
+    )
+    .bind(document_id)
+    .bind(fact_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Records that this run offered these chunks for additions
+pub async fn mark_offered(pool: &PgPool, run_id: Uuid, chunk_ids: &[Uuid]) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO errata_offered_chunks (chunk_id, run_id) SELECT unnest($2::uuid[]), $1 ON CONFLICT (chunk_id) DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(chunk_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Closing the books: how many calls were made and how much usage the endpoint reported (left empty if not reported)
 pub async fn finish_run(
     pool: &PgPool,
