@@ -13,6 +13,7 @@ mod errata_text;
 mod error;
 mod extraction;
 mod extraction_open;
+mod github_app;
 mod github_issues;
 mod github_repo;
 mod gitlab_issues;
