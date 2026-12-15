@@ -115,6 +115,23 @@ pub async fn process_document(state: &AppState, document_id: Uuid) -> anyhow::Re
     }
 }
 
+fn reading_pieces(
+    reading: utopia_ingest::Reading,
+    chunk_tokens: usize,
+) -> anyhow::Result<(
+    String,
+    Vec<utopia_ingest::ChunkPiece>,
+    Vec<utopia_ingest::ParseWarning>,
+)> {
+    if reading.text.trim().is_empty() {
+        return Err(
+            utopia_ingest::Unreadable("The reader found no text in this file".into()).into(),
+        );
+    }
+    let pieces = reading.chunk(chunk_tokens);
+    Ok((reading.text, pieces, Vec::new()))
+}
+
 async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     let doc = &input.document;
     let document_id = doc.id;
@@ -131,8 +148,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     state.emit_document(doc.kb_id, document_id);
     let bytes = state.blob.get(&doc.sha256).await?;
     let filename = doc.filename.clone();
-    let (parsed, bytes) =
-        tokio::task::spawn_blocking(move || (utopia_ingest::parse(&filename, &bytes), bytes))
+    let (outcome, bytes) =
+        tokio::task::spawn_blocking(move || (utopia_ingest::read(&filename, &bytes), bytes))
             .await?;
     let kb_row = utopia_store::kbs::get(&state.pool, doc.kb_id).await?;
     let settings = utopia_store::settings::get(&state.pool, kb_row.workspace_id).await?;
@@ -140,8 +157,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
         source_kind(state, doc.source_id).await?.as_deref() == Some("statements");
 
     // 2. Chunk and store
-    let (text, pieces, warnings) = match parsed {
-        Ok(parsed) => {
+    let (text, pieces, warnings) = match outcome {
+        Ok(utopia_ingest::Read::Parsed(parsed)) => {
             let warnings = parsed.warnings;
             // Parsed body text may contain NULs (common in PDF text layers); strip them before storing (#611), which the memory
             // path shares via `utopia_core::without_nul` (#665). The stripping must happen before lengths are computed and before chunking: from then on
@@ -163,6 +180,8 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
             };
             (text, pieces, warnings)
         }
+        // A subtitle file with a WEBVTT header already carries speakers and times in its text, and needs no reader service
+        Ok(utopia_ingest::Read::Reading(reading)) => reading_pieces(reading, state.chunk_tokens)?,
         // Scanned pages and images without a text layer: if the workspace has a layout-recognition service configured, hand it over (0040 second slice),
         // chunk by page with the page number and box recorded. Recordings go to the speaker-labelling transcription model (third slice),
         // each chunk recording its start and end times and speaker. If none is configured, the error is raised as before, and the outside degrades it
@@ -185,14 +204,7 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
                 }
                 (_, None) => return Err(e),
             };
-            if reading.text.trim().is_empty() {
-                return Err(utopia_ingest::Unreadable(
-                    "The reader found no text in this file".into(),
-                )
-                .into());
-            }
-            let pieces = reading.chunk(state.chunk_tokens);
-            (reading.text, pieces, Vec::new())
+            reading_pieces(reading, state.chunk_tokens)?
         }
     };
     let text_len = text.chars().count() as i32;
