@@ -17,6 +17,7 @@ mod github_app;
 mod github_app_reconcile;
 mod github_issues;
 mod github_repo;
+mod github_webhook;
 mod gitlab_issues;
 mod gitlab_repo;
 mod google_drive;

@@ -109,6 +109,26 @@ pub async fn list(pool: &PgPool, host: &str) -> AppResult<Vec<Installation>> {
     .await?)
 }
 
+/// Whether this delivery id is seen for the first time; GitHub redelivers, and a delivery is applied once.
+pub async fn first_delivery(pool: &PgPool, delivery_id: &str) -> AppResult<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO github_webhook_deliveries (delivery_id) VALUES ($1) ON CONFLICT DO NOTHING",
+    )
+    .bind(delivery_id)
+    .execute(pool)
+    .await?;
+    Ok(inserted.rows_affected() == 1)
+}
+
+/// Releases a delivery id whose application failed, so GitHub's redelivery is applied.
+pub async fn forget_delivery(pool: &PgPool, delivery_id: &str) -> AppResult<()> {
+    sqlx::query("DELETE FROM github_webhook_deliveries WHERE delivery_id = $1")
+        .bind(delivery_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "github_installations_tests.rs"]
 mod tests;

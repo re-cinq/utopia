@@ -16,3 +16,9 @@ CREATE TABLE IF NOT EXISTS github_installations (
 
 CREATE UNIQUE INDEX IF NOT EXISTS github_installations_host_owner
     ON github_installations (host, lower(account_login));
+
+-- GitHub redelivers; a delivery id is applied once.
+CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
+    delivery_id TEXT        PRIMARY KEY,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

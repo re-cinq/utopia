@@ -11,6 +11,7 @@ mod edge_sets_routes;
 mod events_routes;
 mod export_routes;
 mod github_app_routes;
+mod github_webhook_routes;
 mod glossary_routes;
 mod google_drive_routes;
 mod graph_routes;
@@ -131,6 +132,11 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/google-drive/status", get(google_drive_routes::status))
         .route("/google-drive/callback", get(google_drive_routes::callback))
         .route("/github-app/status", get(github_app_routes::status))
+        // GitHub's signed deliveries: authenticated by the App's webhook secret, no session
+        .route(
+            "/webhooks/github/{host}",
+            post(github_webhook_routes::receive),
+        )
         .route(
             "/github-app/{host}/callback",
             get(github_app_routes::callback),
