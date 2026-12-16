@@ -86,7 +86,35 @@ fn reads_by_timestamp(kind: SourceKind) -> bool {
     )
 }
 
+/// One run per source at a time: webhook follow-ups and config-change re-queues can queue a sync while one is running,
+/// and an older run finishing last would overwrite newer content. A second one waits 30 s and tries again.
 pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<SyncStats> {
+    let mut guard = state.pool.acquire().await?;
+    let locked: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('sync_source'), hashtext($1))")
+            .bind(source_id.to_string())
+            .fetch_one(&mut *guard)
+            .await?;
+    if !locked {
+        tracing::info!(%source_id, "source already syncing, queueing this sync again in half a minute");
+        utopia_store::jobs::enqueue_unless_queued_after(
+            &state.pool,
+            "sync_source",
+            serde_json::json!({ "source_id": source_id }),
+            std::time::Duration::from_secs(30),
+        )
+        .await?;
+        return Ok(SyncStats::default());
+    }
+    let result = sync_source_locked(state, source_id).await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('sync_source'), hashtext($1))")
+        .bind(source_id.to_string())
+        .execute(&mut *guard)
+        .await;
+    result
+}
+
+async fn sync_source_locked(state: &AppState, source_id: Uuid) -> anyhow::Result<SyncStats> {
     let source = utopia_store::sources::get(&state.pool, source_id).await?;
     let kind = SourceKind::parse(&source.kind);
     // #1212 / ADR 0072: the lower bound comes from **this source's own cursor**.

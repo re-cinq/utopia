@@ -34,7 +34,7 @@ replaces the old row. `GET /api/v1/github-app/status` (admins) lists each host w
 **3. A source without its own token reads through its owner's installation on its host.** Order: a pasted
 `auth_header` wins; otherwise, when the source's host has an App and its repository's owner has an installation there,
 Utopia mints an installation token for that one repository with read access to contents, issues, pull requests and
-metadata, and keeps it until five minutes before it expires; otherwise it reads unauthenticated, as before. An
+metadata, and keeps it until 45 minutes before it expires; otherwise it reads unauthenticated, as before. An
 installation on another host is never used. A suspended installation stops the read with
 "GitHub App installation for <owner> is suspended" before any request.
 
@@ -89,7 +89,10 @@ The route accepts bodies up to 25 MiB, GitHub's cap on a payload. ([validated by
 - Known limit: an installation deleted while reconcile or an installation event is reading GitHub can come back until
   the next boot's reconcile; meanwhile only that owner's syncs fail.
 - Known limit: a sync reads with one installation token, handed out with at least 45 minutes left of its hour, so a
-  single sync running longer than that fails and the next one picks up. ([validated by a_cached_token_with_less_than_forty_five_minutes_left_is_not_handed_out](crates/utopia-server/src/github_app_tests.rs#L372))
+  single sync running longer than about 45 minutes may fail; an issue source whose import window keeps taking longer
+  than that can keep failing until it is read with a personal token (a stored token wins over the App). ([validated by a_cached_token_with_less_than_forty_five_minutes_left_is_not_handed_out](crates/utopia-server/src/github_app_tests.rs#L372))
+- One source syncs one run at a time: a second sync of a source that is already syncing reads nothing and waits 30 s
+  before trying again. ([validated by a_sync_of_a_source_that_is_already_syncing_reads_nothing_and_is_queued_again](crates/utopia-server/src/github_app_sync_tests.rs#L343))
 - Sign-in through GitHub and writing to GitHub are out of scope.
 
 ## Setting it up

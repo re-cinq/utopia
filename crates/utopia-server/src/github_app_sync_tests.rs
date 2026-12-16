@@ -337,3 +337,49 @@ async fn a_repo_source_without_a_pat_reads_its_tree_through_the_installation() -
     );
     Ok(())
 }
+
+/// `super::sync_source` reads github.com itself, so the overlap is driven through a custom source whose endpoint is the MockServer:
+/// the exclusion belongs to `sync_source` for every kind.
+#[tokio::test]
+async fn a_sync_of_a_source_that_is_already_syncing_reads_nothing_and_is_queued_again(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"items": []}))
+                .set_delay(std::time::Duration::from_millis(400)),
+        )
+        .mount(&server)
+        .await;
+    let fixture = Fixture::new(&url, "custom", json!({"endpoint": server.uri()})).await?;
+    let source_id = fixture.source.id;
+
+    let (first, second) = tokio::join!(
+        super::sync_source(&fixture.state, source_id),
+        super::sync_source(&fixture.state, source_id)
+    );
+    let queued_again: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM jobs
+          WHERE kind = 'sync_source' AND status = 'queued' AND payload->>'source_id' = $1
+            AND run_at > now() + interval '20 seconds'",
+    )
+    .bind(source_id.to_string())
+    .fetch_all(&fixture.state.pool)
+    .await?;
+    let reads = server.received_requests().await.unwrap_or_default().len();
+    sqlx::query("DELETE FROM jobs WHERE kind = 'sync_source' AND payload->>'source_id' = $1")
+        .bind(source_id.to_string())
+        .execute(&fixture.state.pool)
+        .await?;
+    fixture.cleanup("none").await?;
+
+    assert_eq!(
+        (first.is_ok(), second.is_ok(), reads, queued_again),
+        (true, true, 1, vec![json!({"source_id": source_id})])
+    );
+    Ok(())
+}
