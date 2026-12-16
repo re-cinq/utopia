@@ -39,6 +39,51 @@ A workspace that typed its own endpoint and model keeps them. To move such a wor
 
 The pod's image has no `curl`, so check the identity from a debug container in the pod, which shares its network and identity: `kubectl debug -n <namespace> <pod> -it --image=curlimages/curl -- curl -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email` prints the Google service account.
 
+## GitHub App
+
+GitHub sources can read through a GitHub App instead of a personal token pasted into each source ([RC-074](../docs/decisions/re-cinq/RC-074-a-github-source-reads-through-the-deployments-github-app.md)). An organisation installs the App once; every source on that host whose repository it owns then reads with a short-lived installation token, narrowed to that one repository and read-only. The App's webhook queues a sync as soon as something is pushed, opened or commented on. Without the App, sources read with their pasted token, or unauthenticated, as before.
+
+Utopia reads its Apps from one JSON file at boot, named by `UTOPIA_GITHUB_APPS_FILE`, one entry per host. Nothing about the App is entered in the UI, and no App settings are kept in the database.
+
+```json
+[
+  {
+    "host": "github.com",
+    "app_id": 123456,
+    "slug": "utopia-acme",
+    "private_key": "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----\n",
+    "webhook_secret": "...",
+    "webhook_secret_previous": "..."
+  },
+  {
+    "host": "infoniqa-gmbh.ghe.com",
+    "app_id": 42,
+    "slug": "utopia-suitefy",
+    "private_key": "...",
+    "webhook_secret": "..."
+  }
+]
+```
+
+- `host` is `github.com`, a `*.ghe.com` host, or a GitHub Enterprise Server host; the API address is derived from it the same way as for a source.
+- `app_id` and `private_key` sign the request for an installation token. The key is the PEM GitHub generates for the App, inline with `\n` line breaks.
+- `slug` makes the install link, `https://<host>/apps/<slug>/installations/new`.
+- `webhook_secret` checks `X-Hub-Signature-256` on every delivery. `webhook_secret_previous` is optional and is accepted too, for rotation: set the new secret on GitHub, move the old one here, and remove it once GitHub signs with the new one.
+
+The server refuses to start, naming the host, when two entries share a host, a key is not an RSA PEM, or a webhook secret is empty.
+
+In the chart, put the file in a Secret under the key `apps.json` and name it in `githubApps.secretName`. The chart mounts it read-only at `/etc/utopia/github-apps/` and sets `UTOPIA_GITHUB_APPS_FILE` to `apps.json` in it. Left empty, the default, nothing is mounted and there is no App.
+
+On GitHub, for each host:
+
+- Permissions, all read-only: Contents, Issues, Pull requests, Metadata.
+- Events: Push, Issues, Issue comment, Pull request. Installation events come with every App.
+- Setup URL: `https://<hostname>/api/v1/github-app/<host>/callback`.
+- Webhook URL: `https://<hostname>/api/v1/webhooks/github/<host>`, with the `webhook_secret` above.
+- "Any account" lets other organisations install it; "Only on this account" keeps it to the owner.
+
+Then a system admin opens Administration → Deployment → GitHub App and follows "Install on GitHub". GitHub sends them back to the callback, Utopia checks the installation with GitHub and lists the account. The list is also refreshed from GitHub at every boot and kept current by `installation` webhooks. A source finds its installation by its repository's owner on the same host. A token stored on a source wins over the App; to move an existing source over, tick "Stop using a stored token and read through the GitHub App" in its settings.
+
 ## Backups and restore
 
 `database.backup.objectStore` (a barman ObjectStore `configuration`, here GCS) sends a nightly base backup and continuous WAL through the barman-cloud plugin. The cluster's Kubernetes service account `utopia-db` reaches the bucket through Workload Identity; the Google service account and the bucket are defined in re-cinq/infrastructure, `projects/internal/database-backups.tf`.
