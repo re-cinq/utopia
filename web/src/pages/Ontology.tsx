@@ -2301,7 +2301,7 @@ function MissesPanel({
     queryKey: ["questionReport", kbId],
     queryFn: () => api.questionReport(kbId),
   }).data?.uncovered;
-  // 后台还在跑什么（任务18）：有对齐在跑时提示「现在提案可能不完整」；跑完再提才全
+  // What runs in the background (task 18): while alignment runs, say “proposals now may be incomplete”; asking after it finishes gives complete ones
   const background = useQuery({
     queryKey: ["activeJobs", kbId],
     queryFn: () => api.activeJobs(kbId),
@@ -2342,9 +2342,9 @@ function MissesPanel({
     },
   });
   type Section = "map_to" | "entity_types" | "relation_types" | "attribute_types";
-  // 任务18：label 轻归一化（去空格、全角括号转半角）后精确匹配，查出已有同名条目。
-  // 不做语义近似——那是短语对齐的向量归并职责，这里只挡"一字不差"的重复
-  // 同名检查要对照本体当前的类与属性（关系表里 attribute 也在一起），单独拉一份
+  // Task 18: exact match after a light normalization of the label (whitespace removed, full-width brackets made half-width) finds existing entries of the same name.
+  // No semantic closeness: that is the job of the phrase alignment's vector merge; this only stops duplicates spelled "exactly the same"
+  // The same-name check compares against the ontology's current classes and properties (attributes are in the relation table too), fetched on its own
   const ontologyForDup = useQuery({
     queryKey: ["ontology", kbId],
     queryFn: () => api.ontology(kbId),
@@ -2413,8 +2413,8 @@ function MissesPanel({
   const proposalId = ({ section, key }: { section: Section; key: string }) => `${section}:${key}`;
   const adopting = usePendingIds<{ section: Section; key: string }>(["proposal-adopt", kbId], proposalId);
   const rejecting = usePendingIds<{ section: Section; key: string }>(["proposal-reject", kbId], proposalId);
-  // 「修改后采纳」弹窗的当前提案：三种 section 只编辑共有的几格（label / description），
-  // 属性额外能改 domains——采纳前把它挂对类，免得采纳完再回头编辑
+  // The proposal in the “edit, then adopt” dialog: the three sections edit only the fields they share (label / description),
+  // and an attribute can also change its domains, so it hangs off the right class before adoption instead of being edited afterwards
   const [editing, setEditing] = useState<{
     section: Section;
     key: string;
@@ -2423,9 +2423,9 @@ function MissesPanel({
     domains: string[];
   } | null>(null);
   const [editDomains, setEditDomains] = useState<string[]>([]);
-  // 任务18 块3：点「加入」时若已有同名条目，先弹确认而不是直接建——平台不会自动合并，
-  // 误建的重复只能事后手工清。确认仍要建才走 adopt。编辑弹窗里改过 label 的同名确认
-  // 会带着 edits 一起进来，确认后带着编辑内容采纳
+  // Task 18 part 3: when “add” is clicked and an entry of the same name exists, confirm first instead of creating: the platform does not merge automatically,
+  // and a duplicate created by mistake can only be cleaned up by hand later. Only a confirmed create goes on to adopt. A same-name confirmation for a label changed in the edit dialog
+  // comes in with its edits, and once confirmed it adopts with the edited content
   const [dupWarn, setDupWarn] = useState<{
     section: Section;
     key: string;
@@ -2435,8 +2435,8 @@ function MissesPanel({
   const adoptOrWarn = (section: Section, key: string) => {
     const p = (proposals?.[section] ?? []).find((x) => x.key === key);
     if (!p) return;
-    // 「用已有的」不新建元素，只是把形状绑到已有条目上——没有重复风险，不弹预警。
-    // 只有新建（类/关系/属性）才检查同名
+    // “Use the existing one” creates nothing new, it only binds the shape to an existing entry: no risk of a duplicate, no warning.
+    // Only a new class / relation / attribute is checked for the same name
     const dups = section === "map_to" ? [] : p.label ? duplicatesOf(section, p.label) : [];
     if (dups.length === 0) {
       adopt.mutate({ section, key });
@@ -2507,7 +2507,7 @@ function MissesPanel({
         }
       />
 
-      {/* 后台在跑什么（任务18）：对齐没完时提案会缺 domain / 缺关系，先说清楚再让人点 */}
+      {/* What runs in the background (task 18): before alignment ends, proposals may lack a domain or a relation, so say so before anyone clicks */}
       {backgroundData && (
         <p className="text-body text-ink-2">
           {alignmentActive
@@ -2665,7 +2665,7 @@ function MissesPanel({
           busy={adopt.isPending}
           onClose={() => setEditing(null)}
           onAdopt={(label, description, domains) => {
-            // 编辑改过的 label 同样过同名检查（review 意见）：直接采纳会绕过「加入」的预警
+            // A label changed in the edit dialog goes through the same-name check too (review comment): adopting directly would bypass the warning of “add”
             const dups = duplicatesOf(editing.section, label);
             if (dups.length > 0) {
               setDupWarn({
@@ -2690,7 +2690,7 @@ function MissesPanel({
   );
 }
 
-/** 采纳前的编辑弹窗：属性提案可以在这里把 domains 挂对类，再带着人改过的几格采纳 */
+/** The edit dialog before adoption: an attribute proposal can hang its domains off the right class here, then adopt with the fields the person changed */
 function AdoptEditDialog({
   kbId,
   proposal,
@@ -2722,9 +2722,9 @@ function AdoptEditDialog({
     queryKey: ["ontology", kbId],
     queryFn: () => api.ontology(kbId),
   });
-  // 加载失败只报一次：在 render body 里调 onError 会每次重渲染都弹 toast
-  // （比如 label 输入框每敲一个字）。onError 是父组件的内联函数、引用每渲染都变，
-  // 不能进依赖数组——只依赖 error 本身：同一个错误对象不会重复触发
+  // Report a load failure only once: calling onError in the render body would pop a toast on every re-render
+  // (for example on each keystroke in the label input). onError is the parent's inline function whose reference changes every render,
+  // so it cannot go in the dependency array; depend only on the error itself: the same error object does not fire twice
   const ontoError = ontology.error;
   useEffect(() => {
     if (ontoError) onError(ontoError);
@@ -3297,8 +3297,8 @@ function PlanRow({
   label: string;
   items: PlannedItem[];
   note?: string;
-  /** 每一条「不会按文件说的那样建」的说明。
-   *  **预览要把话说全**：只给一个数字（「跳过 3」），人不知道该改本体的哪里 */
+  /** The explanation for each attribute that “will not be built as the file says”.
+   *  **The preview has to say it all**: a bare number (“3 skipped”) does not tell a person where to change the ontology */
   details?: { key: string; reason: string }[];
 }) {
   if (items.length === 0) return null;

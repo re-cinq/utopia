@@ -52,8 +52,8 @@ pub async fn failed_in_kb(
     Ok(Json(json!({ "failed": failed })))
 }
 
-/// 这个库此刻还在跑或排着的任务，外加两侧对齐的进度（任务18：本体页「后台在跑什么」提示）。
-/// 只有 kind 与状态，不带 last_error——那是失败任务的事，这里只回答「还有没有活没干完」。
+/// The jobs of this base running or queued right now, plus the progress of both alignments (task 18: the ontology page's “what runs in the background” note).
+/// Only kind and status, no last_error: that belongs to failed jobs; this only answers “is there work left to do”.
 pub async fn active_in_kb(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,

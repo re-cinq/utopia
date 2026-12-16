@@ -157,7 +157,7 @@ pub async fn bindings<'e>(
     .await?)
 }
 
-/// 每个状态的条数（任务18：本体页后台进度提示）。
+/// The count of each status (task 18: the ontology page's background progress note).
 pub async fn counts_by_status(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<(String, i64)>> {
     Ok(sqlx::query_as(
         "SELECT status, count(*) FROM type_bindings WHERE kb_id = $1 GROUP BY status",

@@ -72,8 +72,8 @@ pub struct OwlProperty {
     /// How the property asks to be shown (RC-008): `utopia:role`, `utopia:tones`,
     /// `utopia:chain_next` literals, keyed by the bare word. Empty when the file says nothing.
     pub display_hints: BTreeMap<String, String>,
-    /// `utopia:display` / `utopia:tones` 合成的展示声明（0077）：`None` 是文件没说；
-    /// `Some({})` 是 `none`（文件明说清掉）；否则 `{"display": ..}`，有 tones 时再带 `"tones": ..`
+    /// The display declaration built from `utopia:display` / `utopia:tones` (0077): `None` means the file said nothing;
+    /// `Some({})` is `none` (the file explicitly clears it); otherwise `{"display": ..}`, plus `"tones": ..` when there are tones
     pub display: Option<serde_json::Value>,
 }
 
@@ -365,7 +365,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
     let utopia_temporal = format!("{UTOPIA_NS}temporal");
     // subject → the display hints it declares (RC-008); the first value of a key wins
     let mut hints: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    // `utopia:display` / `utopia:tones` 的全部字面值；合不合法要等知道属性种类才能判
+    // Every literal of `utopia:display` / `utopia:tones`; whether it is valid can only be judged once the property kind is known
     let mut displays: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut tones: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let utopia_display = format!("{UTOPIA_NS}display");
@@ -684,7 +684,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
 const DISPLAY_VALUES: [&str; 6] = ["title", "status", "span_start", "span_end", "link", "key"];
 const TONE_VALUES: [&str; 3] = ["ok", "warn", "danger"];
 
-/// `value=tone,..` 归一：去空白，重复的键留第一个；任何一对不合法整条作废
+/// Normalizes `value=tone,..`: trims whitespace, a repeated key keeps the first; any invalid pair voids the whole literal
 fn normalized_tones(literal: &str) -> Option<String> {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     for pair in literal.split(',') {
@@ -706,8 +706,8 @@ fn normalized_tones(literal: &str) -> Option<String> {
     )
 }
 
-/// 数据类型属性的展示声明，加上接受了几条 display / tones 三元组
-/// （第一条合法的生效，其余合法的静默吞掉）
+/// The display declaration of a datatype property, plus how many display / tones triples were accepted
+/// (the first valid one takes effect, the other valid ones are swallowed silently)
 fn declared_display(
     shown: &[String],
     tones: &[String],
@@ -940,12 +940,12 @@ fn pick_lang(vals: Option<&Vec<(String, Option<String>)>>) -> Option<String> {
         .map(|(v, _)| v.clone())
 }
 
-/// IRI 的局部名：最后一个 `#`、`/` 或 `:` 之后的部分。
+/// The local name of an IRI: the part after the last `#`, `/` or `:`.
 ///
-/// `:` 是为 URN 加的：我们自己的导出把页面上建的类铸成
-/// `urn:utopia:kb:{kb}:class:{key}`，里面没有 `#` 也没有 `/`。只按那两个切，整条 URN
-/// 都成了局部名，截到 40 个字符后每个 key 都是同一个 `urn_utopia_kb_…` 前缀，
-/// 导出的文件再导进空库就全撞了（#1592）。http IRI 的 `:` 都在最后一个 `/` 之前，不受影响
+/// `:` was added for URNs: our own export mints classes created on the page as
+/// `urn:utopia:kb:{kb}:class:{key}`, which has neither `#` nor `/`. Cutting only on those two, the whole URN
+/// became the local name, and truncated to 40 characters every key was the same `urn_utopia_kb_…` prefix,
+/// so an exported file imported into an empty base collided on everything (#1592). In an http IRI every `:` sits before the last `/`, so it is unaffected
 pub fn local_name(iri: &str) -> &str {
     iri.rsplit(['#', '/', ':']).next().unwrap_or(iri)
 }
@@ -1373,8 +1373,8 @@ mod tests {
         assert_eq!(key_from_iri("http://x#HTTP_Server"), "http_server");
     }
 
-    /// 我们自己导出的 URN 取最后一段（#1592）：从前整条 URN 都是局部名，
-    /// 截到 40 个字符后每个类、关系、属性的 key 都一样
+    /// A URN from our own export takes its last segment (#1592): the whole URN used to be the local name,
+    /// and truncated to 40 characters every class, relation and attribute had the same key
     #[test]
     fn a_urn_takes_its_key_from_the_last_segment() {
         let kb = "urn:utopia:kb:01a06dc4-f40a-7013-b09f-1b499e2e7441";
@@ -2061,7 +2061,7 @@ ex:twice a owl:ObjectProperty ; rdfs:label "twice" ; utopia:role "children" ; ut
         assert_eq!(hints_of(&p, "twice"), pairs(&[("role", "children")]));
     }
 
-    /// `utopia:display` / `utopia:tones` 要被读出来（0077）。
+    /// `utopia:display` / `utopia:tones` are read (0077).
     #[test]
     fn a_datatype_property_keeps_the_display_it_declares() {
         let ttl = r#"

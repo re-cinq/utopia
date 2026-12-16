@@ -418,7 +418,7 @@ pub fn emit_relation(
     // `state` is written too: import reads "not written" as "does not move", so if a relation changed back to state and is re-imported without it, it becomes event
     sink.l(&iri, &utopia("temporal"), &text(r.temporal.clone()))?;
     emit_display_hints(sink, &iri, &r.display_hints)?;
-    // 展示值也照抄（0077）：没有的不写，导入把「没写」读成「不动」
+    // The display value is copied too (0077): nothing is written when there is none, and the import reads “not written” as “leave alone”
     // A `tones` the RC-008 hints above already wrote is not written a second time
     for name in ["display", "tones"] {
         let hinted = r.display_hints.get(name).and_then(|v| v.as_str());

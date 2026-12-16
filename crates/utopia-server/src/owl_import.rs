@@ -342,7 +342,7 @@ pub async fn plan(
         format: format!("{format:?}").to_lowercase(),
         triples: proj.triples,
         classes_without_description: classes.iter().filter(|c| !c.has_description).count(),
-        // 单值属性也会闭合上一个值，一起数进这条警告（#1593）
+        // A single-valued attribute closes the previous value too, so it counts toward this warning (#1593)
         functional_relations: relations
             .iter()
             .chain(attributes.iter())
@@ -757,9 +757,9 @@ pub async fn apply(
             iri: p.iri.clone(),
             kind: "attribute",
             datatype: Some(dt.to_string()),
-            // 单值照词汇表的声明写（#1593）：页面上属性可以设成「单值——新值会闭合上一个」，
-            // 导出也写 owl:FunctionalProperty，导入从前一律写 false，往返一次就丢了。
-            // 其余公理是关于**实体之间**的边，属性的宾语是字面值，仍不写
+            // Single-valued as the vocabulary declares it (#1593): on the page an attribute can be set “single-valued, a new value closes the previous one”,
+            // and the export writes owl:FunctionalProperty, but the import always wrote false, so one round trip lost it.
+            // The other axioms are about edges **between entities**; an attribute's object is a literal, so they are still not written
             functional: p.functional,
             inverse_functional: false,
             transitive: false,

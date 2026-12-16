@@ -90,8 +90,8 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
     Ok(())
 }
 
-/// `jobs/active` 只报属于这个库的任务（任务18）：别的库排着的同种任务不该漏进来。
-/// 与 requeue 测试同一套「共享测试库也经得起跑」的写法——最后清掉自己建的行。
+/// `jobs/active` reports only the jobs of this base (task 18): a job of the same kind queued in another base must not leak in.
+/// Written like the requeue tests so a shared test database can take it: it removes the rows it created at the end.
 #[tokio::test]
 async fn active_jobs_lists_only_this_kb_and_its_binding_counts() -> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
@@ -116,9 +116,9 @@ async fn active_jobs_lists_only_this_kb_and_its_binding_counts() -> anyhow::Resu
         serde_json::json!({"kb_id": other_kb}),
     )
     .await?;
-    // 两侧绑定各来几条，验证 counts 也按库隔离：别的库的 bound 不该算进这个库的进度。
-    // 表约束：id 无默认值（生产路径生成），且 bound 必须有 type_id（shape 检查）——
-    // 照生产的样子先建两个类，再把 bound 绑上去
+    // A few bindings on each side, to check the counts are scoped to the base too: another base's bound rows must not count toward this base's progress.
+    // Table constraints: id has no default (the production path generates it), and a bound row must have a type_id (the shape check):
+    // as in production, create two classes first, then bind to them
     let class_a = Uuid::now_v7();
     let class_c = Uuid::now_v7();
     sqlx::query(
