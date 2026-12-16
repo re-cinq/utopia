@@ -88,8 +88,10 @@ fn reads_by_timestamp(kind: SourceKind) -> bool {
 
 /// One run per source at a time: webhook follow-ups and config-change re-queues can queue a sync while one is running,
 /// and an older run finishing last would overwrite newer content. A second one waits 30 s and tries again.
+/// The connection closes on drop instead of returning to the pool, so cancellation or a panic ends the session and cannot strand the lock.
 pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<SyncStats> {
     let mut guard = state.pool.acquire().await?;
+    guard.close_on_drop();
     let locked: bool =
         sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('sync_source'), hashtext($1))")
             .bind(source_id.to_string())
