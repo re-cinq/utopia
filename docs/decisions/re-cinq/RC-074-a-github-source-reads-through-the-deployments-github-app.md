@@ -72,6 +72,6 @@ the default branch wakes `github_repo` sources of that repository and host; `iss
 
 4. To rotate the webhook secret, set the new one on GitHub, move the old one to `webhook_secret_previous`, and remove
    it once GitHub signs with the new one.
-5. In Utopia, Settings → Deployment → GitHub App → "Install on GitHub". GitHub sends the admin back and the account
+5. In Utopia, Administration → Deployment → GitHub App → "Install on GitHub". GitHub sends the admin back and the account
    appears in the list. A GitHub source whose token field is left empty then reads through it. An existing source
    keeps its stored token until "Stop using a stored token and read through the GitHub App" is ticked in its settings.

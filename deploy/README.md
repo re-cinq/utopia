@@ -82,7 +82,7 @@ On GitHub, for each host:
 - Webhook URL: `https://<hostname>/api/v1/webhooks/github/<host>`, with the `webhook_secret` above.
 - "Any account" lets other organisations install it; "Only on this account" keeps it to the owner.
 
-Then a system admin opens Settings → Deployment → GitHub App and follows "Install on GitHub". GitHub sends them back to the callback, Utopia checks the installation with GitHub and lists the account. The list is also refreshed from GitHub at every boot and kept current by `installation` webhooks. A source finds its installation by its repository's owner on the same host. A token stored on a source wins over the App; to move an existing source over, tick "Stop using a stored token and read through the GitHub App" in its settings.
+Then a system admin opens Administration → Deployment → GitHub App and follows "Install on GitHub". GitHub sends them back to the callback, Utopia checks the installation with GitHub and lists the account. The list is also refreshed from GitHub at every boot and kept current by `installation` webhooks. A source finds its installation by its repository's owner on the same host. A token stored on a source wins over the App; to move an existing source over, tick "Stop using a stored token and read through the GitHub App" in its settings.
 
 ## Backups and restore
 
