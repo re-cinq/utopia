@@ -800,6 +800,8 @@ pub struct RelationTypeView {
     pub unit: Option<String>,
     /// How the property asks to be shown (RC-008): a flat object of string values
     pub display_hints: serde_json::Value,
+    /// 属性的显示方式（0077）：`{}` = 没有；只有面板读它
+    pub display: serde_json::Value,
     pub usage: i64,
 }
 

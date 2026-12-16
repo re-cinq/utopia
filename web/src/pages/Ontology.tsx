@@ -41,6 +41,8 @@ import {
   type UniquenessCandidate,
 } from "../api";
 import { OntologyTables, treeParent } from "./ontologyTables";
+import { normalizeLabel } from "./normalizeLabel";
+import { attributeDetails } from "./ontologyImportPreview";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { invalidateDomains } from "../queryClient";
@@ -57,6 +59,7 @@ import {
   ConnectDialog,
   ONTOLOGY_EDIT_DOMAINS,
   PropertyDialog,
+  parentOptions,
 } from "./ontologyDialogs";
 import {
   Button,
@@ -65,9 +68,12 @@ import {
   BlockLoading,
   Dialog,
   Disclosure,
+  Field,
+  FormDialog,
   IconButton,
   Input,
   LinkButton,
+  MultiSearchSelect,
   PageHeader,
   Pager,
   RAIL_CLS,
@@ -83,6 +89,7 @@ import {
   THead,
   Table,
   Td,
+  Textarea,
   Th,
   Tr,
   chipLike,
@@ -2294,6 +2301,17 @@ function MissesPanel({
     queryKey: ["questionReport", kbId],
     queryFn: () => api.questionReport(kbId),
   }).data?.uncovered;
+  // 后台还在跑什么（任务18）：有对齐在跑时提示「现在提案可能不完整」；跑完再提才全
+  const background = useQuery({
+    queryKey: ["activeJobs", kbId],
+    queryFn: () => api.activeJobs(kbId),
+    refetchInterval: 15_000,
+  });
+  const backgroundData = background.data;
+  const alignmentActive =
+    (backgroundData?.active ?? []).some((j) =>
+      j.kind === "align_types" || j.kind === "align_phrases"
+    ) || false;
   const queryClient = useQueryClient();
   const proposalKey = ["storedProposals", kbId];
   // Each committed round refreshes this query through the KB event stream, which also ends the wait
@@ -2324,6 +2342,29 @@ function MissesPanel({
     },
   });
   type Section = "map_to" | "entity_types" | "relation_types" | "attribute_types";
+  // 任务18：label 轻归一化（去空格、全角括号转半角）后精确匹配，查出已有同名条目。
+  // 不做语义近似——那是短语对齐的向量归并职责，这里只挡"一字不差"的重复
+  // 同名检查要对照本体当前的类与属性（关系表里 attribute 也在一起），单独拉一份
+  const ontologyForDup = useQuery({
+    queryKey: ["ontology", kbId],
+    queryFn: () => api.ontology(kbId),
+  });
+  const entity_types = ontologyForDup.data?.entity_types ?? [];
+  const relation_types = ontologyForDup.data?.relation_types ?? [];
+  const duplicatesOf = (
+    section: Section,
+    label: string,
+  ): { key: string; label: string }[] => {
+    const norm = normalizeLabel(label);
+    if (section === "entity_types") {
+      return entity_types
+        .filter((t) => normalizeLabel(t.label) === norm)
+        .map((t) => ({ key: t.key, label: t.label }));
+    }
+    return relation_types
+      .filter((r) => normalizeLabel(r.label) === norm)
+      .map((r) => ({ key: r.key, label: r.label }));
+  };
   // Rejecting, even with a reason: changing the status does not delete the row, and the reason is something the next round of the agent can read (0061)
   const rejectProposal = useMutation({
     mutationKey: ["proposal-reject", kbId],
@@ -2346,8 +2387,22 @@ function MissesPanel({
   // Adopting goes through one endpoint on the server: create the class or attribute (or write the person's binding), mark the proposal, queue alignment (0061 decision 3)
   const adopt = useMutation({
     mutationKey: ["proposal-adopt", kbId],
-    mutationFn: ({ section, key }: { section: Section; key: string }) =>
-      api.adoptProposal(kbId, section, key),
+    mutationFn: ({
+      section,
+      key,
+      edits,
+    }: {
+      section: Section;
+      key: string;
+      edits?: {
+        label?: string;
+        description?: string;
+        datatype?: string;
+        domains?: string[];
+        ranges?: string[];
+        parents?: string[];
+      };
+    }) => api.adoptProposal(kbId, section, key, edits),
     meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (d, v) => {
       // When reusing, anything a person decided differently after the agent read it is kept as the person left it and not written: say so, otherwise once the card goes it looks as if everything was written
@@ -2358,18 +2413,69 @@ function MissesPanel({
   const proposalId = ({ section, key }: { section: Section; key: string }) => `${section}:${key}`;
   const adopting = usePendingIds<{ section: Section; key: string }>(["proposal-adopt", kbId], proposalId);
   const rejecting = usePendingIds<{ section: Section; key: string }>(["proposal-reject", kbId], proposalId);
+  // 「修改后采纳」弹窗的当前提案：三种 section 只编辑共有的几格（label / description），
+  // 属性额外能改 domains——采纳前把它挂对类，免得采纳完再回头编辑
+  const [editing, setEditing] = useState<{
+    section: Section;
+    key: string;
+    label: string;
+    description: string;
+    domains: string[];
+  } | null>(null);
+  const [editDomains, setEditDomains] = useState<string[]>([]);
+  // 任务18 块3：点「加入」时若已有同名条目，先弹确认而不是直接建——平台不会自动合并，
+  // 误建的重复只能事后手工清。确认仍要建才走 adopt。编辑弹窗里改过 label 的同名确认
+  // 会带着 edits 一起进来，确认后带着编辑内容采纳
+  const [dupWarn, setDupWarn] = useState<{
+    section: Section;
+    key: string;
+    keys: string[];
+    edits?: { label: string; description: string; domains: string[] };
+  } | null>(null);
+  const adoptOrWarn = (section: Section, key: string) => {
+    const p = (proposals?.[section] ?? []).find((x) => x.key === key);
+    if (!p) return;
+    // 「用已有的」不新建元素，只是把形状绑到已有条目上——没有重复风险，不弹预警。
+    // 只有新建（类/关系/属性）才检查同名
+    const dups = section === "map_to" ? [] : p.label ? duplicatesOf(section, p.label) : [];
+    if (dups.length === 0) {
+      adopt.mutate({ section, key });
+      return;
+    }
+    setDupWarn({ section, key, keys: dups.map((d) => d.key) });
+  };
   const actions = (section: Section, key: string, label: string) => (
     <>
       <Button
         variant="primary"
         size="sm"
         className="ml-auto"
-        onClick={() => adopt.mutate({ section, key })}
+        onClick={() => adoptOrWarn(section, key)}
         disabled={adopt.isPending}
         busy={adopting.has(proposalId({ section, key }))}
       >
         {label}
       </Button>
+      {section === "attribute_types" ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            const p = (proposals?.[section] ?? []).find((x) => x.key === key);
+            setEditDomains(p?.domains ?? []);
+            setEditing({
+              section,
+              key,
+              label: p?.label ?? "",
+              description: p?.description ?? "",
+              domains: p?.domains ?? [],
+            });
+          }}
+          disabled={adopt.isPending}
+        >
+          {S.ontology.editProposal}
+        </Button>
+      ) : null}
       <Button
         size="sm"
         variant="secondary"
@@ -2400,6 +2506,20 @@ function MissesPanel({
           </Button>
         }
       />
+
+      {/* 后台在跑什么（任务18）：对齐没完时提案会缺 domain / 缺关系，先说清楚再让人点 */}
+      {backgroundData && (
+        <p className="text-body text-ink-2">
+          {alignmentActive
+            ? awaitingAgent
+              ? S.ontology.alignRunningWithAgent
+              : S.ontology.alignRunning(
+                  backgroundData.bindings.kind_words.bound ?? 0,
+                  backgroundData.bindings.phrases.bound ?? 0,
+                )
+            : S.ontology.alignDone}
+        </p>
+      )}
 
       {/* While the two numbers have not come back yet, say nothing: saying "nothing waiting" and then correcting it is worse than leaving it empty */}
       {uncovered && (
@@ -2442,6 +2562,17 @@ function MissesPanel({
                 <Chip tone="info">C</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("entity_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 {p.reason && (
                   <span className="text-small text-ink-2 truncate">{p.reason}</span>
                 )}
@@ -2454,6 +2585,17 @@ function MissesPanel({
                 <Chip tone="violet">P</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("relation_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 {p.temporal && <Chip tone="neutral">{p.temporal}</Chip>}
                 {p.reason && (
                   <span className="text-small text-ink-2 truncate">{p.reason}</span>
@@ -2468,6 +2610,17 @@ function MissesPanel({
                 <Chip tone="warn">A</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("attribute_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 <Chip tone="neutral">{p.datatype ?? "text"}</Chip>
                 {p.unit && <Chip tone="neutral">{p.unit}</Chip>}
                 {p.reason && (
@@ -2480,7 +2633,149 @@ function MissesPanel({
           </div>
         </div>
       )}
+      {dupWarn && (
+        <DangerConfirm
+          title={S.ontology.dupBadge(dupWarn.keys.length)}
+          hint={S.ontology.dupConfirm(dupWarn.keys.length, dupWarn.keys.join("、"))}
+          confirmLabel={S.ontology.dupKeepNew}
+          cancelLabel={S.graph.editCancel}
+          busy={adopt.isPending}
+          onConfirm={() => {
+            adopt.mutate(
+              dupWarn.edits
+                ? {
+                    section: dupWarn.section,
+                    key: dupWarn.key,
+                    edits: dupWarn.edits,
+                  }
+                : { section: dupWarn.section, key: dupWarn.key },
+            );
+            setDupWarn(null);
+            setEditing(null);
+          }}
+          onCancel={() => setDupWarn(null)}
+        />
+      )}
+      {editing && (
+        <AdoptEditDialog
+          kbId={kbId}
+          proposal={editing}
+          domains={editDomains}
+          setDomains={setEditDomains}
+          busy={adopt.isPending}
+          onClose={() => setEditing(null)}
+          onAdopt={(label, description, domains) => {
+            // 编辑改过的 label 同样过同名检查（review 意见）：直接采纳会绕过「加入」的预警
+            const dups = duplicatesOf(editing.section, label);
+            if (dups.length > 0) {
+              setDupWarn({
+                section: editing.section,
+                key: editing.key,
+                keys: dups.map((d) => d.key),
+                edits: { label, description, domains },
+              });
+              return;
+            }
+            adopt.mutate({
+              section: editing.section,
+              key: editing.key,
+              edits: { label, description, domains },
+            });
+            setEditing(null);
+          }}
+          onError={(e) => toast.error(e instanceof Error ? e.message : String(e))}
+        />
+      )}
     </div>
+  );
+}
+
+/** 采纳前的编辑弹窗：属性提案可以在这里把 domains 挂对类，再带着人改过的几格采纳 */
+function AdoptEditDialog({
+  kbId,
+  proposal,
+  domains,
+  setDomains,
+  busy,
+  onClose,
+  onAdopt,
+  onError,
+}: {
+  kbId: string;
+  proposal: {
+    section: string;
+    key: string;
+    label: string;
+    description: string;
+    domains: string[];
+  };
+  domains: string[];
+  setDomains: React.Dispatch<React.SetStateAction<string[]>>;
+  busy: boolean;
+  onClose: () => void;
+  onAdopt: (label: string, description: string, domains: string[]) => void;
+  onError: (e: unknown) => void;
+}) {
+  const [label, setLabel] = useState(proposal.label);
+  const [description, setDescription] = useState(proposal.description);
+  const ontology = useQuery({
+    queryKey: ["ontology", kbId],
+    queryFn: () => api.ontology(kbId),
+  });
+  // 加载失败只报一次：在 render body 里调 onError 会每次重渲染都弹 toast
+  // （比如 label 输入框每敲一个字）。onError 是父组件的内联函数、引用每渲染都变，
+  // 不能进依赖数组——只依赖 error 本身：同一个错误对象不会重复触发
+  const ontoError = ontology.error;
+  useEffect(() => {
+    if (ontoError) onError(ontoError);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ontoError]);
+  const typeOpts = useMemo(
+    () => parentOptions(ontology.data?.entity_types ?? [], undefined),
+    [ontology.data],
+  );
+  return (
+    <FormDialog
+      title={S.ontology.editProposal}
+      description={`${proposal.key} · ${S.ontology.approve}`}
+      closeLabel={S.ui.close}
+      saveLabel={S.ontology.approve}
+      cancelLabel={S.ontology.cancel}
+      busy={busy}
+      onSave={() => onAdopt(label.trim(), description.trim(), domains)}
+      onCancel={onClose}
+      canSave={!!label.trim() && domains.length > 0}
+    >
+      <Field label={S.ontology.label}>
+        <Input
+          autoFocus
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          className="w-full"
+        />
+      </Field>
+      <Field label={S.ontology.attributeHost} hint={S.ontology.attributeHostHint}>
+        <MultiSearchSelect
+          values={domains}
+          options={typeOpts}
+          onToggle={(id: string) =>
+            setDomains((v: string[]) =>
+              v.includes(id) ? v.filter((x) => x !== id) : [...v, id],
+            )
+          }
+          placeholder={S.ontology.searchTypes}
+          emptyHint={S.ontology.anyType}
+        />
+      </Field>
+      <Field label={S.ontology.description}>
+        <Textarea
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          className="w-full"
+          rows={3}
+        />
+      </Field>
+    </FormDialog>
   );
 }
 
@@ -2639,11 +2934,7 @@ function ImportPanel({
                 <PlanRow
                   label={S.ontology.importAttributes}
                   items={plan.attributes}
-                  note={
-                    plan.attributes.length > 0
-                      ? S.ontology.importAttributesLater
-                      : undefined
-                  }
+                  details={attributeDetails(plan.attributes)}
                 />
               </div>
 
@@ -3001,10 +3292,14 @@ function PlanRow({
   label,
   items,
   note,
+  details,
 }: {
   label: string;
   items: PlannedItem[];
   note?: string;
+  /** 每一条「不会按文件说的那样建」的说明。
+   *  **预览要把话说全**：只给一个数字（「跳过 3」），人不知道该改本体的哪里 */
+  details?: { key: string; reason: string }[];
 }) {
   if (items.length === 0) return null;
   const n = (d: PlannedItem["disposition"]) =>
@@ -3030,6 +3325,25 @@ function PlanRow({
         </span>
       </div>
       {note && <p className="mt-1 text-fine text-ink-2">{note}</p>}
+      {details && details.length > 0 && (
+        <Disclosure
+          className="mt-1"
+          summary={S.ontology.importAttrDiffers(details.length)}
+        >
+          <ul className="mt-1 space-y-1">
+            {details.map((d) => (
+              <li
+                key={d.key}
+                className="flex items-baseline gap-2 text-fine text-ink-2"
+              >
+                <span className="font-mono truncate">{d.key}</span>
+                <span>{d.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </Disclosure>
+      )}
     </div>
   );
 }
+

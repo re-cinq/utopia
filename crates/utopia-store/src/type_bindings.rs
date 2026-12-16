@@ -157,6 +157,16 @@ pub async fn bindings<'e>(
     .await?)
 }
 
+/// 每个状态的条数（任务18：本体页后台进度提示）。
+pub async fn counts_by_status(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT status, count(*) FROM type_bindings WHERE kb_id = $1 GROUP BY status",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// The classes in a KB at this moment: each class's `updated_at` and direct parent. The fingerprint is computed from it. A snapshot is read at the start, in the transaction before the model is called,
 /// and another is read in the transaction that writes the judgment; if the two computed values differ, the candidate classes changed
 /// during the answering.

@@ -1578,6 +1578,10 @@ export interface PlannedItem {
   disposition: "create" | "update" | "key_taken" | "aligned" | "superseded";
   functional?: boolean;
   conflict_with?: string | null;
+  /** 属性这一条的去向：**会建成什么**，或者**为什么不建**。
+   *  服务端的 `AttrNote` 序列化成 `{outcome, detail?}`——`detail` 只在 outcome
+   *  带得上一个原 IRI 时才有（降级的值域、用不了的值域） */
+  attr?: { outcome: string; detail?: string } | null;
 }
 
 /** Preview and commit return the same plan: what happens after clicking confirm is exactly what was just previewed */
@@ -1768,6 +1772,15 @@ export const api = {
   /** Returns a failed task to the queue (#216). One per knowledge base, one global (admin); the scope can be narrowed by kind and failure time */
   failedJobs: (kbId: string) =>
     request<{ failed: number }>(`/api/v1/kbs/${kbId}/jobs/failed`),
+  /** 这个库此刻还在跑/排着的任务 + 两侧对齐进度（任务18：本体页后台状态提示） */
+  activeJobs: (kbId: string) =>
+    request<{
+      active: { kind: string; status: string; locked_at: string | null }[];
+      bindings: {
+        kind_words: Record<string, number>;
+        phrases: Record<string, number>;
+      };
+    }>(`/api/v1/kbs/${kbId}/jobs/active`),
   requeueJobs: (
     kbId: string | null,
     body: { kind?: string; failed_since?: string } = {},

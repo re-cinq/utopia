@@ -406,6 +406,16 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     .await?)
 }
 
+/// 每个状态的条数（任务18：本体页后台进度提示）。
+pub async fn counts_by_status(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT status, count(*) FROM phrase_bindings WHERE kb_id = $1 GROUP BY status",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// The fingerprint of the inputs a judgment saw (0053): the ancestor closure of both ends' classes (including itself), whether the object is a literal value,
 /// the candidate properties hit by inheritance, and each one's `updated_at`. The worker recomputes this for live signatures each round; a mismatch with the stored value means stale --
 /// it compares the **current inputs**, not a timestamp, so adding or removing parent edges, and

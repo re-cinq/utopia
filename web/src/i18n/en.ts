@@ -1732,6 +1732,7 @@ export const en = {
     editProperty: "Edit relation",
     editAttribute: "Edit attribute",
     attributeHost: "Belongs to class",
+    attributeHostHint: "An attribute needs at least one class; select several to move it.",
     connectTitle: "Connect a relationship",
     connectOpen: "Connect an existing relationship…",
     noDescription: "No description yet.",
@@ -1840,12 +1841,10 @@ export const en = {
     importRelations: "Relations",
     importAttributes: "Attributes",
     /* Attributes cannot land in the library yet: they need a domain, and the domain waits until the class is created and the IRI resolved */
-    importAttributesLater:
-      "Parsed, but not created yet — attributes need a class to hang from, which lands in the next step.",
     /* The first thing the preview must warn about: functional makes the temporal engine automatically close old facts.
        part_of, in one such import, a wrong uniqueness declaration created 59 false conflicts */
     warnFunctional: (n: number) =>
-      `${n} ${n === 1 ? "relation declares" : "relations declare"} itself functional`,
+      `${n} ${n === 1 ? "relation or attribute declares itself" : "relations and attributes declare themselves"} functional`,
     warnFunctionalBody:
       "A functional relation may hold one value at a time, so a new fact automatically closes the previous one. When the vocabulary claims uniqueness your data does not keep, that shows up as a queue of conflicts. Review these after importing.",
     /* Second: description goes verbatim into the extraction prompt; classes without it extract noticeably worse */
@@ -1903,6 +1902,21 @@ export const en = {
       domain_skipped: "its domain class was skipped too",
       unknown_domain: "domain class is not in this base",
     } as Record<string, string | undefined>,
+    /** Where one attribute ends up. **The preview has to say it all**:
+     *  a bare count ("3 skipped") does not tell a person which part of the
+     *  ontology to change — no domain, domain class elsewhere, unusable range */
+    importAttrOutcome: {
+      datatype: "built with the type the file declares",
+      no_range: "no range declared, built as text",
+      degraded_to_text: "range cannot be expressed, degraded to text",
+      unusable_range: "range cannot be a value type, not built",
+      no_domain: "no domain — it never says which class it belongs to, not built",
+      domain_skipped: "its domain class was skipped too, not built",
+      unknown_domain: "domain class is not in this base, not built",
+    } as Record<string, string | undefined>,
+    /** The list of "these land differently than the file says" */
+    importAttrDiffers: (n: number) =>
+      `${n} land differently than the file says`,
     importNoHistory: "No imports yet.",
     importBy: (who: string, when: string) => `${who} · ${when}`,
     importSize: (bytes: number) =>
@@ -1964,6 +1978,18 @@ export const en = {
     agentQueued: "The agent is looking — proposals appear here when it is done.",
     agentWaiting: "Agent working…",
     agentChip: "agent",
+    /* ---- Task 18: background status & duplicate warnings ---- */
+    alignRunning: (kindWords: number, phrases: number) =>
+      `Alignment is still running in the background (${kindWords} kind words bound, ${phrases} phrases bound). Proposals asked now may lack attribute domains or relations entirely; wait for it to finish for complete proposals.`,
+    alignRunningWithAgent:
+      "Alignment is still running; the proposal you just asked for may lack domains or shapes. Ask again after alignment finishes to fill the gaps.",
+    alignDone: "Background alignment is done — a good moment to ask the agent.",
+    dupBadge: (n: number) => `duplicate ×${n}`,
+    dupKeysTitle: (keys: string[]) => `Existing entries: ${keys.join(", ")}`,
+    dupConfirm: (n: number, keys: string) =>
+      `The ontology already has ${n} entries with this name (${keys}). They will not be merged automatically; if it is the same concept, use “map over” instead.`,
+    dupKeepNew: "Create anyway",
+    dupViewExisting: "View existing",
     servesQuestions: (n: number) =>
       n === 1 ? "serves 1 question" : `serves ${n} questions`,
     bindsShapes: (n: number) =>
@@ -1972,6 +1998,7 @@ export const en = {
       n === 1 ? "1 kind word" : `${n} kind words`,
     closestExisting: (key: string, label: string) => `closest: ${key} ${label}`,
     rejectProposal: "Reject",
+    editProposal: "Edit",
     rejectReasonPrompt:
       "Why not? (optional — the agent reads it before proposing again)",
     rejectedProposal: "Rejected",
