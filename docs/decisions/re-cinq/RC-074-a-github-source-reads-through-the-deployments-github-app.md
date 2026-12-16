@@ -73,5 +73,11 @@ the default branch wakes `github_repo` sources of that repository and host; `iss
 4. To rotate the webhook secret, set the new one on GitHub, move the old one to `webhook_secret_previous`, and remove
    it once GitHub signs with the new one.
 5. In Utopia, Administration → Deployment → GitHub App → "Install on GitHub". GitHub sends the admin back and the account
-   appears in the list. A GitHub source whose token field is left empty then reads through it. An existing source
-   keeps its stored token until "Stop using a stored token and read through the GitHub App" is ticked in its settings.
+   appears in the list. ([validated by an_admin_callback_records_the_installation](crates/utopia-server/src/api/github_app_routes_tests.rs#L246),
+   [GitHub App section links Install on GitHub to the install url and lists re-cinq and octocat](web/tests/settings-github-app.test.mjs#L55))
+   A GitHub source whose token field is left empty then reads through it.
+   ([validated by a_source_without_a_pat_reads_through_the_installation](crates/utopia-server/src/github_app_sync_tests.rs#L264))
+   An existing source keeps its stored token until "Stop using a stored token and read through the GitHub App" is
+   ticked in its settings. ([validated by an_explicit_auth_header_wins_over_the_app](crates/utopia-server/src/github_app_sync_tests.rs#L237),
+   [saving an edited source without ticking the box sends no auth_header](web/tests/library-github-token-hint.test.mjs#L86),
+   [ticking the box sends auth_header null](web/tests/library-github-token-hint.test.mjs#L94))
