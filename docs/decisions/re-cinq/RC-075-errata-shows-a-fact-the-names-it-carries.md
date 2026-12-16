@@ -40,7 +40,8 @@ separator (the Latin word edges of `names::contains_at_word_edges`). Of the plac
    them in its middle.
 3. Otherwise a name the quote's window does not hold is shown in a part of its own, a quarter of `PART_CHARS` from
    where the name starts, and the quote's window is smaller by that part. Two names at most get a part, so the quote
-   keeps at least half of `PART_CHARS`. A name longer than a part is left out.
+   keeps at least half of `PART_CHARS`. A name longer than a part is left out. Room a name's
+   part leaves by overlapping the quote's window goes back to the quote.
 
 A fact's parts are at most `PART_CHARS` characters together, so a request stays within `DOC_CHARS` as RC-073 says.
 Parts of one chunk that touch are merged and parts are shown in document order, as before.
@@ -54,7 +55,7 @@ additions, the prompt, and the store's quote check.
   and every name the window held before is still held. 220 of the 854 facts are shown other text than before, 116 of
   them in two or three parts; no fact is shown more than 800 characters.
 - A quote longer than the room left is shown from its start, as a quote longer than the window was before; it loses up
-  to a quarter of the window per name shown beside it.
+  to a quarter of the window per name shown beside it, less when the name stands right before it.
 - A request is as long as before: the window moves or is split, it does not grow.
 - A name the chunk does not hold changes nothing. A name the fact's chunk does not hold (92 of the 854 verdicts, 19
   retracts), for example one that stands only in a heading further up, is still not shown.
@@ -73,6 +74,7 @@ additions, the prompt, and the store's quote check.
 - `of_several_places_a_name_occurs_the_one_nearest_the_quote_is_shown` (2).
 - `a_name_too_far_from_the_quote_is_shown_in_a_part_of_its_own` (3).
 - `a_name_before_a_quote_longer_than_the_window_is_shown_and_the_quote_keeps_the_rest` (3).
+- `a_name_right_before_a_long_quote_costs_the_quote_only_the_names_own_characters` (3).
 - `a_part_for_one_name_does_not_cost_the_other_name_its_place` (3).
 - `a_fact_whose_quote_the_chunk_does_not_hold_is_shown_the_chunks_start_and_its_name` (3).
 - `a_name_is_found_whatever_its_case`, `a_longer_identifier_is_not_taken_for_the_name`,

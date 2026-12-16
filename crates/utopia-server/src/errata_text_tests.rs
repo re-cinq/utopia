@@ -279,6 +279,25 @@ fn of_several_places_a_name_occurs_the_one_nearest_the_quote_is_shown() {
 }
 
 #[test]
+fn a_name_right_before_a_long_quote_costs_the_quote_only_the_names_own_characters() {
+    let evidence = [Evidence {
+        fact_id: Uuid::nil(),
+        chunk_id: Uuid::nil(),
+        seq: 0,
+        text: STATEMENT.to_string(),
+        quote: Some(
+            "The gate reads the front matter first and refuses a file without one".to_string(),
+        ),
+        names: vec!["FR-7".to_string()],
+    }];
+
+    assert_eq!(
+        request_text(&evidence, &[], 10_000, 40).text,
+        "FR-7: The gate reads the front matter fi"
+    );
+}
+
+#[test]
 fn a_part_for_one_name_does_not_cost_the_other_name_its_place() {
     let evidence = [Evidence {
         fact_id: Uuid::nil(),

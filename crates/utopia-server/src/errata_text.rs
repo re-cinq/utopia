@@ -303,6 +303,12 @@ fn ranges_for_fact(evidence: &Evidence, part_chars: usize) -> Vec<Range<usize>> 
             _ => merged.push(range),
         }
     }
+    // A name's part that overlaps the quote's window leaves room: the quote is shown that much further
+    let spare = part_chars.saturating_sub(merged.iter().map(Range::len).sum());
+    if let Some(at) = merged.iter().position(|range| range.contains(&quote.start)) {
+        let limit = merged.get(at + 1).map_or(chars, |next| next.start);
+        merged[at].end = (merged[at].end + spare).min(limit);
+    }
     merged
 }
 
