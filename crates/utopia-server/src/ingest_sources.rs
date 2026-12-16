@@ -94,8 +94,12 @@ struct RunningSync<'a> {
 
 impl<'a> RunningSync<'a> {
     fn claim(state: &'a AppState, source_id: Uuid) -> Option<Self> {
-        let claimed = state.running_syncs.lock().unwrap().insert(source_id);
-        claimed.then_some(Self {
+        let claimed = state
+            .running_syncs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(source_id);
+        claimed.then(|| Self {
             running: &state.running_syncs,
             source_id,
         })
@@ -104,7 +108,10 @@ impl<'a> RunningSync<'a> {
 
 impl Drop for RunningSync<'_> {
     fn drop(&mut self) {
-        self.running.lock().unwrap().remove(&self.source_id);
+        self.running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.source_id);
     }
 }
 
