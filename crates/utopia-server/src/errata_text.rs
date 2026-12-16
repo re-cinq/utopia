@@ -1,17 +1,20 @@
-//! What an errata request shows the model: for each fact, the part of the document it was read from (RC-073).
+//! What an errata request shows the model: for each fact, the part of the document it was read from (RC-073), placed so that it holds
+//! the names the fact carries where the chunk has them (RC-075).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use uuid::Uuid;
 
-/// One place a fact was read from in this document: the chunk, its position, its text, and the fact's quote in it
+/// One place a fact was read from in this document: the chunk, its position, its text, the fact's quote in it, and the names the
+/// request lists the fact under (its subject and, when the object is a thing, its object)
 pub struct Evidence {
     pub fact_id: Uuid,
     pub chunk_id: Uuid,
     pub seq: i32,
     pub text: String,
     pub quote: Option<String>,
+    pub names: Vec<String>,
 }
 
 /// What a request shows the model
@@ -69,11 +72,15 @@ fn shown_parts(
     let shown = one_part_per_fact(evidence);
     let mut windows: Vec<Window> = shown
         .iter()
-        .map(|item| Window {
-            chunk_id: item.chunk_id,
-            seq: item.seq,
-            text: &item.text,
-            range: window_around_quote(item, part_chars),
+        .flat_map(|item| {
+            ranges_for_fact(item, part_chars)
+                .into_iter()
+                .map(|range| Window {
+                    chunk_id: item.chunk_id,
+                    seq: item.seq,
+                    text: &item.text,
+                    range,
+                })
         })
         .collect();
     windows.sort_by_key(document_order);
@@ -166,13 +173,131 @@ fn one_part_per_fact(evidence: &[Evidence]) -> Vec<&Evidence> {
     chosen.into_values().collect()
 }
 
-fn window_around_quote(evidence: &Evidence, part_chars: usize) -> Range<usize> {
-    let Evidence { text, quote, .. } = evidence;
-    let quote = quote.as_deref().unwrap_or_default();
-    let quote_start = quote_byte(evidence).map_or(0, |byte| text[..byte].chars().count());
-    let margin = part_chars.saturating_sub(quote.chars().count()) / 2;
-    let start = quote_start.saturating_sub(margin);
-    start..(start + part_chars).min(text.chars().count())
+/// The fact's quote in its chunk as a character range; the chunk's start when the quote is not found
+fn quote_range(evidence: &Evidence) -> Range<usize> {
+    let quote = evidence.quote.as_deref().unwrap_or_default();
+    match quote_byte(evidence) {
+        Some(byte) => {
+            let start = evidence.text[..byte].chars().count();
+            start..start + quote.chars().count()
+        }
+        None => 0..0,
+    }
+}
+
+/// A window of at most `part_chars` characters with `range` in its middle, kept inside a text of `chars` characters
+fn window_around(range: &Range<usize>, part_chars: usize, chars: usize) -> Range<usize> {
+    let margin = part_chars.saturating_sub(range.len()) / 2;
+    let start = range.start.saturating_sub(margin);
+    start..(start + part_chars).min(chars)
+}
+
+/// Where `name` occurs in `text` as a name of its own, ASCII case ignored, as character ranges. An occurrence inside a longer
+/// word, number or identifier (`FR-7` in `FR-70`, `finding` in `REVIEW_FINDINGS`) is not one
+fn occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
+    let (hay, needle) = (text.as_bytes(), name.as_bytes());
+    let (Some(first), Some(last)) = (name.chars().next(), name.chars().next_back()) else {
+        return Vec::new();
+    };
+    let name_chars = name.chars().count();
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let joins = |edge: char, beside: Option<char>| in_word(edge) && beside.is_some_and(in_word);
+    let mut found = Vec::new();
+    let mut before = None;
+    for (at_char, (at, here)) in text.char_indices().enumerate() {
+        let matches = hay.len() - at >= needle.len()
+            && hay[at..at + needle.len()].eq_ignore_ascii_case(needle);
+        if matches
+            && !joins(first, before)
+            && !joins(last, text[at + needle.len()..].chars().next())
+        {
+            found.push(at_char..at_char + name_chars);
+        }
+        before = Some(here);
+    }
+    found
+}
+
+fn distance(from: &Range<usize>, to: &Range<usize>) -> usize {
+    if to.end <= from.start {
+        from.start - to.end
+    } else {
+        to.start.saturating_sub(from.end)
+    }
+}
+
+/// For each of the fact's names the chunk has: its occurrence nearest to the quote
+fn names_near(evidence: &Evidence, quote: &Range<usize>) -> Vec<Range<usize>> {
+    let mut near: Vec<Range<usize>> = Vec::new();
+    for name in &evidence.names {
+        let nearest = occurrences(&evidence.text, name.trim())
+            .into_iter()
+            .min_by_key(|at| distance(quote, at));
+        if let Some(nearest) = nearest.filter(|at| !near.contains(at)) {
+            near.push(nearest);
+        }
+    }
+    near
+}
+
+fn holds(window: &Range<usize>, at: &Range<usize>) -> bool {
+    window.start <= at.start && at.end <= window.end
+}
+
+/// Parts of their own are given to two names at most, so the quote keeps half of the room
+const NAME_PARTS: usize = 2;
+
+/// The character ranges of its chunk one fact is shown, at most `part_chars` characters in all: the window around its quote. When
+/// that window misses a name of the fact the chunk has, one window holds the quote and each name's occurrence nearest to it; when
+/// they do not fit in one window, a name the quote's window does not hold gets a part of its own, a quarter of `part_chars` from
+/// where it starts, and the quote keeps the rest (RC-075)
+fn ranges_for_fact(evidence: &Evidence, part_chars: usize) -> Vec<Range<usize>> {
+    let chars = evidence.text.chars().count();
+    let quote = quote_range(evidence);
+    let around_quote = window_around(&quote, part_chars, chars);
+    let names = names_near(evidence, &quote);
+    if names.iter().all(|at| holds(&around_quote, at)) {
+        return vec![around_quote];
+    }
+    let needed = names.iter().fold(quote.clone(), |all, at| {
+        all.start.min(at.start)..all.end.max(at.end)
+    });
+    if needed.len() <= part_chars {
+        return vec![window_around(&needed, part_chars, chars)];
+    }
+    let name_chars = part_chars / 4;
+    let names: Vec<Range<usize>> = names
+        .into_iter()
+        .filter(|at| at.len() <= name_chars)
+        .collect();
+    // The quote's window gives up a part for each name it does not hold; a smaller window may hold fewer names, so it is
+    // tried again until the names outside it have their parts
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for parts in 0..=NAME_PARTS {
+        let around = window_around(&quote, part_chars - parts * name_chars, chars);
+        let outside: Vec<&Range<usize>> = names
+            .iter()
+            .filter(|at| !holds(&around, at))
+            .take(NAME_PARTS)
+            .collect();
+        if outside.len() <= parts || parts == NAME_PARTS {
+            ranges = outside
+                .into_iter()
+                .map(|at| at.start..(at.start + name_chars).min(chars))
+                .collect();
+            ranges.push(around);
+            break;
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
