@@ -455,7 +455,8 @@ const LATIN_WORD: &[(char, char)] = &[
     ('\u{1E00}', '\u{1EFF}'),
 ];
 
-fn is_latin_word(c: char) -> bool {
+/// Whether a character belongs to a Latin word; Han characters do not, their words have no separator
+pub fn is_latin_word(c: char) -> bool {
     LATIN_WORD.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
 }
 

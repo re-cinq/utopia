@@ -326,6 +326,22 @@ fn a_name_inside_a_longer_word_or_identifier_is_no_occurrence() {
         occurrences("**FR-7**: see `FR-7`, not FR-70.", "FR-7"),
         vec![2..6, 15..19]
     );
+    assert_eq!(
+        occurrences("FR-7-1 and FR-7.2 refine FR-7.", "FR-7"),
+        vec![25..29]
+    );
+    assert_eq!(
+        occurrences("See ADR-053-sign-in.md.", "ADR-053"),
+        vec![4..11]
+    );
+}
+
+#[test]
+fn a_name_in_han_text_needs_no_separator() {
+    assert_eq!(
+        occurrences("我们在上海研究院开展工作。", "上海研究院"),
+        vec![3..8]
+    );
 }
 
 #[test]

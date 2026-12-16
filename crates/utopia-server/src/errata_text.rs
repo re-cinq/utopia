@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use utopia_store::names::is_latin_word;
 use uuid::Uuid;
 
 /// One place a fact was read from in this document: the chunk, its position, its text, the fact's quote in it, and the names the
@@ -193,24 +194,29 @@ fn window_around(range: &Range<usize>, part_chars: usize, chars: usize) -> Range
 }
 
 /// Where `name` occurs in `text` as a name of its own, ASCII case ignored, as character ranges. An occurrence inside a longer
-/// word, number or identifier (`FR-7` in `FR-70`, `finding` in `REVIEW_FINDINGS`) is not one
+/// Latin word or identifier (`FR-7` in `FR-70` or `FR-7.1`, `finding` in `REVIEW_FINDINGS`) is not one; Han text has no such edges
 fn occurrences(text: &str, name: &str) -> Vec<Range<usize>> {
     let (hay, needle) = (text.as_bytes(), name.as_bytes());
     let (Some(first), Some(last)) = (name.chars().next(), name.chars().next_back()) else {
         return Vec::new();
     };
     let name_chars = name.chars().count();
-    let in_word = |c: char| c.is_alphanumeric() || c == '_';
-    let joins = |edge: char, beside: Option<char>| in_word(edge) && beside.is_some_and(in_word);
+    let joins =
+        |edge: char, beside: Option<char>| is_latin_word(edge) && beside.is_some_and(is_latin_word);
+    // A number goes on after a hyphen or a dot: `FR-7-1`, `FR-7.1`
+    let goes_on = |after: &str| {
+        let mut next = after.chars();
+        joins(last, next.next())
+            || (last.is_ascii_digit()
+                && after.starts_with(['-', '.'])
+                && next.next().is_some_and(|c| c.is_ascii_digit()))
+    };
     let mut found = Vec::new();
     let mut before = None;
     for (at_char, (at, here)) in text.char_indices().enumerate() {
         let matches = hay.len() - at >= needle.len()
             && hay[at..at + needle.len()].eq_ignore_ascii_case(needle);
-        if matches
-            && !joins(first, before)
-            && !joins(last, text[at + needle.len()..].chars().next())
-        {
+        if matches && !joins(first, before) && !goes_on(&text[at + needle.len()..]) {
             found.push(at_char..at_char + name_chars);
         }
         before = Some(here);

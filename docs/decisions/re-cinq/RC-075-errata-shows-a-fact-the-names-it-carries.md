@@ -32,7 +32,8 @@ fewer facts (53 verdicts with it in the chunk and outside the window).
 
 **The part a fact is shown holds the fact's names where its chunk has them.** The names are the subject and, when the
 object is a thing and not a value, the object, as the request lists them. A name is looked for as a name of its own,
-ASCII case ignored: `FR-7` is not found in `FR-70`, nor `finding` in `REVIEW_FINDINGS`. Of the places it occurs, the one nearest to the quote counts.
+ASCII case ignored: `FR-7` is not found in `FR-70` or `FR-7.1`, nor `finding` in `REVIEW_FINDINGS`; Han text needs no
+separator (the Latin word edges of `names::contains_at_word_edges`). Of the places it occurs, the one nearest to the quote counts.
 
 1. When the window around the quote holds every such name, the fact is shown that window, as before.
 2. Otherwise, when the quote and the names fit in `PART_CHARS`, the fact is shown one window of `PART_CHARS` with
@@ -75,6 +76,6 @@ additions, the prompt, and the store's quote check.
 - `a_part_for_one_name_does_not_cost_the_other_name_its_place` (3).
 - `a_fact_whose_quote_the_chunk_does_not_hold_is_shown_the_chunks_start_and_its_name` (3).
 - `a_name_is_found_whatever_its_case`, `a_longer_identifier_is_not_taken_for_the_name`,
-  `a_name_inside_a_longer_word_or_identifier_is_no_occurrence`, `a_name_is_placed_by_characters_not_bytes` (how a
+  `a_name_inside_a_longer_word_or_identifier_is_no_occurrence`, `a_name_in_han_text_needs_no_separator`, `a_name_is_placed_by_characters_not_bytes` (how a
   name is looked for).
 - `a_fact_is_reviewed_with_the_name_it_carries_in_view` (2, end to end).
