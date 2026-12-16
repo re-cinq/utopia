@@ -359,18 +359,34 @@ async fn request_text_for(
         .flat_map(|c| [Some(c.fact_id), c.statement_id])
         .flatten()
         .collect();
+    // The names the request lists each fact under, its subject and the thing its object is: the part shown for a fact holds them
+    // where its chunk has them (RC-075). A value is not a name
+    let names_of: HashMap<Uuid, Vec<String>> = batch
+        .iter()
+        .map(|c| {
+            let object = c.object_id.map(|_| c.object.clone());
+            (
+                c.fact_id,
+                std::iter::once(c.subject.clone()).chain(object).collect(),
+            )
+        })
+        .collect();
     let evidence: Vec<Evidence> = errata::evidence_of(pool, document_id, &fact_ids)
         .await?
         .into_iter()
-        .map(|row| Evidence {
-            fact_id: fact_of_statement
+        .map(|row| {
+            let fact_id = fact_of_statement
                 .get(&row.fact_id)
                 .copied()
-                .unwrap_or(row.fact_id),
-            chunk_id: row.chunk_id,
-            seq: row.seq,
-            text: row.text,
-            quote: row.quote,
+                .unwrap_or(row.fact_id);
+            Evidence {
+                fact_id,
+                chunk_id: row.chunk_id,
+                seq: row.seq,
+                text: row.text,
+                quote: row.quote,
+                names: names_of.get(&fact_id).cloned().unwrap_or_default(),
+            }
         })
         .collect();
     let unoffered: Vec<Unoffered> = errata::unoffered_chunks(pool, document_id)

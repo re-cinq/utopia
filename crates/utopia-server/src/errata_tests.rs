@@ -380,6 +380,39 @@ async fn a_long_document_is_reviewed_against_the_part_each_fact_came_from() -> a
 }
 
 #[tokio::test]
+async fn a_fact_is_reviewed_with_the_name_it_carries_in_view() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![json!({"a":[[0,"keep"],[1,"keep"]]})]).await? else {
+        return Ok(());
+    };
+    let run = async {
+        // The statement opens with its subject and states the fact more than half a window later, so the window around
+        // the quote alone would start after the name
+        let between = "The weather was mild and the market was quiet. ".repeat(12);
+        let after = "Staff arrive at nine and lunch is served at noon. ".repeat(12);
+        assert!(between.chars().count() > PART_CHARS / 2);
+        let text =
+            format!("Acme was founded long ago. {between}The company is based in London. {after}");
+        sqlx::query("UPDATE chunks SET text=$2 WHERE document_id=$1 AND seq=0")
+            .bind(f.doc)
+            .bind(&text)
+            .execute(&f.pool)
+            .await?;
+        review(&f.state, f.kb).await?;
+        let prompt = f.prompt_of(0);
+        assert!(
+            prompt.contains("Acme was founded long ago."),
+            "{}",
+            prompt.chars().take(400).collect::<String>()
+        );
+        assert!(prompt.contains("The company is based in London."));
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+#[tokio::test]
 async fn an_addition_quoting_a_chunk_offered_before_is_dropped() -> anyhow::Result<()> {
     let script = json!({"a":[
         [0,"keep"],
