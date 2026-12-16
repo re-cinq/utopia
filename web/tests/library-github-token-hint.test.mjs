@@ -99,4 +99,10 @@ for (const kind of ["github_issues", "github_repo"]) {
     assert.equal(edits.length, 1);
     assert.equal(edits[0].config.auth_header, null);
   });
+
+  test(`ticking the box disables the ${kind} token field`, { timeout: 45_000 }, async (t) => {
+    const { dialog } = await openForm(t, "edit", kind);
+    await dialog.getByText(clearLabel, { exact: true }).click();
+    assert.equal(await dialog.getByPlaceholder("Bearer ghp_…").isDisabled(), true);
+  });
 }

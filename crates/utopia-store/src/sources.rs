@@ -500,8 +500,21 @@ pub async fn github_sources_for_repo(pool: &PgPool, full_name: &str) -> AppResul
 
 /// Status, task and worker notification are committed together; if it is already queued or running, returns false.
 pub async fn enqueue_sync(pool: &PgPool, id: Uuid) -> AppResult<bool> {
+    enqueue_sync_skipping(pool, id, &["queued", "running"]).await
+}
+
+/// Like `enqueue_sync`, but a running sync still gets one follow-up: only a source already queued is left alone.
+pub async fn enqueue_follow_up_sync(pool: &PgPool, id: Uuid) -> AppResult<bool> {
+    enqueue_sync_skipping(pool, id, &["queued"]).await
+}
+
+async fn enqueue_sync_skipping(
+    pool: &PgPool,
+    id: Uuid,
+    skipped_statuses: &[&str],
+) -> AppResult<bool> {
     let mut tx = pool.begin().await?;
-    let queued = mark_queued_tx(&mut tx, id).await?;
+    let queued = mark_queued_tx(&mut tx, id, skipped_statuses).await?;
     if queued {
         crate::jobs::enqueue_with_max_attempts_tx(
             &mut tx,
@@ -519,7 +532,7 @@ pub async fn enqueue_sync(pool: &PgPool, id: Uuid) -> AppResult<bool> {
 /// The caller saves the config first; here we only guarantee that the status and the follow-up task are committed together.
 pub async fn enqueue_sync_after_config_change(pool: &PgPool, id: Uuid) -> AppResult<()> {
     let mut tx = pool.begin().await?;
-    mark_queued_tx(&mut tx, id).await?;
+    mark_queued_tx(&mut tx, id, &["queued", "running"]).await?;
     crate::jobs::enqueue_with_max_attempts_tx(
         &mut tx,
         "sync_source",
@@ -531,12 +544,17 @@ pub async fn enqueue_sync_after_config_change(pool: &PgPool, id: Uuid) -> AppRes
     Ok(())
 }
 
-async fn mark_queued_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> AppResult<bool> {
+async fn mark_queued_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    skipped_statuses: &[&str],
+) -> AppResult<bool> {
     let res = sqlx::query(
         "UPDATE sources SET last_sync_status = 'queued'
-         WHERE id = $1 AND last_sync_status NOT IN ('queued', 'running')",
+         WHERE id = $1 AND last_sync_status <> ALL($2)",
     )
     .bind(id)
+    .bind(skipped_statuses)
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected() > 0)

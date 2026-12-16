@@ -54,6 +54,8 @@ use crate::error::ApiErr;
 
 use crate::state::AppState;
 
+/// GitHub caps a webhook payload at 25 MiB.
+const GITHUB_WEBHOOK_MAX_BYTES: usize = 25 * 1024 * 1024;
 const MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
 
 /// Attaches the build artifacts. **A separate block, with no state**, so it can be unit-tested without the database:
@@ -135,7 +137,8 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         // GitHub's signed deliveries: authenticated by the App's webhook secret, no session
         .route(
             "/webhooks/github/{host}",
-            post(github_webhook_routes::receive),
+            post(github_webhook_routes::receive)
+                .layer(DefaultBodyLimit::max(GITHUB_WEBHOOK_MAX_BYTES)),
         )
         .route(
             "/github-app/{host}/callback",

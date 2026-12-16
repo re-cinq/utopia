@@ -8,7 +8,8 @@ use serde::Deserialize;
 use utopia_core::AppResult;
 use utopia_store::github_installations;
 
-use crate::github_app::{AppCallError, ConfiguredApp};
+use crate::github_app::ConfiguredApp;
+use crate::github_installation_record::record_installation;
 use crate::github_webhook::{signature_matches, wakes};
 use crate::state::AppState;
 
@@ -94,15 +95,15 @@ async fn apply(
 ) -> AppResult<()> {
     let host = &configured.app.host;
     match event {
-        "installation" => apply_installation(state, configured, parse_payload(body)?).await,
+        "installation" | "installation_target" | "installation_repositories" => {
+            apply_installation(state, configured, parse_payload(body)?).await
+        }
         "push" | "issues" | "issue_comment" | "pull_request" => {
             wake_sources(state, host, event, parse_payload(body)?).await
         }
         _ => Ok(()),
     }
 }
-
-const INSTALLATION_WRITE_ATTEMPTS: usize = 3;
 
 async fn apply_installation(
     state: &AppState,
@@ -114,40 +115,10 @@ async fn apply_installation(
     if delivery.action == "deleted" {
         return github_installations::remove(&state.pool, host, id).await;
     }
-    for _ in 0..INSTALLATION_WRITE_ATTEMPTS {
-        if record_installation_once(state, configured, id).await? {
-            return Ok(());
-        }
-    }
-    Err(anyhow::anyhow!("installation {id} keeps being changed by newer events").into())
-}
-
-/// Asks GitHub about the installation and writes the answer; false when a newer write was spared by the answer.
-async fn record_installation_once(
-    state: &AppState,
-    configured: &ConfiguredApp,
-    id: i64,
-) -> AppResult<bool> {
-    let host = &configured.app.host;
-    let cutoff = Some(github_installations::database_now(&state.pool).await?);
-    match configured
-        .installation(id, chrono::Utc::now().timestamp())
+    record_installation(&state.pool, configured, id, None)
         .await
-    {
-        Ok(found) => {
-            github_installations::upsert_unless_changed_since(
-                &state.pool,
-                &found.into_installation(host),
-                None,
-                cutoff,
-            )
-            .await
-        }
-        Err(AppCallError::NotFound) => {
-            github_installations::remove_unless_changed_since(&state.pool, host, id, cutoff).await
-        }
-        Err(error) => Err(anyhow::anyhow!(error).into()),
-    }
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -189,7 +160,7 @@ async fn wake_sources(
     let wakes = sources
         .iter()
         .filter(|source| wakes(event, &source.kind, &source.config, host))
-        .map(|source| utopia_store::sources::enqueue_sync(&state.pool, source.id));
+        .map(|source| utopia_store::sources::enqueue_follow_up_sync(&state.pool, source.id));
     futures_util::future::try_join_all(wakes).await?;
     Ok(())
 }

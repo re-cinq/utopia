@@ -13,7 +13,7 @@ use super::admin_routes::require_admin;
 use super::google_drive_routes::page;
 use crate::auth::AuthUser;
 use crate::error::{ApiErr, ApiResult};
-use crate::github_app::AppCallError;
+use crate::github_installation_record::{record_installation, RecordError};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -98,21 +98,16 @@ pub(super) async fn finish(
     let installation_id: i64 = installation_id
         .parse()
         .map_err(|_| ("bad_id", "installation_id is out of range".to_string()))?;
-    let found = app
-        .installation(installation_id, chrono::Utc::now().timestamp())
+    record_installation(&state.pool, app, installation_id, Some(user.id))
         .await
         .map_err(|error| match error {
-            AppCallError::NotFound => (
-                "unknown_installation",
-                format!("github does not know installation {installation_id} for this app"),
-            ),
-            AppCallError::Other(reason) => ("github", reason),
-        })?;
-    let installation = found.into_installation(&app.app.host);
-    github_installations::upsert(&state.pool, &installation, Some(user.id))
-        .await
-        .map_err(|e| ("store", e.to_string()))?;
-    Ok(installation)
+            RecordError::Github(reason) => ("github", reason),
+            RecordError::Store(error) => ("store", error.to_string()),
+        })?
+        .ok_or((
+            "unknown_installation",
+            format!("github does not know installation {installation_id} for this app"),
+        ))
 }
 
 #[cfg(test)]
