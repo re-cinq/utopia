@@ -63,7 +63,7 @@ export function parentOptions(
 
 export const ONTOLOGY_EDIT_DOMAINS: readonly Domain[] = ["graph", "review", "ontology_proposals"];
 
-const toggleIn = (
+export const toggleIn = (
   set: React.Dispatch<React.SetStateAction<string[]>>,
   id: string,
 ) => set((v) => (v.includes(id) ? v.filter((x) => x !== id) : [...v, id]));
@@ -623,6 +623,10 @@ export function AttributeDialog({
   const [single, setSingle] = useState(existing?.functional ?? true);
   const [description, setDescription] = useState(existing?.description ?? "");
   const [host, setHost] = useState(typeId ?? "");
+  // The host classes in edit mode: an attribute can move from one class to another (the backend's updateRelationType
+  // always took domains, the frontend never offered this field). Multiple selection keeps the interaction of the relation dialog,
+  // but an attribute keeps at least one class: clearing it would hit attr_needs_class.
+  const [domains, setDomains] = useState<string[]>(existing?.domains ?? []);
   const hostOpts = useMemo(() => parentOptions(allTypes, undefined), [allTypes]);
 
   const save = useMutation({
@@ -636,6 +640,7 @@ export function AttributeDialog({
             description,
             datatype,
             unit,
+            domains,
           })
         : api.createRelationType(kbId, {
             key,
@@ -673,7 +678,11 @@ export function AttributeDialog({
       closeLabel={S.ui.close}
       saveLabel={S.ontology.save}
       cancelLabel={S.ontology.cancel}
-      canSave={!!label.trim() && (!!existing || (!!key.trim() && !!host))}
+      // In edit mode an attribute keeps at least one host class (backend attr_needs_class); create mode uses the single host select
+      canSave={
+        !!label.trim() &&
+        (existing ? domains.length > 0 : !!key.trim() && !!host)
+      }
       busy={save.isPending}
       onSave={() => save.mutate()}
       onCancel={onClose}
@@ -696,6 +705,20 @@ export function AttributeDialog({
             options={hostOpts}
             className="w-full"
             placeholder={S.ontology.searchTypes}
+          />
+        </Field>
+      )}
+      {existing && (
+        <Field
+          label={S.ontology.attributeHost}
+          hint={S.ontology.attributeHostHint}
+        >
+          <MultiSearchSelect
+            values={domains}
+            options={hostOpts}
+            onToggle={(id) => toggleIn(setDomains, id)}
+            placeholder={S.ontology.searchTypes}
+            emptyHint={S.ontology.anyType}
           />
         </Field>
       )}

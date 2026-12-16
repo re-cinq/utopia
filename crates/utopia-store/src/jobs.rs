@@ -698,6 +698,25 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
         .await?)
 }
 
+/// The jobs of a base running or queued right now (task 18: the ontology page's “what runs in the background” note).
+/// The same base boundary as [`status_in_kb`]: a job whose payload kb_id does not match the base is not counted.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct ActiveJob {
+    pub kind: String,
+    pub status: String,
+    pub locked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub async fn active_in_kb(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<ActiveJob>> {
+    let sql = format!(
+        "SELECT j.kind, j.status, j.locked_at
+           FROM jobs j
+          WHERE j.status IN ('queued', 'running') AND {}",
+        KB_SCOPE.replace("$KB", "$1")
+    );
+    Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
+}
+
 /// Which queued tasks a claim looks at
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimFrom {

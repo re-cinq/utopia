@@ -342,7 +342,12 @@ pub async fn plan(
         format: format!("{format:?}").to_lowercase(),
         triples: proj.triples,
         classes_without_description: classes.iter().filter(|c| !c.has_description).count(),
-        functional_relations: relations.iter().filter(|r| r.functional).count(),
+        // A single-valued attribute closes the previous value too, so it counts toward this warning (#1593)
+        functional_relations: relations
+            .iter()
+            .chain(attributes.iter())
+            .filter(|r| r.functional)
+            .count(),
         classes,
         relations,
         attributes,
@@ -645,6 +650,7 @@ pub async fn apply(
             // What the ontology states with `utopia:temporal` is taken as stated (0031); what it does not state is state
             temporal: p.temporal.as_deref().unwrap_or("state").to_string(),
             display_hints: display_hints_json(&p.display_hints),
+            display: serde_json::json!({}),
         });
         pending_links.push((p.key.clone(), domains, ranges));
     }
@@ -696,6 +702,7 @@ pub async fn apply(
     let mut updated_attrs = 0usize;
     let mut new_attrs: Vec<utopia_store::ontology::BulkRelation> = Vec::new();
     let mut pending_attr_domains: Vec<(String, Vec<Uuid>)> = Vec::new();
+    let mut attr_displays: Vec<(&str, &serde_json::Value)> = Vec::new();
     for item in &plan.attributes {
         if matches!(
             item.disposition,
@@ -706,6 +713,9 @@ pub async fn apply(
         let (Some(note), Some(p)) = (item.attr.as_ref(), by_prop_iri.get(item.iri.as_str())) else {
             continue;
         };
+        if let (Disposition::Update, Some(display)) = (&item.disposition, &p.display) {
+            attr_displays.push((p.iri.as_str(), display));
+        }
         let Some(dt) = attr_datatype(note) else {
             continue;
         };
@@ -747,9 +757,10 @@ pub async fn apply(
             iri: p.iri.clone(),
             kind: "attribute",
             datatype: Some(dt.to_string()),
-            // Properties do not take part in temporal closure, nor in consistency checks: those judgments are all about
-            // **edges between entities**, while a property's object is a literal value
-            functional: false,
+            // Single-valued as the vocabulary declares it (#1593): on the page an attribute can be set “single-valued, a new value closes the previous one”,
+            // and the export writes owl:FunctionalProperty, but the import always wrote false, so one round trip lost it.
+            // The other axioms are about edges **between entities**; an attribute's object is a literal, so they are still not written
+            functional: p.functional,
             inverse_functional: false,
             transitive: false,
             symmetric: false,
@@ -758,9 +769,11 @@ pub async fn apply(
             // Properties are created as state, and the page offers no other choice (one of the "undecided" items in 0031)
             temporal: "state".to_string(),
             display_hints: display_hints_json(&p.display_hints),
+            display: p.display.clone().unwrap_or_else(|| serde_json::json!({})),
         });
         pending_attr_domains.push((p.key.clone(), domain_ids));
     }
+    utopia_store::ontology::set_displays_from_import(&state.pool, kb_id, &attr_displays).await?;
     let attr_ids =
         utopia_store::ontology::create_relation_types_bulk(&state.pool, kb_id, &new_attrs).await?;
     created_attrs += attr_ids.len();

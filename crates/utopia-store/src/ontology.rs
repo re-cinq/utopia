@@ -237,7 +237,7 @@ pub(crate) fn relation_type_views_sql(counted: bool) -> String {
                 r.is_transitive, r.is_symmetric, r.is_asymmetric, r.is_irreflexive,
                 r.inverse_of, r.sub_property_of,
                 r.builtin, r.description, r.display_hints,
-                r.kind, r.datatype, r.unit,
+                r.kind, r.datatype, r.unit, r.display,
                 ARRAY(SELECT d.entity_type_id FROM relation_type_domains d
                       WHERE d.relation_type_id = r.id) AS domains,
                 ARRAY(SELECT g.entity_type_id FROM relation_type_ranges g
@@ -1302,6 +1302,31 @@ pub async fn update_relation_from_import(
     Ok(true)
 }
 
+/// A re-import writes only the display the file stated (0077 decision 4); what it did not state is not in this batch, so it is left alone.
+/// Does not bump `updated_at`: the engine never reads display.
+pub async fn set_displays_from_import(
+    pool: &PgPool,
+    kb_id: Uuid,
+    displays: &[(&str, &serde_json::Value)],
+) -> AppResult<()> {
+    if displays.is_empty() {
+        return Ok(());
+    }
+    let iris: Vec<&str> = displays.iter().map(|(iri, _)| *iri).collect();
+    let values: Vec<&serde_json::Value> = displays.iter().map(|(_, display)| *display).collect();
+    sqlx::query(
+        "UPDATE relation_types r SET display = t.display
+           FROM UNNEST($2::text[], $3::jsonb[]) AS t(iri, display)
+          WHERE r.kb_id = $1 AND r.iri = t.iri AND r.kind = 'attribute'",
+    )
+    .bind(kb_id)
+    .bind(iris)
+    .bind(values)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Records one import. The original text has already been stored in the blob, content-addressed; here we only do the bookkeeping.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_import(
@@ -1843,6 +1868,8 @@ pub struct BulkRelation {
     pub temporal: String,
     /// The `utopia:*` display hints the file declared (RC-008), `{}` for none
     pub display_hints: serde_json::Value,
+    /// How the property is shown (0077): `{}` = none
+    pub display: serde_json::Value,
 }
 
 /// Inserts a batch of relations or attributes in one go, returns key → id. Semantics as [`create_entity_types_bulk`].
@@ -1880,17 +1907,18 @@ pub async fn create_relation_types_bulk(
     let irrefs: Vec<bool> = rows.iter().map(|r| r.irreflexive).collect();
     let temporals: Vec<&str> = rows.iter().map(|r| r.temporal.as_str()).collect();
     let hints: Vec<&serde_json::Value> = rows.iter().map(|r| &r.display_hints).collect();
+    let displays: Vec<&serde_json::Value> = rows.iter().map(|r| &r.display).collect();
     let out: Vec<(Uuid, String)> = sqlx::query_as(
         "INSERT INTO relation_types
              (id, kb_id, key, label, temporal, functional, inverse_functional,
               description, kind, datatype, iri,
-              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display_hints)
+              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display_hints, display)
          SELECT gen_random_uuid(), $1, k, l, tm, fu, iv, d, kind, dt, i,
-                tr, sy, asym, irr, h
+                tr, sy, asym, irr, h, disp
          FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                      $8::bool[], $9::bool[], $10::bool[], $11::bool[], $12::bool[], $13::bool[],
-                     $14::text[], $15::jsonb[])
-              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, h)
+                     $14::text[], $15::jsonb[], $16::jsonb[])
+              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, h, disp)
          ON CONFLICT (kb_id, key) DO NOTHING
          RETURNING id, key",
     )
@@ -1909,6 +1937,7 @@ pub async fn create_relation_types_bulk(
     .bind(&irrefs)
     .bind(&temporals)
     .bind(&hints)
+    .bind(&displays)
     .fetch_all(pool)
     .await?;
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())

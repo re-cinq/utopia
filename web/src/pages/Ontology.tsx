@@ -41,6 +41,8 @@ import {
   type UniquenessCandidate,
 } from "../api";
 import { OntologyTables, treeParent } from "./ontologyTables";
+import { normalizeLabel } from "./normalizeLabel";
+import { attributeDetails } from "./ontologyImportPreview";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { invalidateDomains } from "../queryClient";
@@ -57,6 +59,7 @@ import {
   ConnectDialog,
   ONTOLOGY_EDIT_DOMAINS,
   PropertyDialog,
+  parentOptions,
 } from "./ontologyDialogs";
 import {
   Button,
@@ -65,9 +68,12 @@ import {
   BlockLoading,
   Dialog,
   Disclosure,
+  Field,
+  FormDialog,
   IconButton,
   Input,
   LinkButton,
+  MultiSearchSelect,
   PageHeader,
   Pager,
   RAIL_CLS,
@@ -83,6 +89,7 @@ import {
   THead,
   Table,
   Td,
+  Textarea,
   Th,
   Tr,
   chipLike,
@@ -2294,6 +2301,17 @@ function MissesPanel({
     queryKey: ["questionReport", kbId],
     queryFn: () => api.questionReport(kbId),
   }).data?.uncovered;
+  // What runs in the background (task 18): while alignment runs, say “proposals now may be incomplete”; asking after it finishes gives complete ones
+  const background = useQuery({
+    queryKey: ["activeJobs", kbId],
+    queryFn: () => api.activeJobs(kbId),
+    refetchInterval: 15_000,
+  });
+  const backgroundData = background.data;
+  const alignmentActive =
+    (backgroundData?.active ?? []).some((j) =>
+      j.kind === "align_types" || j.kind === "align_phrases"
+    ) || false;
   const queryClient = useQueryClient();
   const proposalKey = ["storedProposals", kbId];
   // Each committed round refreshes this query through the KB event stream, which also ends the wait
@@ -2324,6 +2342,29 @@ function MissesPanel({
     },
   });
   type Section = "map_to" | "entity_types" | "relation_types" | "attribute_types";
+  // Task 18: exact match after a light normalization of the label (whitespace removed, full-width brackets made half-width) finds existing entries of the same name.
+  // No semantic closeness: that is the job of the phrase alignment's vector merge; this only stops duplicates spelled "exactly the same"
+  // The same-name check compares against the ontology's current classes and properties (attributes are in the relation table too), fetched on its own
+  const ontologyForDup = useQuery({
+    queryKey: ["ontology", kbId],
+    queryFn: () => api.ontology(kbId),
+  });
+  const entity_types = ontologyForDup.data?.entity_types ?? [];
+  const relation_types = ontologyForDup.data?.relation_types ?? [];
+  const duplicatesOf = (
+    section: Section,
+    label: string,
+  ): { key: string; label: string }[] => {
+    const norm = normalizeLabel(label);
+    if (section === "entity_types") {
+      return entity_types
+        .filter((t) => normalizeLabel(t.label) === norm)
+        .map((t) => ({ key: t.key, label: t.label }));
+    }
+    return relation_types
+      .filter((r) => normalizeLabel(r.label) === norm)
+      .map((r) => ({ key: r.key, label: r.label }));
+  };
   // Rejecting, even with a reason: changing the status does not delete the row, and the reason is something the next round of the agent can read (0061)
   const rejectProposal = useMutation({
     mutationKey: ["proposal-reject", kbId],
@@ -2346,8 +2387,22 @@ function MissesPanel({
   // Adopting goes through one endpoint on the server: create the class or attribute (or write the person's binding), mark the proposal, queue alignment (0061 decision 3)
   const adopt = useMutation({
     mutationKey: ["proposal-adopt", kbId],
-    mutationFn: ({ section, key }: { section: Section; key: string }) =>
-      api.adoptProposal(kbId, section, key),
+    mutationFn: ({
+      section,
+      key,
+      edits,
+    }: {
+      section: Section;
+      key: string;
+      edits?: {
+        label?: string;
+        description?: string;
+        datatype?: string;
+        domains?: string[];
+        ranges?: string[];
+        parents?: string[];
+      };
+    }) => api.adoptProposal(kbId, section, key, edits),
     meta: { invalidates: ONTOLOGY_EDIT_DOMAINS },
     onSuccess: (d, v) => {
       // When reusing, anything a person decided differently after the agent read it is kept as the person left it and not written: say so, otherwise once the card goes it looks as if everything was written
@@ -2358,18 +2413,69 @@ function MissesPanel({
   const proposalId = ({ section, key }: { section: Section; key: string }) => `${section}:${key}`;
   const adopting = usePendingIds<{ section: Section; key: string }>(["proposal-adopt", kbId], proposalId);
   const rejecting = usePendingIds<{ section: Section; key: string }>(["proposal-reject", kbId], proposalId);
+  // The proposal in the “edit, then adopt” dialog: the three sections edit only the fields they share (label / description),
+  // and an attribute can also change its domains, so it hangs off the right class before adoption instead of being edited afterwards
+  const [editing, setEditing] = useState<{
+    section: Section;
+    key: string;
+    label: string;
+    description: string;
+    domains: string[];
+  } | null>(null);
+  const [editDomains, setEditDomains] = useState<string[]>([]);
+  // Task 18 part 3: when “add” is clicked and an entry of the same name exists, confirm first instead of creating: the platform does not merge automatically,
+  // and a duplicate created by mistake can only be cleaned up by hand later. Only a confirmed create goes on to adopt. A same-name confirmation for a label changed in the edit dialog
+  // comes in with its edits, and once confirmed it adopts with the edited content
+  const [dupWarn, setDupWarn] = useState<{
+    section: Section;
+    key: string;
+    keys: string[];
+    edits?: { label: string; description: string; domains: string[] };
+  } | null>(null);
+  const adoptOrWarn = (section: Section, key: string) => {
+    const p = (proposals?.[section] ?? []).find((x) => x.key === key);
+    if (!p) return;
+    // “Use the existing one” creates nothing new, it only binds the shape to an existing entry: no risk of a duplicate, no warning.
+    // Only a new class / relation / attribute is checked for the same name
+    const dups = section === "map_to" ? [] : p.label ? duplicatesOf(section, p.label) : [];
+    if (dups.length === 0) {
+      adopt.mutate({ section, key });
+      return;
+    }
+    setDupWarn({ section, key, keys: dups.map((d) => d.key) });
+  };
   const actions = (section: Section, key: string, label: string) => (
     <>
       <Button
         variant="primary"
         size="sm"
         className="ml-auto"
-        onClick={() => adopt.mutate({ section, key })}
+        onClick={() => adoptOrWarn(section, key)}
         disabled={adopt.isPending}
         busy={adopting.has(proposalId({ section, key }))}
       >
         {label}
       </Button>
+      {section === "attribute_types" ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            const p = (proposals?.[section] ?? []).find((x) => x.key === key);
+            setEditDomains(p?.domains ?? []);
+            setEditing({
+              section,
+              key,
+              label: p?.label ?? "",
+              description: p?.description ?? "",
+              domains: p?.domains ?? [],
+            });
+          }}
+          disabled={adopt.isPending}
+        >
+          {S.ontology.editProposal}
+        </Button>
+      ) : null}
       <Button
         size="sm"
         variant="secondary"
@@ -2400,6 +2506,20 @@ function MissesPanel({
           </Button>
         }
       />
+
+      {/* What runs in the background (task 18): before alignment ends, proposals may lack a domain or a relation, so say so before anyone clicks */}
+      {backgroundData && (
+        <p className="text-body text-ink-2">
+          {alignmentActive
+            ? awaitingAgent
+              ? S.ontology.alignRunningWithAgent
+              : S.ontology.alignRunning(
+                  backgroundData.bindings.kind_words.bound ?? 0,
+                  backgroundData.bindings.phrases.bound ?? 0,
+                )
+            : S.ontology.alignDone}
+        </p>
+      )}
 
       {/* While the two numbers have not come back yet, say nothing: saying "nothing waiting" and then correcting it is worse than leaving it empty */}
       {uncovered && (
@@ -2442,6 +2562,17 @@ function MissesPanel({
                 <Chip tone="info">C</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("entity_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 {p.reason && (
                   <span className="text-small text-ink-2 truncate">{p.reason}</span>
                 )}
@@ -2454,6 +2585,17 @@ function MissesPanel({
                 <Chip tone="violet">P</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("relation_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 {p.temporal && <Chip tone="neutral">{p.temporal}</Chip>}
                 {p.reason && (
                   <span className="text-small text-ink-2 truncate">{p.reason}</span>
@@ -2468,6 +2610,17 @@ function MissesPanel({
                 <Chip tone="warn">A</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("attribute_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 <Chip tone="neutral">{p.datatype ?? "text"}</Chip>
                 {p.unit && <Chip tone="neutral">{p.unit}</Chip>}
                 {p.reason && (
@@ -2480,7 +2633,149 @@ function MissesPanel({
           </div>
         </div>
       )}
+      {dupWarn && (
+        <DangerConfirm
+          title={S.ontology.dupBadge(dupWarn.keys.length)}
+          hint={S.ontology.dupConfirm(dupWarn.keys.length, dupWarn.keys.join("、"))}
+          confirmLabel={S.ontology.dupKeepNew}
+          cancelLabel={S.graph.editCancel}
+          busy={adopt.isPending}
+          onConfirm={() => {
+            adopt.mutate(
+              dupWarn.edits
+                ? {
+                    section: dupWarn.section,
+                    key: dupWarn.key,
+                    edits: dupWarn.edits,
+                  }
+                : { section: dupWarn.section, key: dupWarn.key },
+            );
+            setDupWarn(null);
+            setEditing(null);
+          }}
+          onCancel={() => setDupWarn(null)}
+        />
+      )}
+      {editing && (
+        <AdoptEditDialog
+          kbId={kbId}
+          proposal={editing}
+          domains={editDomains}
+          setDomains={setEditDomains}
+          busy={adopt.isPending}
+          onClose={() => setEditing(null)}
+          onAdopt={(label, description, domains) => {
+            // A label changed in the edit dialog goes through the same-name check too (review comment): adopting directly would bypass the warning of “add”
+            const dups = duplicatesOf(editing.section, label);
+            if (dups.length > 0) {
+              setDupWarn({
+                section: editing.section,
+                key: editing.key,
+                keys: dups.map((d) => d.key),
+                edits: { label, description, domains },
+              });
+              return;
+            }
+            adopt.mutate({
+              section: editing.section,
+              key: editing.key,
+              edits: { label, description, domains },
+            });
+            setEditing(null);
+          }}
+          onError={(e) => toast.error(e instanceof Error ? e.message : String(e))}
+        />
+      )}
     </div>
+  );
+}
+
+/** The edit dialog before adoption: an attribute proposal can hang its domains off the right class here, then adopt with the fields the person changed */
+function AdoptEditDialog({
+  kbId,
+  proposal,
+  domains,
+  setDomains,
+  busy,
+  onClose,
+  onAdopt,
+  onError,
+}: {
+  kbId: string;
+  proposal: {
+    section: string;
+    key: string;
+    label: string;
+    description: string;
+    domains: string[];
+  };
+  domains: string[];
+  setDomains: React.Dispatch<React.SetStateAction<string[]>>;
+  busy: boolean;
+  onClose: () => void;
+  onAdopt: (label: string, description: string, domains: string[]) => void;
+  onError: (e: unknown) => void;
+}) {
+  const [label, setLabel] = useState(proposal.label);
+  const [description, setDescription] = useState(proposal.description);
+  const ontology = useQuery({
+    queryKey: ["ontology", kbId],
+    queryFn: () => api.ontology(kbId),
+  });
+  // Report a load failure only once: calling onError in the render body would pop a toast on every re-render
+  // (for example on each keystroke in the label input). onError is the parent's inline function whose reference changes every render,
+  // so it cannot go in the dependency array; depend only on the error itself: the same error object does not fire twice
+  const ontoError = ontology.error;
+  useEffect(() => {
+    if (ontoError) onError(ontoError);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ontoError]);
+  const typeOpts = useMemo(
+    () => parentOptions(ontology.data?.entity_types ?? [], undefined),
+    [ontology.data],
+  );
+  return (
+    <FormDialog
+      title={S.ontology.editProposal}
+      description={`${proposal.key} · ${S.ontology.approve}`}
+      closeLabel={S.ui.close}
+      saveLabel={S.ontology.approve}
+      cancelLabel={S.ontology.cancel}
+      busy={busy}
+      onSave={() => onAdopt(label.trim(), description.trim(), domains)}
+      onCancel={onClose}
+      canSave={!!label.trim() && domains.length > 0}
+    >
+      <Field label={S.ontology.label}>
+        <Input
+          autoFocus
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          className="w-full"
+        />
+      </Field>
+      <Field label={S.ontology.attributeHost} hint={S.ontology.attributeHostHint}>
+        <MultiSearchSelect
+          values={domains}
+          options={typeOpts}
+          onToggle={(id: string) =>
+            setDomains((v: string[]) =>
+              v.includes(id) ? v.filter((x) => x !== id) : [...v, id],
+            )
+          }
+          placeholder={S.ontology.searchTypes}
+          emptyHint={S.ontology.anyType}
+        />
+      </Field>
+      <Field label={S.ontology.description}>
+        <Textarea
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          className="w-full"
+          rows={3}
+        />
+      </Field>
+    </FormDialog>
   );
 }
 
@@ -2639,11 +2934,7 @@ function ImportPanel({
                 <PlanRow
                   label={S.ontology.importAttributes}
                   items={plan.attributes}
-                  note={
-                    plan.attributes.length > 0
-                      ? S.ontology.importAttributesLater
-                      : undefined
-                  }
+                  details={attributeDetails(plan.attributes)}
                 />
               </div>
 
@@ -3001,10 +3292,14 @@ function PlanRow({
   label,
   items,
   note,
+  details,
 }: {
   label: string;
   items: PlannedItem[];
   note?: string;
+  /** The explanation for each attribute that “will not be built as the file says”.
+   *  **The preview has to say it all**: a bare number (“3 skipped”) does not tell a person where to change the ontology */
+  details?: { key: string; reason: string }[];
 }) {
   if (items.length === 0) return null;
   const n = (d: PlannedItem["disposition"]) =>
@@ -3030,6 +3325,25 @@ function PlanRow({
         </span>
       </div>
       {note && <p className="mt-1 text-fine text-ink-2">{note}</p>}
+      {details && details.length > 0 && (
+        <Disclosure
+          className="mt-1"
+          summary={S.ontology.importAttrDiffers(details.length)}
+        >
+          <ul className="mt-1 space-y-1">
+            {details.map((d) => (
+              <li
+                key={d.key}
+                className="flex items-baseline gap-2 text-fine text-ink-2"
+              >
+                <span className="font-mono truncate">{d.key}</span>
+                <span>{d.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </Disclosure>
+      )}
     </div>
   );
 }
+

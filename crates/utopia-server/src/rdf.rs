@@ -418,6 +418,19 @@ pub fn emit_relation(
     // `state` is written too: import reads "not written" as "does not move", so if a relation changed back to state and is re-imported without it, it becomes event
     sink.l(&iri, &utopia("temporal"), &text(r.temporal.clone()))?;
     emit_display_hints(sink, &iri, &r.display_hints)?;
+    // The display value is copied too (0077): nothing is written when there is none, and the import reads “not written” as “leave alone”
+    // A `tones` the RC-008 hints above already wrote is not written a second time
+    for name in ["display", "tones"] {
+        let hinted = r.display_hints.get(name).and_then(|v| v.as_str());
+        if let Some(value) = r
+            .display
+            .get(name)
+            .and_then(|v| v.as_str())
+            .filter(|value| hinted != Some(*value))
+        {
+            sink.l(&iri, &utopia(name), &text(value.to_string()))?;
+        }
+    }
     for d in &r.domains {
         if let Some(c) = vocab.class(*d) {
             let c = c.clone();
@@ -1043,6 +1056,7 @@ mod tests {
             datatype: (kind == "attribute").then(|| "number".to_string()),
             unit: None,
             temporal: "state".into(),
+            display: serde_json::json!({}),
             functional: true,
             inverse_functional: false,
             is_transitive: false,

@@ -638,3 +638,245 @@ async fn an_imported_property_keeps_the_temporal_it_declares() -> anyhow::Result
     f.cleanup().await?;
     result
 }
+
+/// Our own export imports into an empty base (#1592, #1593). Classes, relations and attributes created on the page are exported as
+/// URNs like `urn:utopia:kb:{kb}:class:{key}`; the import used to take the local name only after `#` or `/`, so the whole URN
+/// was truncated to 40 characters, every key was the same, and everything after the first was “key taken”. A single-valued attribute is exported as
+/// `owl:FunctionalProperty`, and the import used to create every one as multi-valued
+#[tokio::test]
+async fn an_exported_ontology_imports_into_an_empty_base() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let kb = f.seeded_kb("round trip").await?;
+        let token = f.token(f.admin, "write", None).await;
+        // What another base's export looks like: the prefix is that base's URN
+        let ttl = "@prefix mes: <urn:utopia:kb:00000000-0000-0000-0000-000000000001:> .\n\
+                   @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                   @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                   @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                   mes:class:rt_concept a owl:Class ; rdfs:label \"concept\" .\n\
+                   mes:class:rt_domain a owl:Class ; rdfs:label \"domain\" .\n\
+                   mes:class:rt_function a owl:Class ; rdfs:label \"function\" .\n\
+                   mes:relation:rt_part_of a owl:ObjectProperty ; rdfs:label \"part of\" ;\n\
+                       rdfs:domain mes:class:rt_function ; rdfs:range mes:class:rt_domain .\n\
+                   mes:relation:rt_description a owl:DatatypeProperty, owl:FunctionalProperty ;\n\
+                       rdfs:label \"description\" ; rdfs:domain mes:class:rt_concept ;\n\
+                       rdfs:range xsd:string .\n\
+                   mes:relation:rt_note a owl:DatatypeProperty ; rdfs:label \"note\" ;\n\
+                       rdfs:domain mes:class:rt_concept ; rdfs:range xsd:string .\n";
+        let (status, body) = f.import_turtle(kb, &token, ttl).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+
+        let classes: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM entity_types WHERE kb_id = $1 AND key LIKE 'rt\\_%' ORDER BY key",
+        )
+        .bind(kb)
+        .fetch_all(&f.pool)
+        .await?;
+        anyhow::ensure!(
+            classes == ["rt_concept", "rt_domain", "rt_function"],
+            "every class keeps the key its URN ends in: {classes:?} {body}"
+        );
+        let properties: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT key, kind, functional FROM relation_types
+              WHERE kb_id = $1 AND key LIKE 'rt\\_%' ORDER BY key",
+        )
+        .bind(kb)
+        .fetch_all(&f.pool)
+        .await?;
+        anyhow::ensure!(
+            properties
+                == [
+                    ("rt_description".to_string(), "attribute".to_string(), true),
+                    ("rt_note".to_string(), "attribute".to_string(), false),
+                    ("rt_part_of".to_string(), "relation".to_string(), false),
+                ],
+            "properties keep their keys, and a functional attribute stays functional: {properties:?}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// The relation type of a key in the ontology API; `Null` if there is none
+fn relation_type(ontology: &Value, key: &str) -> Value {
+    ontology["relation_types"]
+        .as_array()
+        .and_then(|all| all.iter().find(|entry| entry["key"] == key))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Test ontology: the annotated `ex:outcome` on `ex:Run`, and the unannotated `ex:note`
+fn run_ontology(outcome_annotation: &str) -> String {
+    format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         @prefix utopia: <urn:utopia:ns:> .\n\
+         @prefix ex: <http://example.org/> .\n\
+         ex:Run a owl:Class ; rdfs:label \"Run\" .\n\
+         ex:outcome a owl:DatatypeProperty ; rdfs:label \"outcome\" ; \
+         rdfs:domain ex:Run {outcome_annotation} .\n\
+         ex:note a owl:DatatypeProperty ; rdfs:label \"note\" ; rdfs:domain ex:Run .\n"
+    )
+}
+
+/// The import reads `utopia:display` (0077): how a property says it is shown is stored as imported,
+/// and the ontology API gives it as the `display` field on each relation type; `{}` when unset
+#[tokio::test]
+async fn an_imported_property_serves_the_display_it_declares() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let kb = f.seeded_kb("display").await?;
+        let token = f.token(f.admin, "write", None).await;
+        let turtle =
+            run_ontology("; utopia:display \"status\" ; utopia:tones \"passed=ok,failed=danger\"");
+        let (status, body) = f.import_turtle(kb, &token, &turtle).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let (status, ontology) = f
+            .send("GET", &format!("/kbs/{kb}/ontology"), &token, None)
+            .await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {ontology}");
+        let relation = |key: &str| relation_type(&ontology, key);
+        let outcome = relation("outcome");
+        anyhow::ensure!(
+            outcome["display"] == json!({"display": "status", "tones": "passed=ok,failed=danger"}),
+            "an annotated property serves its display: {outcome}"
+        );
+        let note = relation("note");
+        anyhow::ensure!(
+            note["display"] == json!({}),
+            "a property the file says nothing about serves an empty display: {note}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// A re-import follows the rule of `temporal` (0077 decision 4): a property the file gives `display` or `tones`
+/// takes its whole display from the file (an old tones does not outlive its status); one given neither is left alone;
+/// `display "none"` clears it
+#[tokio::test]
+async fn a_re_imported_property_keeps_changes_or_clears_its_display_as_the_file_says(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let kb = f.seeded_kb("display-reimport").await?;
+        let token = f.token(f.admin, "write", None).await;
+        let turtle = run_ontology;
+        let stored_display = || {
+            let pool = f.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Value>(
+                    "SELECT display FROM relation_types
+                      WHERE kb_id = $1 AND iri = 'http://example.org/outcome'",
+                )
+                .bind(kb)
+                .fetch_one(&pool)
+                .await
+            }
+        };
+
+        let declared =
+            turtle("; utopia:display \"status\" ; utopia:tones \"passed=ok,failed=danger\"");
+        let (status, body) = f.import_turtle(kb, &token, &declared).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let first = json!({"display": "status", "tones": "passed=ok,failed=danger"});
+        let stored = stored_display().await?;
+        anyhow::ensure!(
+            stored == first,
+            "a fresh import stores the display: {stored}"
+        );
+
+        let (status, body) = f.import_turtle(kb, &token, &turtle("")).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let stored = stored_display().await?;
+        anyhow::ensure!(
+            stored == first,
+            "an unannotated re-import leaves the display alone: {stored}"
+        );
+
+        let link = turtle("; utopia:display \"link\"");
+        let (status, body) = f.import_turtle(kb, &token, &link).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let stored = stored_display().await?;
+        anyhow::ensure!(
+            stored == json!({"display": "link"}),
+            "a re-import writes the whole display the file now declares: {stored}"
+        );
+
+        let none = turtle("; utopia:display \"none\"");
+        let (status, body) = f.import_turtle(kb, &token, &none).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let stored = stored_display().await?;
+        anyhow::ensure!(stored == json!({}), "none clears the display: {stored}");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// The export writes display back beside `temporal` (0077 decision 5): export then import gives the same value;
+/// a property with no display gets no annotation
+#[tokio::test]
+async fn an_exported_display_re_imports_to_the_same_value() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let origin = f.seeded_kb("display-out").await?;
+        let copy = f.seeded_kb("display-in").await?;
+        let token = f.token(f.admin, "write", None).await;
+        let turtle =
+            run_ontology("; utopia:display \"status\" ; utopia:tones \"passed=ok,failed=danger\"");
+        let (status, body) = f.import_turtle(origin, &token, &turtle).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+
+        let request = Request::get(format!(
+            "/api/v1/kbs/{origin}/export?format=turtle&scope=ontology"
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())?;
+        let response = f.app.clone().oneshot(request).await?;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+        let exported = String::from_utf8(bytes.to_vec())?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {exported}");
+
+        let (status, body) = f.import_turtle(copy, &token, &exported).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let (status, ontology) = f
+            .send("GET", &format!("/kbs/{copy}/ontology"), &token, None)
+            .await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {ontology}");
+        let outcome = relation_type(&ontology, "outcome");
+        anyhow::ensure!(
+            outcome["display"] == json!({"display": "status", "tones": "passed=ok,failed=danger"}),
+            "the re-imported property serves the exported display: {outcome}\nexported:\n{exported}"
+        );
+        let note = relation_type(&ontology, "note");
+        anyhow::ensure!(
+            note["display"] == json!({}),
+            "a property without display stays empty after the round trip: {note}"
+        );
+        anyhow::ensure!(
+            exported.matches("display").count() == 1,
+            "only the annotated property exports a display: {exported}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}

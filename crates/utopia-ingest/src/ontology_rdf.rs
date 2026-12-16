@@ -72,6 +72,9 @@ pub struct OwlProperty {
     /// How the property asks to be shown (RC-008): `utopia:role`, `utopia:tones`,
     /// `utopia:chain_next` literals, keyed by the bare word. Empty when the file says nothing.
     pub display_hints: BTreeMap<String, String>,
+    /// The display declaration built from `utopia:display` / `utopia:tones` (0077): `None` means the file said nothing;
+    /// `Some({})` is `none` (the file explicitly clears it); otherwise `{"display": ..}`, plus `"tones": ..` when there are tones
+    pub display: Option<serde_json::Value>,
 }
 
 /// The result of one parse. `unprojected` is a **report**, not an error; see the module docs.
@@ -362,6 +365,11 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
     let utopia_temporal = format!("{UTOPIA_NS}temporal");
     // subject → the display hints it declares (RC-008); the first value of a key wins
     let mut hints: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    // Every literal of `utopia:display` / `utopia:tones`; whether it is valid can only be judged once the property kind is known
+    let mut displays: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut tones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let utopia_display = format!("{UTOPIA_NS}display");
+    let utopia_tones = format!("{UTOPIA_NS}tones");
     let known = |p: &str| {
         p == RDF_TYPE
             || p == format!("{RDFS}label")
@@ -395,6 +403,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             .strip_prefix(UTOPIA_NS)
             .filter(|word| HINT_KEYS.contains(word))
             .and_then(|word| t.object_lit.as_ref().map(|(v, _)| (word, v.as_str())));
+        let literal = t.object_lit.as_ref().map(|(v, _)| v.as_str());
         if p == format!("{RDFS}label") {
             if let Some(l) = &t.object_lit {
                 labels.entry(t.subject.clone()).or_default().push(l.clone());
@@ -482,6 +491,18 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
                 .or_default()
                 .entry(word.to_string())
                 .or_insert(v.to_string());
+            // `utopia:tones` is both an RC-008 hint and part of the 0077 display
+            if p == utopia_tones {
+                tones
+                    .entry(t.subject.clone())
+                    .or_default()
+                    .push(v.to_string());
+            }
+        } else if let Some(v) = literal.filter(|_| p == utopia_display) {
+            displays
+                .entry(t.subject.clone())
+                .or_default()
+                .push(v.to_string());
         } else if !known(p) {
             // Reported rather than dropped: the preview page must be able to say "what else in this file we do not consume"
             *proj.unprojected.entry(p.to_string()).or_insert(0) += 1;
@@ -589,6 +610,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
         .chain(data_props.iter())
         .chain(plain_props.iter())
         .collect();
+    let (mut accepted_displays, mut accepted_tones) = (0, 0);
     for iri in all_props {
         let rs = ranges.get(iri).cloned().unwrap_or_default();
         // Whether it goes through the attribute channel or the relation channel. The explicit declaration decides; if there is none, look at the range:
@@ -602,6 +624,25 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             false
         } else {
             !rs.is_empty() && rs.iter().all(|r| datatype_classes.contains(r))
+        };
+        let (display, shown_taken, tones_taken) = if is_datatype {
+            declared_display(
+                displays.get(iri).map_or(&[][..], Vec::as_slice),
+                tones.get(iri).map_or(&[][..], Vec::as_slice),
+            )
+        } else {
+            (None, 0, 0)
+        };
+        accepted_displays += shown_taken;
+        // A `tones` beside an RC-008 `utopia:role "status"` is kept as a hint, so it is not reported
+        let status_hinted = hints
+            .get(iri)
+            .and_then(|h| h.get("role"))
+            .is_some_and(|role| role == "status");
+        accepted_tones += if status_hinted {
+            tones.get(iri).map_or(0, Vec::len)
+        } else {
+            tones_taken
         };
         let declared_label = pick_lang(labels.get(iri));
         proj.properties.push(OwlProperty {
@@ -623,11 +664,74 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             ranges_union: union_ranged.contains(iri),
             temporal: temporal.get(iri).cloned(),
             display_hints: hints.get(iri).cloned().unwrap_or_default(),
+            display,
             iri: iri.clone(),
         });
     }
+    for (predicate, collected, accepted) in [
+        (utopia_display, &displays, accepted_displays),
+        (utopia_tones, &tones, accepted_tones),
+    ] {
+        let rejected = collected.values().map(Vec::len).sum::<usize>() - accepted;
+        if rejected > 0 {
+            *proj.unprojected.entry(predicate).or_insert(0) += rejected;
+        }
+    }
     order_by_home_namespace(&mut proj);
     Ok(proj)
+}
+
+const DISPLAY_VALUES: [&str; 6] = ["title", "status", "span_start", "span_end", "link", "key"];
+const TONE_VALUES: [&str; 3] = ["ok", "warn", "danger"];
+
+/// Normalizes `value=tone,..`: trims whitespace, a repeated key keeps the first; any invalid pair voids the whole literal
+fn normalized_tones(literal: &str) -> Option<String> {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for pair in literal.split(',') {
+        let (value, tone) = pair.split_once('=')?;
+        let (value, tone) = (value.trim(), tone.trim());
+        if value.is_empty() || !TONE_VALUES.contains(&tone) {
+            return None;
+        }
+        if !pairs.iter().any(|(seen, _)| *seen == value) {
+            pairs.push((value, tone));
+        }
+    }
+    Some(
+        pairs
+            .iter()
+            .map(|(value, tone)| format!("{value}={tone}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// The display declaration of a datatype property, plus how many display / tones triples were accepted
+/// (the first valid one takes effect, the other valid ones are swallowed silently)
+fn declared_display(
+    shown: &[String],
+    tones: &[String],
+) -> (Option<serde_json::Value>, usize, usize) {
+    let valid_shown: Vec<&str> = shown
+        .iter()
+        .map(String::as_str)
+        .filter(|v| *v == "none" || DISPLAY_VALUES.contains(v))
+        .collect();
+    let Some(&first) = valid_shown.first() else {
+        return (None, 0, 0);
+    };
+    if first == "none" {
+        return (Some(serde_json::json!({})), valid_shown.len(), 0);
+    }
+    let valid_tones: Vec<String> = match first {
+        "status" => tones.iter().filter_map(|t| normalized_tones(t)).collect(),
+        _ => Vec::new(),
+    };
+    let value = match valid_tones.first() {
+        Some(tone_map) => serde_json::json!({"display": first, "tones": tone_map}),
+        None => serde_json::json!({"display": first}),
+    };
+    (Some(value), valid_shown.len(), valid_tones.len())
 }
 
 /// Property IRI → the domain or range the shape gives it (de-duplicated and ordered, so a re-import gives the same result)
@@ -836,9 +940,14 @@ fn pick_lang(vals: Option<&Vec<(String, Option<String>)>>) -> Option<String> {
         .map(|(v, _)| v.clone())
 }
 
-/// The local name of an IRI: the part after the last `#` or `/`.
+/// The local name of an IRI: the part after the last `#`, `/` or `:`.
+///
+/// `:` was added for URNs: our own export mints classes created on the page as
+/// `urn:utopia:kb:{kb}:class:{key}`, which has neither `#` nor `/`. Cutting only on those two, the whole URN
+/// became the local name, and truncated to 40 characters every key was the same `urn_utopia_kb_…` prefix,
+/// so an exported file imported into an empty base collided on everything (#1592). In an http IRI every `:` sits before the last `/`, so it is unaffected
 pub fn local_name(iri: &str) -> &str {
-    iri.rsplit(['#', '/']).next().unwrap_or(iri)
+    iri.rsplit(['#', '/', ':']).next().unwrap_or(iri)
 }
 
 /// Whether the local name is **purely numeric**: forms like `BFO_0000144`, `CHEBI_15377`, `GO_0008150`.
@@ -1262,6 +1371,20 @@ mod tests {
         assert_eq!(key_from_iri("http://x/hr#hasEmployee"), "has_employee");
         assert_eq!(key_from_iri("http://x/ns/Person"), "person");
         assert_eq!(key_from_iri("http://x#HTTP_Server"), "http_server");
+    }
+
+    /// A URN from our own export takes its last segment (#1592): the whole URN used to be the local name,
+    /// and truncated to 40 characters every class, relation and attribute had the same key
+    #[test]
+    fn a_urn_takes_its_key_from_the_last_segment() {
+        let kb = "urn:utopia:kb:01a06dc4-f40a-7013-b09f-1b499e2e7441";
+        assert_eq!(key_from_iri(&format!("{kb}:class:concept")), "concept");
+        assert_eq!(key_from_iri(&format!("{kb}:class:work_item")), "work_item");
+        assert_eq!(
+            key_from_iri(&format!("{kb}:relation:belongs_to")),
+            "belongs_to"
+        );
+        assert_eq!(local_name(&format!("{kb}:class:domain")), "domain");
     }
 
     /// The key of numbered IRIs comes from the label instead (#324). These vocabularies put the identifier in the IRI
@@ -1936,6 +2059,87 @@ ex:twice a owl:ObjectProperty ; rdfs:label "twice" ; utopia:role "children" ; ut
     fn a_hint_given_twice_keeps_the_first_value() {
         let p = hinted();
         assert_eq!(hints_of(&p, "twice"), pairs(&[("role", "children")]));
+    }
+
+    /// `utopia:display` / `utopia:tones` are read (0077).
+    #[test]
+    fn a_datatype_property_keeps_the_display_it_declares() {
+        let ttl = r#"
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix ex: <http://example.org/> .
+
+ex:Person a owl:Class .
+ex:verdict a owl:DatatypeProperty ; rdfs:label "verdict" ; utopia:display "status" ; utopia:tones "passed=ok,failed=danger" .
+ex:homepage a owl:DatatypeProperty ; rdfs:label "homepage" ; utopia:display "link" .
+ex:nickname a owl:DatatypeProperty ; rdfs:label "nickname" .
+ex:cleared a owl:DatatypeProperty ; rdfs:label "cleared" ; utopia:display "none" .
+"#;
+        let p = project(ttl.as_bytes(), RdfFormat::Turtle).expect("解析");
+        let by = |k: &str| {
+            p.properties
+                .iter()
+                .find(|x| x.key == k)
+                .unwrap_or_else(|| panic!("没有 {k}"))
+        };
+        assert_eq!(
+            by("verdict").display,
+            Some(serde_json::json!({"display": "status", "tones": "passed=ok,failed=danger"}))
+        );
+        assert_eq!(
+            by("homepage").display,
+            Some(serde_json::json!({"display": "link"}))
+        );
+        assert_eq!(by("nickname").display, None);
+        assert_eq!(by("cleared").display, Some(serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_display_annotation_that_is_not_valid_is_reported_and_not_kept() {
+        let ttl = r#"
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix ex: <http://example.org/> .
+
+ex:Run a owl:Class ; utopia:display "title" .
+ex:runner a owl:ObjectProperty ; utopia:display "link" .
+ex:badge a owl:DatatypeProperty ; utopia:display "badge" .
+ex:homepage a owl:DatatypeProperty ; utopia:display "link" ; utopia:tones "up=ok" .
+ex:orphan a owl:DatatypeProperty ; utopia:tones "up=ok" .
+ex:verdict a owl:DatatypeProperty ; utopia:display "status" ; utopia:tones "passed=ok,failed" .
+ex:grade a owl:DatatypeProperty ; utopia:display "status" ; utopia:tones "passed=blue" .
+ex:outcome a owl:DatatypeProperty ; utopia:display "status" ; utopia:tones "passed=ok,passed=danger,failed=warn" .
+"#;
+        let p = project(ttl.as_bytes(), RdfFormat::Turtle).expect("解析");
+        let by = |k: &str| {
+            p.properties
+                .iter()
+                .find(|x| x.key == k)
+                .unwrap_or_else(|| panic!("没有 {k}"))
+        };
+        assert_eq!(by("runner").display, None);
+        assert_eq!(by("badge").display, None);
+        assert_eq!(
+            by("homepage").display,
+            Some(serde_json::json!({"display": "link"}))
+        );
+        assert_eq!(by("orphan").display, None);
+        assert_eq!(
+            by("verdict").display,
+            Some(serde_json::json!({"display": "status"}))
+        );
+        assert_eq!(
+            by("grade").display,
+            Some(serde_json::json!({"display": "status"}))
+        );
+        assert_eq!(
+            by("outcome").display,
+            Some(serde_json::json!({"display": "status", "tones": "passed=ok,failed=warn"}))
+        );
+        assert_eq!(p.unprojected.get("urn:utopia:ns:display"), Some(&3));
+        assert_eq!(p.unprojected.get("urn:utopia:ns:tones"), Some(&4));
     }
 }
 

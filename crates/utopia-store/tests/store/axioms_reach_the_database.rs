@@ -61,6 +61,7 @@ async fn every_axiom_survives_the_bulk_insert() -> anyhow::Result<()> {
                 irreflexive: r,
                 temporal: "state".into(),
                 display_hints: serde_json::json!({}),
+                display: serde_json::json!({}),
             }
         };
         // One all-true and one all-false: the all-false one guards that "what is not declared must not be written as true"

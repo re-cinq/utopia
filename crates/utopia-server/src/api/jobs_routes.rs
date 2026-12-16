@@ -52,6 +52,31 @@ pub async fn failed_in_kb(
     Ok(Json(json!({ "failed": failed })))
 }
 
+/// The jobs of this base running or queued right now, plus the progress of both alignments (task 18: the ontology page's “what runs in the background” note).
+/// Only kind and status, no last_error: that belongs to failed jobs; this only answers “is there work left to do”.
+pub async fn active_in_kb(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(kb_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    let active = utopia_store::jobs::active_in_kb(&state.pool, kb_id).await?;
+    let kind_words = utopia_store::type_bindings::counts_by_status(&state.pool, kb_id).await?;
+    let phrases = utopia_store::phrase_bindings::counts_by_status(&state.pool, kb_id).await?;
+    let counts = |rows: Vec<(String, i64)>| -> serde_json::Map<String, serde_json::Value> {
+        rows.into_iter()
+            .map(|(status, n)| (status, json!(n)))
+            .collect()
+    };
+    Ok(Json(json!({
+        "active": active,
+        "bindings": {
+            "kind_words": counts(kind_words),
+            "phrases": counts(phrases),
+        },
+    })))
+}
+
 /// Whether a job has finished (0051). When a person sets a short-phrase signature they get a job id rather than a result;
 /// the result is either awaited from the `review` / `graph` events, or asked here. A Viewer can ask:
 /// it answers only if the job belongs to this library; otherwise 404, the same convention as for things invisible in the library

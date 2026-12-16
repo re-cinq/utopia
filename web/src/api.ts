@@ -1578,6 +1578,10 @@ export interface PlannedItem {
   disposition: "create" | "update" | "key_taken" | "aligned" | "superseded";
   functional?: boolean;
   conflict_with?: string | null;
+  /** Where this attribute goes: **what it will be built as**, or **why it is not built**.
+   *  The server's `AttrNote` serializes to `{outcome, detail?}`; `detail` is there only when the outcome
+   *  can carry an original IRI (a degraded range, an unusable range) */
+  attr?: { outcome: string; detail?: string } | null;
 }
 
 /** Preview and commit return the same plan: what happens after clicking confirm is exactly what was just previewed */
@@ -1768,6 +1772,15 @@ export const api = {
   /** Returns a failed task to the queue (#216). One per knowledge base, one global (admin); the scope can be narrowed by kind and failure time */
   failedJobs: (kbId: string) =>
     request<{ failed: number }>(`/api/v1/kbs/${kbId}/jobs/failed`),
+  /** The jobs of this base running/queued right now + the progress of both alignments (task 18: the ontology page's background status note) */
+  activeJobs: (kbId: string) =>
+    request<{
+      active: { kind: string; status: string; locked_at: string | null }[];
+      bindings: {
+        kind_words: Record<string, number>;
+        phrases: Record<string, number>;
+      };
+    }>(`/api/v1/kbs/${kbId}/jobs/active`),
   requeueJobs: (
     kbId: string | null,
     body: { kind?: string; failed_since?: string } = {},

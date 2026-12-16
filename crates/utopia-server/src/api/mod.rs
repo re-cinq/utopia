@@ -199,6 +199,7 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         // Failed tasks back to the queue (#216): Editor within the database, admin globally
         .route("/kbs/{id}/jobs/failed", get(jobs_routes::failed_in_kb))
         .route("/kbs/{id}/jobs/queue", get(jobs_routes::queue_in_kb))
+        .route("/kbs/{id}/jobs/active", get(jobs_routes::active_in_kb))
         .route("/kbs/{id}/jobs/requeue", post(jobs_routes::requeue_in_kb))
         .route("/jobs/requeue", post(jobs_routes::requeue_all))
         // A task's status (0051): after a person has signed the phrase and gotten a job id, they come here to ask whether it has finished
