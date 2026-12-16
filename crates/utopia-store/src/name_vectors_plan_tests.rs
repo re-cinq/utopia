@@ -3,7 +3,8 @@
 //!
 //! The planner picks indexes by statistics: when the library is empty, several indexes cost the same and which one is chosen is luck (other tests write to facts at the same time,
 //! so the choice would flip). So here, inside a rolled-back transaction, we build a library of 2000 facts, one tenth of them names, and ANALYZE it,
-//! and check which path it takes with data present.
+//! and check which path it takes with data present. `facts` and `name_vectors` are temporary copies with the migrated indexes under their own names:
+//! analyzing the shared tables also counted the rows other tests were writing, and the plan then sorted a bitmap scan now and then.
 use super::{DROP_FOR_DOCUMENT_SQL, DROP_FOR_SOURCE_SQL, PENDING_SQL};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,6 +18,9 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
     let (org, ws, kb) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (named, other, thing) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let mut tx = pool.begin().await?;
+    for table in ["facts", "name_vectors"] {
+        copy_with_its_indexes(&mut tx, table).await?;
+    }
     for (sql, ids) in [
         ("SET LOCAL enable_seqscan = off", vec![]),
         (
@@ -56,7 +60,8 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
              SELECT id FROM facts WHERE kb_id = $1 AND predicate_id = $2 ORDER BY id LIMIT 50",
             vec![kb, named],
         ),
-        ("ANALYZE facts", vec![]),
+        ("ANALYZE pg_temp.facts", vec![]),
+        ("ANALYZE pg_temp.name_vectors", vec![]),
         ("ANALYZE pg_temp.identity_names", vec![]),
     ] {
         let mut q = sqlx::query(sql);
@@ -78,6 +83,29 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
     assert!(!plan.contains("Sort"), "{plan}");
     assert!(plan.contains("identity_names_pkey"), "{plan}");
     assert!(!plan.contains("fact_evidence"), "{plan}");
+    Ok(())
+}
+
+/// A temporary table shadowing `public.{table}`, with its columns, defaults and indexes under the same index names, so a plan names them as it would on the real table
+async fn copy_with_its_indexes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table: &str,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(&format!(
+        "CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING DEFAULTS) ON COMMIT DROP"
+    ))
+    .execute(&mut **tx)
+    .await?;
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT replace(indexdef, ' ON public.' || $1 || ' ', ' ON pg_temp.' || $1 || ' ')
+           FROM pg_indexes WHERE schemaname = 'public' AND tablename = $1",
+    )
+    .bind(table)
+    .fetch_all(&mut **tx)
+    .await?;
+    for index in &indexes {
+        sqlx::raw_sql(index).execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -236,18 +264,7 @@ async fn the_evidence_of_a_chunk_is_found_by_an_index() -> anyhow::Result<()> {
         .await?;
     // A temp copy of the table with the indexes the migrations made and its own rows: on the near-empty shared table, reading all
     // of `fact_evidence_witness_idx` (9025, `chunk_id` second) costs less than a lookup by chunk, which it never does on a real base
-    sqlx::raw_sql("CREATE TEMP TABLE fact_evidence (LIKE public.fact_evidence INCLUDING DEFAULTS)")
-        .execute(&mut *tx)
-        .await?;
-    let indexes: Vec<String> = sqlx::query_scalar(
-        "SELECT replace(indexdef, ' ON public.fact_evidence ', ' ON pg_temp.fact_evidence ')
-           FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'fact_evidence'",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for index in &indexes {
-        sqlx::raw_sql(index).execute(&mut *tx).await?;
-    }
+    copy_with_its_indexes(&mut tx, "fact_evidence").await?;
     sqlx::raw_sql(
         "INSERT INTO pg_temp.fact_evidence (fact_id, chunk_id, quote, document_id, doc_version)
          SELECT gen_random_uuid(), gen_random_uuid(), 'q', gen_random_uuid(), 1 FROM generate_series(1, 20000);
