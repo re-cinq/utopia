@@ -61,10 +61,11 @@ answered 500 is redelivered by hand from the App's "Advanced" settings on GitHub
 Deliveries are forgotten after 7 days, checked daily. ([validated by deliveries_older_than_seven_days_are_forgotten_and_newer_ones_kept](crates/utopia-store/src/github_installations_tests.rs#L139))
 An `installation` event other than `deleted` is not trusted for its content, which may be late: Utopia asks GitHub for
 the installation's current state and records that; a 404 removes the row, any other failure answers 500 and records
-nothing. Like reconcile, it reads the database clock before asking GitHub and leaves rows written after that moment. ([validated by a_delayed_unsuspend_event_keeps_the_suspension_github_reports_now](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L752),
+nothing. Like reconcile, it reads the database clock before asking GitHub and leaves rows written after that moment. When a newer write spared its own, it asks GitHub again (three attempts) and answers 500 if it still cannot record. ([validated by a_delayed_unsuspend_event_keeps_the_suspension_github_reports_now](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L752),
 [validated by a_delayed_created_event_for_an_installation_github_no_longer_has_keeps_the_current_one](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L731),
 [validated by a_github_outage_while_checking_an_installation_event_answers_500_and_records_nothing](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L766),
-[validated by an_older_github_answer_arriving_after_a_newer_one_does_not_undo_it](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L856))
+[validated by an_older_github_answer_arriving_after_a_newer_one_does_not_undo_it](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L856),
+[validated by a_newer_github_answer_skipped_by_an_older_write_is_asked_again_and_recorded](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L904))
 `deleted` removes the row. ([validated by installation_deleted_removes_the_row](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L393)) A push to
 the default branch wakes `github_repo` sources of that repository and host; `issues` and `issue_comment` wake
 `github_issues` sources; `pull_request` wakes those that read pull requests. Waking queues the source's normal sync.

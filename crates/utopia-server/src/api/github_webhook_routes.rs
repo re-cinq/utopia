@@ -102,6 +102,8 @@ async fn apply(
     }
 }
 
+const INSTALLATION_WRITE_ATTEMPTS: usize = 3;
+
 async fn apply_installation(
     state: &AppState,
     configured: &ConfiguredApp,
@@ -112,6 +114,21 @@ async fn apply_installation(
     if delivery.action == "deleted" {
         return github_installations::remove(&state.pool, host, id).await;
     }
+    for _ in 0..INSTALLATION_WRITE_ATTEMPTS {
+        if record_installation_once(state, configured, id).await? {
+            return Ok(());
+        }
+    }
+    Err(anyhow::anyhow!("installation {id} keeps being changed by newer events").into())
+}
+
+/// Asks GitHub about the installation and writes the answer; false when a newer write was spared by the answer.
+async fn record_installation_once(
+    state: &AppState,
+    configured: &ConfiguredApp,
+    id: i64,
+) -> AppResult<bool> {
+    let host = &configured.app.host;
     let cutoff = Some(github_installations::database_now(&state.pool).await?);
     match configured
         .installation(id, chrono::Utc::now().timestamp())

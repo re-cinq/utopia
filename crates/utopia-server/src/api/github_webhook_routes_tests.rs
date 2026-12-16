@@ -900,3 +900,51 @@ async fn an_older_github_answer_arriving_after_a_newer_one_does_not_undo_it() ->
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_newer_github_answer_skipped_by_an_older_write_is_asked_again_and_recorded(
+) -> anyhow::Result<()> {
+    let fx = fixture!();
+    fx.install(false).await?;
+    let installation_path = format!("/app/installations/{INSTALLATION_ID}");
+    for (suspended, delay_ms, times) in [
+        (true, 300, Some(1)),
+        (false, 500, Some(1)),
+        (false, 0, None),
+    ] {
+        let mock = Mock::given(method("GET"))
+            .and(path(installation_path.clone()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(github_installation(INSTALLATION_ID, suspended))
+                    .set_delay(Duration::from_millis(delay_ms)),
+            );
+        match times {
+            Some(count) => mock.up_to_n_times(count).mount(&fx.github).await,
+            None => mock.mount(&fx.github).await,
+        }
+    }
+
+    let (older_delivery, newer_delivery) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+
+    let (older, newer) = tokio::join!(
+        fx.installation_delivery("suspend", INSTALLATION_ID, &older_delivery),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fx.installation_delivery("unsuspend", INSTALLATION_ID, &newer_delivery)
+                .await
+        }
+    );
+
+    let stored = fx.stored().await?;
+    fx.cleanup().await?;
+    assert_eq!(
+        (older, newer, stored),
+        (
+            StatusCode::ACCEPTED,
+            StatusCode::ACCEPTED,
+            vec![fx.acme_installation(INSTALLATION_ID, false)]
+        )
+    );
+    Ok(())
+}

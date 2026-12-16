@@ -26,7 +26,8 @@ pub async fn upsert(
     installation: &Installation,
     installed_by: Option<Uuid>,
 ) -> AppResult<()> {
-    upsert_unless_changed_since(pool, installation, installed_by, None).await
+    upsert_unless_changed_since(pool, installation, installed_by, None).await?;
+    Ok(())
 }
 
 /// The database clock, for a `cutoff` read before a slow look at GitHub.
@@ -35,13 +36,13 @@ pub async fn database_now(pool: &PgPool) -> AppResult<DateTime<Utc>> {
 }
 
 /// Like `upsert`, but a row written after `cutoff` is left as it is: a webhook recorded it more recently than the
-/// listing this installation comes from.
+/// listing this installation comes from. Whether the installation was written: false when a newer row was spared.
 pub async fn upsert_unless_changed_since(
     pool: &PgPool,
     installation: &Installation,
     installed_by: Option<Uuid>,
     cutoff: Option<DateTime<Utc>>,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     // Not one CTE statement: its insert would still meet the unique login index of the row its delete removes.
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -55,7 +56,7 @@ pub async fn upsert_unless_changed_since(
     .bind(cutoff)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    let written = sqlx::query(
         "INSERT INTO github_installations
              (host, installation_id, account_login, account_type, repository_selection, suspended_at, installed_by)
          VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() END, $7)
@@ -76,7 +77,7 @@ pub async fn upsert_unless_changed_since(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(written.rows_affected() > 0)
 }
 
 /// The installation of the account `owner` on this host, whatever the case of its login.
@@ -92,27 +93,39 @@ pub async fn for_owner(pool: &PgPool, host: &str, owner: &str) -> AppResult<Opti
 
 /// Forgets an installation, for when the App is uninstalled.
 pub async fn remove(pool: &PgPool, host: &str, installation_id: i64) -> AppResult<()> {
-    remove_unless_changed_since(pool, host, installation_id, None).await
+    remove_unless_changed_since(pool, host, installation_id, None).await?;
+    Ok(())
 }
 
 /// Like `remove`, but a row written after `cutoff` stays: a webhook recorded it more recently than the listing that
-/// lacks it.
+/// lacks it. Whether the installation is gone: false only when a newer row was spared.
 pub async fn remove_unless_changed_since(
     pool: &PgPool,
     host: &str,
     installation_id: i64,
     cutoff: Option<DateTime<Utc>>,
-) -> AppResult<()> {
-    sqlx::query(
+) -> AppResult<bool> {
+    let removed = sqlx::query(
         "DELETE FROM github_installations
           WHERE host = $1 AND installation_id = $2 AND ($3::timestamptz IS NULL OR updated_at < $3)",
     )
     .bind(host)
     .bind(installation_id)
     .bind(cutoff)
-        .execute(pool)
-        .await?;
-    Ok(())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if removed > 0 {
+        return Ok(true);
+    }
+    let spared: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM github_installations WHERE host = $1 AND installation_id = $2)",
+    )
+    .bind(host)
+    .bind(installation_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(!spared)
 }
 
 /// The host's installations, ordered by login without regard to case.
