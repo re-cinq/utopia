@@ -112,6 +112,14 @@ pub async fn client_for(
     build_client(url, reach, limits, true).await
 }
 
+pub async fn client_without_redirects(
+    url: &Url,
+    reach: Reach,
+    limits: Limits,
+) -> Result<reqwest::Client, FetchError> {
+    build_client(url, reach, limits, false).await
+}
+
 /// `follow`: `get` follows hop by hop and re-checks by itself, so it needs a client that does **not** follow;
 /// sources that send their own requests (GitHub / Jira / WebDAV) keep the library's default follow behavior.
 async fn build_client(

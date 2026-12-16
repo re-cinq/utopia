@@ -229,17 +229,66 @@ impl TryFrom<GrantResponse> for Grant {
     }
 }
 
-fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let link = headers.get(reqwest::header::LINK)?.to_str().ok()?;
-    link.split(',').find_map(|part| {
-        let (target, relation) = part.split_once(';')?;
-        relation.contains("rel=\"next\"").then(|| {
-            target
-                .trim()
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_string()
-        })
+async fn app_client(api: &crate::github_issues::GithubApi) -> anyhow::Result<reqwest::Client> {
+    Ok(crate::http_fetch::client_without_redirects(
+        &reqwest::Url::parse(&api.base)?,
+        api.reach,
+        crate::http_fetch::Limits::default(),
+    )
+    .await?)
+}
+
+fn next_page(
+    headers: &reqwest::header::HeaderMap,
+    api_base: &str,
+) -> Result<Option<String>, AppCallError> {
+    let mut links = Vec::new();
+    for value in headers.get_all(reqwest::header::LINK) {
+        let text = value
+            .to_str()
+            .map_err(|_| AppCallError::Other("github sent an unreadable Link header".into()))?;
+        links.extend(text.split(','));
+    }
+    let target = links.into_iter().find_map(next_target);
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(&target).map_err(|_| {
+        AppCallError::Other(format!("github sent an unreadable next page {target:?}"))
+    })?;
+    let base = reqwest::Url::parse(api_base)
+        .map_err(|_| AppCallError::Other(format!("the App api base {api_base:?} is unreadable")))?;
+    if url.origin() != base.origin() {
+        return Err(AppCallError::Other(format!(
+            "github pointed the next page at {}, which is not the App api origin {}",
+            url.origin().ascii_serialization(),
+            base.origin().ascii_serialization()
+        )));
+    }
+    Ok(Some(target))
+}
+
+fn next_target(part: &str) -> Option<String> {
+    let (target, params) = part.split_once(';')?;
+    let is_next = params.split(';').any(|param| {
+        param
+            .trim()
+            .split_once('=')
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("rel"))
+            .is_some_and(|(_, relations)| {
+                relations
+                    .trim()
+                    .trim_matches('"')
+                    .split_whitespace()
+                    .any(|relation| relation.eq_ignore_ascii_case("next"))
+            })
+    });
+    is_next.then(|| {
+        target
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_string()
     })
 }
 
@@ -308,14 +357,14 @@ impl ConfiguredApp {
         let mut next = Some(format!("{}/app/installations?per_page=100", self.api.base));
         while let Some(url) = next {
             let resp = self.get_as_app(&url, now).await?;
-            next = next_page(resp.headers());
+            next = next_page(resp.headers(), &self.api.base)?;
             found.extend(resp.json::<Vec<GithubInstallation>>().await?);
         }
         Ok(found)
     }
 
     async fn get_as_app(&self, url: &str, now: i64) -> Result<reqwest::Response, AppCallError> {
-        let http = crate::ingest_sources::github_client(&self.api).await?;
+        let http = app_client(&self.api).await?;
         let resp = http
             .get(url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -342,7 +391,7 @@ impl ConfiguredApp {
         repo_name: &str,
         now: i64,
     ) -> anyhow::Result<Grant> {
-        let http = crate::ingest_sources::github_client(&self.api).await?;
+        let http = app_client(&self.api).await?;
         let resp = http
             .post(format!(
                 "{}/app/installations/{installation_id}/access_tokens",

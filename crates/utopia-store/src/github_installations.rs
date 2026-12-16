@@ -1,5 +1,6 @@
 //! GitHub App installations a deployment remembers, per host (9039).
 
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use utopia_core::AppResult;
 use uuid::Uuid;
@@ -25,15 +26,33 @@ pub async fn upsert(
     installation: &Installation,
     installed_by: Option<Uuid>,
 ) -> AppResult<()> {
+    upsert_unless_changed_since(pool, installation, installed_by, None).await
+}
+
+/// The database clock, for a `cutoff` read before a slow look at GitHub.
+pub async fn database_now(pool: &PgPool) -> AppResult<DateTime<Utc>> {
+    Ok(sqlx::query_scalar("SELECT now()").fetch_one(pool).await?)
+}
+
+/// Like `upsert`, but a row written after `cutoff` is left as it is: a webhook recorded it more recently than the
+/// listing this installation comes from.
+pub async fn upsert_unless_changed_since(
+    pool: &PgPool,
+    installation: &Installation,
+    installed_by: Option<Uuid>,
+    cutoff: Option<DateTime<Utc>>,
+) -> AppResult<()> {
     // Not one CTE statement: its insert would still meet the unique login index of the row its delete removes.
     let mut tx = pool.begin().await?;
     sqlx::query(
         "DELETE FROM github_installations
-          WHERE host = $1 AND installation_id <> $2 AND lower(account_login) = lower($3)",
+          WHERE host = $1 AND installation_id <> $2 AND lower(account_login) = lower($3)
+            AND ($4::timestamptz IS NULL OR updated_at < $4)",
     )
     .bind(&installation.host)
     .bind(installation.installation_id)
     .bind(&installation.account_login)
+    .bind(cutoff)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -43,7 +62,8 @@ pub async fn upsert(
          ON CONFLICT (host, installation_id) DO UPDATE SET
              account_login = $3, account_type = $4, repository_selection = $5,
              suspended_at = CASE WHEN $6 THEN COALESCE(github_installations.suspended_at, now()) END,
-             updated_at = now()",
+             updated_at = now()
+         WHERE $8::timestamptz IS NULL OR github_installations.updated_at < $8",
     )
     .bind(&installation.host)
     .bind(installation.installation_id)
@@ -52,6 +72,7 @@ pub async fn upsert(
     .bind(&installation.repository_selection)
     .bind(installation.suspended)
     .bind(installed_by)
+    .bind(cutoff)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -71,31 +92,26 @@ pub async fn for_owner(pool: &PgPool, host: &str, owner: &str) -> AppResult<Opti
 
 /// Forgets an installation, for when the App is uninstalled.
 pub async fn remove(pool: &PgPool, host: &str, installation_id: i64) -> AppResult<()> {
-    sqlx::query("DELETE FROM github_installations WHERE host = $1 AND installation_id = $2")
-        .bind(host)
-        .bind(installation_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    remove_unless_changed_since(pool, host, installation_id, None).await
 }
 
-/// Marks an installation suspended or resumed; a suspension keeps the time it began.
-pub async fn set_suspended(
+/// Like `remove`, but a row written after `cutoff` stays: a webhook recorded it more recently than the listing that
+/// lacks it.
+pub async fn remove_unless_changed_since(
     pool: &PgPool,
     host: &str,
     installation_id: i64,
-    suspended: bool,
+    cutoff: Option<DateTime<Utc>>,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE github_installations
-            SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) END, updated_at = now()
-          WHERE host = $1 AND installation_id = $2",
+        "DELETE FROM github_installations
+          WHERE host = $1 AND installation_id = $2 AND ($3::timestamptz IS NULL OR updated_at < $3)",
     )
     .bind(host)
     .bind(installation_id)
-    .bind(suspended)
-    .execute(pool)
-    .await?;
+    .bind(cutoff)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -109,24 +125,36 @@ pub async fn list(pool: &PgPool, host: &str) -> AppResult<Vec<Installation>> {
     .await?)
 }
 
-/// Whether this delivery id is seen for the first time; GitHub redelivers, and a delivery is applied once.
-pub async fn first_delivery(pool: &PgPool, delivery_id: &str) -> AppResult<bool> {
-    let inserted = sqlx::query(
+/// Whether this delivery id was already applied; GitHub redelivers, and an applied delivery is not applied again.
+pub async fn delivery_seen(pool: &PgPool, delivery_id: &str) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM github_webhook_deliveries WHERE delivery_id = $1)",
+    )
+    .bind(delivery_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Records a delivery id as applied.
+pub async fn remember_delivery(pool: &PgPool, delivery_id: &str) -> AppResult<()> {
+    sqlx::query(
         "INSERT INTO github_webhook_deliveries (delivery_id) VALUES ($1) ON CONFLICT DO NOTHING",
     )
     .bind(delivery_id)
     .execute(pool)
     .await?;
-    Ok(inserted.rows_affected() == 1)
+    Ok(())
 }
 
-/// Releases a delivery id whose application failed, so GitHub's redelivery is applied.
-pub async fn forget_delivery(pool: &PgPool, delivery_id: &str) -> AppResult<()> {
-    sqlx::query("DELETE FROM github_webhook_deliveries WHERE delivery_id = $1")
-        .bind(delivery_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+/// Drops delivery ids older than `days`; GitHub redelivers only within a short window.
+pub async fn forget_deliveries_older_than(pool: &PgPool, days: i32) -> AppResult<u64> {
+    let deleted = sqlx::query(
+        "DELETE FROM github_webhook_deliveries WHERE received_at < now() - make_interval(days => $1)",
+    )
+    .bind(days)
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
 }
 
 #[cfg(test)]

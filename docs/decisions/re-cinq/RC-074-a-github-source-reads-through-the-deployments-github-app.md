@@ -38,12 +38,34 @@ installation on another host is never used. A suspended installation stops the r
 
 **4. At boot each App's installations are reconciled with GitHub,** in the background so boot never waits on GitHub.
 Rows GitHub no longer lists are removed only after the whole list was read; an outage or a failed page removes
-nothing, and one App's failure does not stop another's.
+nothing, and one App's failure does not stop another's. The listing follows every `Link` header's `rel=next`, in any
+valid spelling, and refuses a next page on another origin than the App's API, with an error rather than a short list,
+so the App's token goes nowhere else. App API calls follow no redirects: a 3xx answer is an error, so the App's
+token is never sent to the address a redirect names. ([validated by a_redirect_from_the_app_api_is_not_followed_and_never_reaches_the_other_server](crates/utopia-server/src/github_app_tests.rs#L567),
+[validated by a_next_page_named_in_a_second_link_header_is_followed](crates/utopia-server/src/github_app_tests.rs#L529),
+[validated by an_unquoted_next_relation_is_followed](crates/utopia-server/src/github_app_tests.rs#L551),
+[validated by a_next_relation_with_spaces_around_the_equals_sign_is_followed](crates/utopia-server/src/github_app_tests.rs#L596),
+[validated by a_next_page_on_another_origin_is_refused_and_never_sent_the_app_token](crates/utopia-server/src/github_app_tests.rs#L504))
+The database clock is read before GitHub is asked, and a row written after that moment, by a webhook during the
+listing, is left as it is: neither overwritten nor removed.
+([validated by a_suspension_recorded_while_github_was_listing_is_not_undone](crates/utopia-server/src/github_app_reconcile_tests.rs#L416),
+[validated by an_installation_recorded_while_github_was_listing_is_kept](crates/utopia-server/src/github_app_reconcile_tests.rs#L442))
 
 **5. The App's webhook is `POST /api/v1/webhooks/github/{host}`.** It answers 404 for a host without an App, 401 unless
 `X-Hub-Signature-256` is an HMAC-SHA256 of the raw body under the current or previous secret, and 400 without a
-delivery id. Each delivery is taken once (`github_webhook_deliveries`); a delivery that fails to apply is released and
-answered 500, so GitHub's redelivery is not swallowed. `installation` events keep the installations current. A push to
+delivery id. A delivery is remembered
+(`github_webhook_deliveries`) only after it applied, so a failed one answers 500 and its redelivery is applied; a
+redelivery already applied is answered 200 and ignored. GitHub does not retry a failed delivery by itself: one
+answered 500 is redelivered by hand from the App's "Advanced" settings on GitHub. ([validated by a_delivery_is_not_remembered_while_it_is_still_being_applied](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L802),
+[validated by a_redelivery_while_the_first_attempt_is_still_applying_is_applied_too](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L826))
+Deliveries are forgotten after 7 days, checked daily. ([validated by deliveries_older_than_seven_days_are_forgotten_and_newer_ones_kept](crates/utopia-store/src/github_installations_tests.rs#L139))
+An `installation` event other than `deleted` is not trusted for its content, which may be late: Utopia asks GitHub for
+the installation's current state and records that; a 404 removes the row, any other failure answers 500 and records
+nothing. Like reconcile, it reads the database clock before asking GitHub and leaves rows written after that moment. ([validated by a_delayed_unsuspend_event_keeps_the_suspension_github_reports_now](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L752),
+[validated by a_delayed_created_event_for_an_installation_github_no_longer_has_keeps_the_current_one](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L731),
+[validated by a_github_outage_while_checking_an_installation_event_answers_500_and_records_nothing](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L766),
+[validated by an_older_github_answer_arriving_after_a_newer_one_does_not_undo_it](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L856))
+`deleted` removes the row. ([validated by installation_deleted_removes_the_row](crates/utopia-server/src/api/github_webhook_routes_tests.rs#L393)) A push to
 the default branch wakes `github_repo` sources of that repository and host; `issues` and `issue_comment` wake
 `github_issues` sources; `pull_request` wakes those that read pull requests. Waking queues the source's normal sync.
 
@@ -52,6 +74,10 @@ the default branch wakes `github_repo` sources of that repository and host; `iss
 - Sources stop needing personal tokens, and their reach is the installation's, narrowed per read to one repository.
 - A push or a new comment reaches the base within a sync, not at the next scheduled read.
 - Which repositories an installation sees is decided on GitHub, not in Utopia; there is no repository picker.
+- Known limit: deduplication is best effort. Two copies of a delivery racing can both apply and queue one extra
+  sync, which is harmless.
+- Known limit: an installation deleted while reconcile or an installation event is reading GitHub can come back until
+  the next boot's reconcile; meanwhile only that owner's syncs fail.
 - Sign-in through GitHub and writing to GitHub are out of scope.
 
 ## Setting it up

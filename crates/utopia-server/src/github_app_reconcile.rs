@@ -38,17 +38,30 @@ async fn reconcile_host(
     host: &str,
     now: i64,
 ) -> anyhow::Result<()> {
+    let cutoff = Some(github_installations::database_now(pool).await?);
     let listed = configured.installations(now).await?;
     let listed_ids: Vec<i64> = listed.iter().map(|found| found.id).collect();
     for found in listed {
-        github_installations::upsert(pool, &found.into_installation(host), None).await?;
+        github_installations::upsert_unless_changed_since(
+            pool,
+            &found.into_installation(host),
+            None,
+            cutoff,
+        )
+        .await?;
     }
     for stale in github_installations::list(pool, host)
         .await?
         .into_iter()
         .filter(|row| !listed_ids.contains(&row.installation_id))
     {
-        github_installations::remove(pool, host, stale.installation_id).await?;
+        github_installations::remove_unless_changed_since(
+            pool,
+            host,
+            stale.installation_id,
+            cutoff,
+        )
+        .await?;
     }
     Ok(())
 }

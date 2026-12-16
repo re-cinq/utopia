@@ -104,22 +104,17 @@ async fn a_suspended_installation_is_found_marked_suspended_until_resumed() -> a
     let acme = installation(&host, 1, "acme");
     upsert(&pool, &acme, None).await?;
 
-    set_suspended(&pool, &host, 1, true).await?;
+    let suspension = Installation {
+        suspended: true,
+        ..acme.clone()
+    };
+    upsert(&pool, &suspension, None).await?;
     let suspended = for_owner(&pool, &host, "acme").await?;
-    set_suspended(&pool, &host, 1, false).await?;
+    upsert(&pool, &acme, None).await?;
     let resumed = for_owner(&pool, &host, "acme").await?;
 
     clear_host(&pool, &host).await?;
-    assert_eq!(
-        (suspended, resumed),
-        (
-            Some(Installation {
-                suspended: true,
-                ..acme.clone()
-            }),
-            Some(acme)
-        )
-    );
+    assert_eq!((suspended, resumed), (Some(suspension), Some(acme)));
     Ok(())
 }
 
@@ -138,5 +133,40 @@ async fn a_second_upsert_of_the_same_installation_keeps_one_row() -> anyhow::Res
 
     clear_host(&pool, &host).await?;
     assert_eq!(installations, vec![narrowed]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deliveries_older_than_seven_days_are_forgotten_and_newer_ones_kept() -> anyhow::Result<()>
+{
+    let Some(pool) = test_pool().await? else {
+        return Ok(());
+    };
+    let stale = format!("stale-{}", Uuid::now_v7().simple());
+    let recent = format!("recent-{}", Uuid::now_v7().simple());
+    for (delivery_id, age_days) in [(&stale, 8), (&recent, 6)] {
+        sqlx::query(
+            "INSERT INTO github_webhook_deliveries (delivery_id, received_at) \
+             VALUES ($1, now() - make_interval(days => $2))",
+        )
+        .bind(delivery_id)
+        .bind(age_days)
+        .execute(&pool)
+        .await?;
+    }
+
+    let forgotten = forget_deliveries_older_than(&pool, 7).await?;
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT delivery_id FROM github_webhook_deliveries WHERE delivery_id = ANY($1) ORDER BY delivery_id",
+    )
+    .bind(vec![stale.clone(), recent.clone()])
+    .fetch_all(&pool)
+    .await?;
+
+    sqlx::query("DELETE FROM github_webhook_deliveries WHERE delivery_id = $1")
+        .bind(&recent)
+        .execute(&pool)
+        .await?;
+    assert_eq!((forgotten, remaining), (1, vec![recent]));
     Ok(())
 }

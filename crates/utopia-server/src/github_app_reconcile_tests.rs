@@ -409,3 +409,59 @@ async fn a_failed_reconcile_says_what_github_answered() -> anyhow::Result<()> {
     );
     fx.cleanup().await
 }
+
+const LISTING_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+const WRITE_DURING_LISTING: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[tokio::test]
+async fn a_suspension_recorded_while_github_was_listing_is_not_undone() -> anyhow::Result<()> {
+    let Some(fx) = Fixture::new(&["suspended-meanwhile"]).await? else {
+        return Ok(());
+    };
+    let fx = fx.with_apps(&[0])?;
+    fx.stored(0, 101, "Acme", "all", None).await?;
+    fx.listing(
+        0,
+        page(vec![listed(101, "Acme", "all")]).set_delay(LISTING_DELAY),
+    )
+    .await;
+    let suspension = Installation {
+        suspended: true,
+        ..installation(&fx.hosts[0], 101, "Acme", "all")
+    };
+    let suspend_meanwhile = async {
+        tokio::time::sleep(WRITE_DURING_LISTING).await;
+        github_installations::upsert(&fx.pool, &suspension, None).await
+    };
+    let (_, suspended) = tokio::join!(fx.reconciled(), suspend_meanwhile);
+    suspended?;
+    assert_eq!(fx.rows(0).await?, vec![suspension]);
+    fx.cleanup().await
+}
+
+#[tokio::test]
+async fn an_installation_recorded_while_github_was_listing_is_kept() -> anyhow::Result<()> {
+    let Some(fx) = Fixture::new(&["recorded-meanwhile"]).await? else {
+        return Ok(());
+    };
+    let fx = fx.with_apps(&[0])?;
+    fx.listing(
+        0,
+        page(vec![listed(101, "Acme", "all")]).set_delay(LISTING_DELAY),
+    )
+    .await;
+    let record_meanwhile = async {
+        tokio::time::sleep(WRITE_DURING_LISTING).await;
+        fx.stored(0, 102, "Octo", "all", None).await
+    };
+    let (_, recorded) = tokio::join!(fx.reconciled(), record_meanwhile);
+    recorded?;
+    assert_eq!(
+        fx.rows(0).await?,
+        vec![
+            installation(&fx.hosts[0], 101, "Acme", "all"),
+            installation(&fx.hosts[0], 102, "Octo", "all"),
+        ]
+    );
+    fx.cleanup().await
+}

@@ -11,7 +11,7 @@ mod edge_sets_routes;
 mod events_routes;
 mod export_routes;
 mod github_app_routes;
-mod github_webhook_routes;
+pub(crate) mod github_webhook_routes;
 mod glossary_routes;
 mod google_drive_routes;
 mod graph_routes;

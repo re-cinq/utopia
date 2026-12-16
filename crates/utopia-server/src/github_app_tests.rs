@@ -2,7 +2,7 @@
 //! so a bad deployment fails at startup instead of at the first token mint.
 use super::{app_jwt, apps_from_file, parse_apps, parse_apps_through, ConfiguredApp, GithubApps};
 use serde_json::{json, Value};
-use wiremock::matchers::{body_json, method, path};
+use wiremock::matchers::{body_json, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TEST_KEY: &str = "
@@ -458,4 +458,153 @@ async fn an_expiry_that_is_not_rfc3339_is_refused() {
         mint_error(&server, "owner/name").await,
         "github answered with an unreadable expires_at \"tomorrow\""
     );
+}
+
+fn listed(id: i64) -> Value {
+    json!({
+        "id": id,
+        "account": {"login": format!("acme-{id}"), "type": "Organization"},
+        "repository_selection": "all",
+        "suspended_at": null,
+    })
+}
+
+async fn mount_first_page(server: &MockServer, links: &[String]) {
+    let mut answer = ResponseTemplate::new(200).set_body_json(json!([listed(101)]));
+    for link in links {
+        answer = answer.append_header("Link", link.as_str());
+    }
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .and(query_param_is_missing("page"))
+        .respond_with(answer)
+        .mount(server)
+        .await;
+}
+
+async fn mount_second_page(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([listed(102)])))
+        .mount(server)
+        .await;
+}
+
+async fn installation_ids(server: &MockServer) -> Vec<i64> {
+    minter(server)
+        .installations(NOW)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|installation| installation.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_next_page_on_another_origin_is_refused_and_never_sent_the_app_token() {
+    let github = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    mount_first_page(
+        &github,
+        &[format!(
+            "<{}/app/installations?per_page=100&page=2>; rel=\"next\"",
+            elsewhere.uri()
+        )],
+    )
+    .await;
+    mount_second_page(&elsewhere).await;
+
+    let outcome = minter(&github).installations(NOW).await;
+
+    assert_eq!(
+        (
+            outcome.is_err(),
+            elsewhere.received_requests().await.unwrap().len()
+        ),
+        (true, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_next_page_named_in_a_second_link_header_is_followed() {
+    let server = MockServer::start().await;
+    mount_first_page(
+        &server,
+        &[
+            format!(
+                "<{}/app/installations?per_page=100&page=1>; rel=\"first\"",
+                server.uri()
+            ),
+            format!(
+                "<{}/app/installations?per_page=100&page=2>; rel=\"next\"",
+                server.uri()
+            ),
+        ],
+    )
+    .await;
+    mount_second_page(&server).await;
+
+    assert_eq!(installation_ids(&server).await, vec![101, 102]);
+}
+
+#[tokio::test]
+async fn an_unquoted_next_relation_is_followed() {
+    let server = MockServer::start().await;
+    mount_first_page(
+        &server,
+        &[format!(
+            "<{}/app/installations?per_page=100&page=2>; rel=next",
+            server.uri()
+        )],
+    )
+    .await;
+    mount_second_page(&server).await;
+
+    assert_eq!(installation_ids(&server).await, vec![101, 102]);
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_app_api_is_not_followed_and_never_reaches_the_other_server() {
+    let github = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .append_header("Location", format!("{}/app/installations", elsewhere.uri())),
+        )
+        .mount(&github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([listed(101)])))
+        .mount(&elsewhere)
+        .await;
+
+    let outcome = minter(&github).installations(NOW).await;
+
+    assert_eq!(
+        (
+            outcome.is_err(),
+            elsewhere.received_requests().await.unwrap().len()
+        ),
+        (true, 0)
+    );
+}
+
+#[tokio::test]
+async fn a_next_relation_with_spaces_around_the_equals_sign_is_followed() {
+    let server = MockServer::start().await;
+    mount_first_page(
+        &server,
+        &[format!(
+            "<{}/app/installations?per_page=100&page=2>; rel = \"next\"",
+            server.uri()
+        )],
+    )
+    .await;
+    mount_second_page(&server).await;
+
+    assert_eq!(installation_ids(&server).await, vec![101, 102]);
 }

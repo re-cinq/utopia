@@ -256,6 +256,9 @@ async fn main() -> anyhow::Result<()> {
         pool.clone(),
         state.github_apps.clone(),
     ));
+    if state.github_apps.iter().next().is_some() {
+        api::github_webhook_routes::spawn_delivery_retention(pool.clone());
+    }
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 

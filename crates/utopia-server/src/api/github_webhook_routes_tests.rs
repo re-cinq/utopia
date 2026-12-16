@@ -1,12 +1,15 @@
 //! Deliveries are signed with a real HMAC over the exact bytes sent, and applied to a real database.
 use super::*;
-use crate::github_app::tests::{app, load, state_in};
+use crate::github_app::tests::{app, load_served_by, state_in};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::sync::Arc;
+use std::time::Duration;
 use utopia_store::github_installations::{self, Installation};
 use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const APP_SECRET: &str = "whsec";
 const INSTALLATION_ID: i64 = 4242;
@@ -23,14 +26,19 @@ fn signature(secret: &str, body: &[u8]) -> String {
     format!("sha256={digest}")
 }
 
+fn github_installation(id: i64, suspended: bool) -> Value {
+    json!({
+        "id": id,
+        "account": { "login": "acme", "type": "Organization" },
+        "repository_selection": "all",
+        "suspended_at": suspended.then_some("2026-12-01T00:00:00Z"),
+    })
+}
+
 fn installation_event(action: &str) -> Value {
     json!({
         "action": action,
-        "installation": {
-            "id": INSTALLATION_ID,
-            "account": { "login": "acme", "type": "Organization" },
-            "repository_selection": "all",
-        },
+        "installation": github_installation(INSTALLATION_ID, false),
     })
 }
 
@@ -39,6 +47,7 @@ struct Fixture {
     state: AppState,
     host: String,
     repo: String,
+    github: MockServer,
     _dir: tempfile::TempDir,
 }
 
@@ -54,25 +63,70 @@ impl Fixture {
         utopia_store::db::migrate(&pool).await?;
         let dir = tempfile::tempdir()?;
         let mut state = state_in(pool.clone(), &dir)?;
-        state.github_apps = Arc::new(load(vec![app(&host)])?);
+        let github = MockServer::start().await;
+        state.github_apps = Arc::new(load_served_by(vec![app(&host)], &github.uri())?);
         Ok(Some(Self {
             pool,
             state,
             host,
             repo: format!("acme/repo-{}", &run[20..]),
+            github,
             _dir: dir,
         }))
     }
 
-    async fn install(&self, suspended: bool) -> anyhow::Result<()> {
-        let installation = Installation {
+    async fn github_answers(&self, id: i64, status: u16, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("/app/installations/{id}")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .up_to_n_times(1)
+            .mount(&self.github)
+            .await;
+    }
+
+    async fn github_answers_slowly(&self, id: i64, delay: Duration) {
+        Mock::given(method("GET"))
+            .and(path(format!("/app/installations/{id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(github_installation(id, false))
+                    .set_delay(delay),
+            )
+            .mount(&self.github)
+            .await;
+    }
+
+    async fn is_remembered(&self, delivery: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM github_webhook_deliveries WHERE delivery_id = $1)",
+        )
+        .bind(delivery)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn github_has(&self, id: i64, suspended: bool) {
+        self.github_answers(id, 200, github_installation(id, suspended))
+            .await;
+    }
+
+    fn acme_installation(&self, id: i64, suspended: bool) -> Installation {
+        Installation {
             host: self.host.clone(),
-            installation_id: INSTALLATION_ID,
+            installation_id: id,
             account_login: "acme".into(),
             account_type: "Organization".into(),
             repository_selection: "all".into(),
             suspended,
-        };
+        }
+    }
+
+    async fn install(&self, suspended: bool) -> anyhow::Result<()> {
+        self.install_as(INSTALLATION_ID, suspended).await
+    }
+
+    async fn install_as(&self, id: i64, suspended: bool) -> anyhow::Result<()> {
+        let installation = self.acme_installation(id, suspended);
         Ok(github_installations::upsert(&self.pool, &installation, None).await?)
     }
 
@@ -111,12 +165,18 @@ impl Fixture {
 
     /// An `installation` delivery signed with the App's secret and a fresh delivery id
     async fn installation_event(&self, action: &str) -> StatusCode {
+        self.installation_delivery(action, INSTALLATION_ID, &Uuid::now_v7().to_string())
+            .await
+    }
+
+    async fn installation_delivery(&self, action: &str, id: i64, delivery: &str) -> StatusCode {
+        let body = json!({"action": action, "installation": github_installation(id, false)});
         self.post(
             &self.host,
             Some("installation"),
-            Some(&Uuid::now_v7().to_string()),
+            Some(delivery),
             APP_SECRET,
-            &installation_event(action),
+            &body,
         )
         .await
     }
@@ -279,6 +339,7 @@ async fn a_repeated_delivery_id_is_acknowledged_and_ignored() -> anyhow::Result<
         return Ok(());
     };
     fx.install(false).await?;
+    fx.github_has(INSTALLATION_ID, true).await;
     let delivery = Uuid::now_v7().to_string();
     let suspend = installation_event("suspend");
     let send = || {
@@ -293,7 +354,7 @@ async fn a_repeated_delivery_id_is_acknowledged_and_ignored() -> anyhow::Result<
 
     let first = send().await;
     let suspended_after_first = fx.stored().await?[0].suspended;
-    github_installations::set_suspended(&fx.pool, &fx.host, INSTALLATION_ID, false).await?;
+    fx.install(false).await?;
     let second = send().await;
     let suspended_after_second = fx.stored().await?[0].suspended;
 
@@ -350,8 +411,10 @@ async fn installation_suspend_marks_it_and_unsuspend_clears_it() -> anyhow::Resu
     };
     fx.install(false).await?;
 
+    fx.github_has(INSTALLATION_ID, true).await;
     fx.installation_event("suspend").await;
     let suspended = fx.stored().await?[0].suspended;
+    fx.github_has(INSTALLATION_ID, false).await;
     fx.installation_event("unsuspend").await;
     let resumed = fx.stored().await?[0].suspended;
 
@@ -365,6 +428,7 @@ async fn installation_created_records_it_without_an_installer() -> anyhow::Resul
     let Some(fx) = Fixture::new().await? else {
         return Ok(());
     };
+    fx.github_has(INSTALLATION_ID, false).await;
 
     let status = fx.installation_event("created").await;
 
@@ -379,14 +443,7 @@ async fn installation_created_records_it_without_an_installer() -> anyhow::Resul
         (status, stored, installers),
         (
             StatusCode::ACCEPTED,
-            vec![Installation {
-                host: fx.host.clone(),
-                installation_id: INSTALLATION_ID,
-                account_login: "acme".into(),
-                account_type: "Organization".into(),
-                repository_selection: "all".into(),
-                suspended: false,
-            }],
+            vec![fx.acme_installation(INSTALLATION_ID, false)],
             vec![None]
         )
     );
@@ -668,5 +725,178 @@ async fn a_push_without_a_default_branch_enqueues_nothing_and_is_acknowledged() 
     let jobs = fx.sync_jobs(&[source]).await?;
     fx.cleanup().await?;
     assert_eq!((status, jobs), (StatusCode::ACCEPTED, Vec::<Uuid>::new()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delayed_created_event_for_an_installation_github_no_longer_has_keeps_the_current_one(
+) -> anyhow::Result<()> {
+    let fx = fixture!();
+    fx.install_as(2, false).await?;
+    fx.github_answers(1, 404, json!({"message": "Not Found"}))
+        .await;
+
+    let status = fx
+        .installation_delivery("created", 1, &Uuid::now_v7().to_string())
+        .await;
+
+    let stored = fx.stored().await?;
+    fx.cleanup().await?;
+    assert_eq!(
+        (status, stored),
+        (StatusCode::ACCEPTED, vec![fx.acme_installation(2, false)])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delayed_unsuspend_event_keeps_the_suspension_github_reports_now() -> anyhow::Result<()> {
+    let fx = fixture!();
+    fx.install(true).await?;
+    fx.github_has(INSTALLATION_ID, true).await;
+
+    let status = fx.installation_event("unsuspend").await;
+
+    let suspended = fx.stored().await?[0].suspended;
+    fx.cleanup().await?;
+    assert_eq!((status, suspended), (StatusCode::ACCEPTED, true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_github_outage_while_checking_an_installation_event_answers_500_and_records_nothing(
+) -> anyhow::Result<()> {
+    let fx = fixture!();
+    let delivery = Uuid::now_v7().to_string();
+    fx.github_answers(INSTALLATION_ID, 500, json!({"message": "down"}))
+        .await;
+
+    let during_outage = fx
+        .installation_delivery("created", INSTALLATION_ID, &delivery)
+        .await;
+    let stored_during_outage = fx.stored().await?;
+    fx.github_has(INSTALLATION_ID, false).await;
+    let redelivered = fx
+        .installation_delivery("created", INSTALLATION_ID, &delivery)
+        .await;
+    let stored_after = fx.stored().await?.len();
+
+    fx.cleanup().await?;
+    assert_eq!(
+        (
+            during_outage,
+            stored_during_outage,
+            redelivered,
+            stored_after
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            vec![],
+            StatusCode::ACCEPTED,
+            1
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delivery_is_not_remembered_while_it_is_still_being_applied() -> anyhow::Result<()> {
+    let fx = fixture!();
+    fx.github_answers_slowly(INSTALLATION_ID, Duration::from_millis(300))
+        .await;
+    let delivery = Uuid::now_v7().to_string();
+
+    let (status, remembered_midway) = tokio::join!(
+        fx.installation_delivery("created", INSTALLATION_ID, &delivery),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fx.is_remembered(&delivery).await
+        }
+    );
+
+    let remembered_after = fx.is_remembered(&delivery).await?;
+    fx.cleanup().await?;
+    assert_eq!(
+        (status, remembered_midway?, remembered_after),
+        (StatusCode::ACCEPTED, false, true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redelivery_while_the_first_attempt_is_still_applying_is_applied_too(
+) -> anyhow::Result<()> {
+    let fx = fixture!();
+    fx.github_answers_slowly(INSTALLATION_ID, Duration::from_millis(300))
+        .await;
+    let delivery = Uuid::now_v7().to_string();
+
+    let (first, second) = tokio::join!(
+        fx.installation_delivery("created", INSTALLATION_ID, &delivery),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fx.installation_delivery("created", INSTALLATION_ID, &delivery)
+                .await
+        }
+    );
+
+    let stored = fx.stored().await?;
+    fx.cleanup().await?;
+    assert_eq!(
+        (first, second, stored),
+        (
+            StatusCode::ACCEPTED,
+            StatusCode::ACCEPTED,
+            vec![fx.acme_installation(INSTALLATION_ID, false)]
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_github_answer_arriving_after_a_newer_one_does_not_undo_it() -> anyhow::Result<()>
+{
+    let fx = fixture!();
+    fx.install(false).await?;
+    let installation_path = format!("/app/installations/{INSTALLATION_ID}");
+    Mock::given(method("GET"))
+        .and(path(installation_path.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(github_installation(INSTALLATION_ID, false))
+                .set_delay(Duration::from_millis(400)),
+        )
+        .up_to_n_times(1)
+        .mount(&fx.github)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(installation_path))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(github_installation(INSTALLATION_ID, true)),
+        )
+        .mount(&fx.github)
+        .await;
+
+    let (older_delivery, newer_delivery) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+
+    let (older, newer) = tokio::join!(
+        fx.installation_delivery("unsuspend", INSTALLATION_ID, &older_delivery),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fx.installation_delivery("suspend", INSTALLATION_ID, &newer_delivery)
+                .await
+        }
+    );
+
+    let stored = fx.stored().await?;
+    fx.cleanup().await?;
+    assert_eq!(
+        (older, newer, stored),
+        (
+            StatusCode::ACCEPTED,
+            StatusCode::ACCEPTED,
+            vec![fx.acme_installation(INSTALLATION_ID, true)]
+        )
+    );
     Ok(())
 }
