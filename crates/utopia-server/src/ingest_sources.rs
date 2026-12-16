@@ -86,10 +86,49 @@ fn reads_by_timestamp(kind: SourceKind) -> bool {
     )
 }
 
+/// Releases the in-process claim on a source when dropped, so cancellation or a panic cannot strand it.
+struct RunningSync<'a> {
+    running: &'a std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    source_id: Uuid,
+}
+
+impl<'a> RunningSync<'a> {
+    fn claim(state: &'a AppState, source_id: Uuid) -> Option<Self> {
+        let claimed = state.running_syncs.lock().unwrap().insert(source_id);
+        claimed.then_some(Self {
+            running: &state.running_syncs,
+            source_id,
+        })
+    }
+}
+
+impl Drop for RunningSync<'_> {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.source_id);
+    }
+}
+
+async fn queue_sync_again(state: &AppState, source_id: Uuid) -> anyhow::Result<SyncStats> {
+    tracing::info!(%source_id, "source already syncing, queueing this sync again in half a minute");
+    utopia_store::jobs::enqueue_unless_queued_after(
+        &state.pool,
+        "sync_source",
+        serde_json::json!({ "source_id": source_id }),
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    Ok(SyncStats::default())
+}
+
 /// One run per source at a time: webhook follow-ups and config-change re-queues can queue a sync while one is running,
 /// and an older run finishing last would overwrite newer content. A second one waits 30 s and tries again.
+/// The in-process claim survives a lost database session (restart, terminated backend) that would release the advisory lock
+/// while the run continues; the advisory lock covers another process.
 /// The connection closes on drop instead of returning to the pool, so cancellation or a panic ends the session and cannot strand the lock.
 pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<SyncStats> {
+    let Some(_claim) = RunningSync::claim(state, source_id) else {
+        return queue_sync_again(state, source_id).await;
+    };
     let mut guard = state.pool.acquire().await?;
     guard.close_on_drop();
     let locked: bool =
@@ -98,15 +137,7 @@ pub async fn sync_source(state: &AppState, source_id: Uuid) -> anyhow::Result<Sy
             .fetch_one(&mut *guard)
             .await?;
     if !locked {
-        tracing::info!(%source_id, "source already syncing, queueing this sync again in half a minute");
-        utopia_store::jobs::enqueue_unless_queued_after(
-            &state.pool,
-            "sync_source",
-            serde_json::json!({ "source_id": source_id }),
-            std::time::Duration::from_secs(30),
-        )
-        .await?;
-        return Ok(SyncStats::default());
+        return queue_sync_again(state, source_id).await;
     }
     let result = sync_source_locked(state, source_id).await;
     let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext('sync_source'), hashtext($1))")

@@ -53,6 +53,8 @@ pub struct AppState {
     /// Connection string of the table owner: only exists when the migration identity and the runtime identity are separate (`UTOPIA_MIGRATION_URL`).
     /// At runtime only building the vector index uses it, and it is closed as soon as it is done (`vector_index::build_as_owner`, #1120)
     pub owner_database_url: Option<String>,
+    /// Sources with a sync running in this process, see `ingest_sources::sync_source`
+    pub running_syncs: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
 }
 
 /// Slots a kind of read takes before it queries, and how long it waits for one.
@@ -136,6 +138,7 @@ impl AppState {
             events,
             live: Arc::new(crate::live::Registry::default()),
             owner_database_url: cfg.migration_url.clone(),
+            running_syncs: Arc::default(),
         }
     }
 

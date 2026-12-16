@@ -385,7 +385,63 @@ async fn a_sync_of_a_source_that_is_already_syncing_reads_nothing_and_is_queued_
 }
 
 #[tokio::test]
-async fn a_sync_interrupted_mid_run_releases_its_lock() -> anyhow::Result<()> {
+async fn a_sync_whose_lock_session_ended_still_keeps_a_second_run_out() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"items": []}))
+                .set_delay(std::time::Duration::from_millis(800)),
+        )
+        .mount(&server)
+        .await;
+    let fixture = Fixture::new(&url, "custom", json!({"endpoint": server.uri()})).await?;
+    let source_id = fixture.source.id;
+
+    let second_while_first_waits = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks
+              WHERE locktype = 'advisory' AND granted AND classid = hashtext('sync_source')::oid
+                AND objid = hashtext($1)::oid",
+        )
+        .bind(source_id.to_string())
+        .execute(&fixture.state.pool)
+        .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        anyhow::Ok(super::sync_source(&fixture.state, source_id).await)
+    };
+    let (first, second) = tokio::join!(
+        super::sync_source(&fixture.state, source_id),
+        second_while_first_waits
+    );
+    let queued_again: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM jobs
+          WHERE kind = 'sync_source' AND status = 'queued' AND payload->>'source_id' = $1
+            AND run_at > now() + interval '20 seconds'",
+    )
+    .bind(source_id.to_string())
+    .fetch_all(&fixture.state.pool)
+    .await?;
+    let reads = server.received_requests().await.unwrap_or_default().len();
+    sqlx::query("DELETE FROM jobs WHERE kind = 'sync_source' AND payload->>'source_id' = $1")
+        .bind(source_id.to_string())
+        .execute(&fixture.state.pool)
+        .await?;
+    fixture.cleanup("none").await?;
+
+    assert_eq!(
+        (first.is_ok(), second?.is_ok(), reads, queued_again),
+        (true, true, 1, vec![json!({"source_id": source_id})])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sync_interrupted_mid_run_releases_its_lock()-> anyhow::Result<()> {
     let Some(url) = utopia_store::test_db::url() else {
         return Ok(());
     };
