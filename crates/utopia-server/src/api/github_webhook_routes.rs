@@ -8,14 +8,38 @@ use serde::Deserialize;
 use utopia_core::AppResult;
 use utopia_store::github_installations;
 
-use crate::github_app::GithubInstallation;
+use crate::github_app::{AppCallError, ConfiguredApp};
 use crate::github_webhook::{signature_matches, wakes};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
 struct InstallationEvent {
     action: String,
-    installation: GithubInstallation,
+    installation: InstallationRef,
+}
+
+#[derive(Deserialize)]
+struct InstallationRef {
+    id: i64,
+}
+
+const DELIVERY_RETAIN_DAYS: i32 = 7;
+
+/// Forget delivery ids older than a week, once a day.
+pub fn spawn_delivery_retention(pool: sqlx::PgPool) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) =
+                github_installations::forget_deliveries_older_than(&pool, DELIVERY_RETAIN_DAYS)
+                    .await
+            {
+                tracing::warn!(%error, "GitHub webhook deliveries not pruned");
+            }
+        }
+    });
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -39,38 +63,38 @@ pub async fn receive(
     else {
         return StatusCode::BAD_REQUEST;
     };
-    match github_installations::first_delivery(&state.pool, delivery).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::OK,
+    match github_installations::delivery_seen(&state.pool, delivery).await {
+        Ok(false) => {}
+        Ok(true) => return StatusCode::OK,
         Err(error) => {
-            tracing::error!(%error, "GitHub webhook delivery could not be recorded");
+            tracing::error!(%error, "GitHub webhook delivery could not be looked up");
             return StatusCode::INTERNAL_SERVER_ERROR;
         }
     }
     let event = header_text(&headers, "x-github-event").unwrap_or_default();
-    match apply(&state, &app.host, event, &body).await {
-        Ok(()) => StatusCode::ACCEPTED,
-        Err(error) => {
-            tracing::error!(%error, delivery, "GitHub webhook delivery failed to apply");
-            release_delivery(&state, delivery).await;
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+    if let Err(error) = apply(&state, configured, event, &body).await {
+        tracing::error!(%error, delivery, "GitHub webhook delivery failed to apply");
+        return StatusCode::INTERNAL_SERVER_ERROR;
     }
-}
-
-async fn release_delivery(state: &AppState, delivery: &str) {
-    if let Err(error) = github_installations::forget_delivery(&state.pool, delivery).await {
-        tracing::error!(%error, delivery, "GitHub webhook delivery could not be released");
+    if let Err(error) = github_installations::remember_delivery(&state.pool, delivery).await {
+        tracing::error!(%error, delivery, "GitHub webhook delivery could not be remembered");
     }
+    StatusCode::ACCEPTED
 }
 
 fn parse_payload<T: DeserializeOwned>(body: &[u8]) -> AppResult<T> {
     Ok(serde_json::from_slice(body).map_err(anyhow::Error::from)?)
 }
 
-async fn apply(state: &AppState, host: &str, event: &str, body: &[u8]) -> AppResult<()> {
+async fn apply(
+    state: &AppState,
+    configured: &ConfiguredApp,
+    event: &str,
+    body: &[u8],
+) -> AppResult<()> {
+    let host = &configured.app.host;
     match event {
-        "installation" => apply_installation(state, host, parse_payload(body)?).await,
+        "installation" => apply_installation(state, configured, parse_payload(body)?).await,
         "push" | "issues" | "issue_comment" | "pull_request" => {
             wake_sources(state, host, event, parse_payload(body)?).await
         }
@@ -78,25 +102,51 @@ async fn apply(state: &AppState, host: &str, event: &str, body: &[u8]) -> AppRes
     }
 }
 
+const INSTALLATION_WRITE_ATTEMPTS: usize = 3;
+
 async fn apply_installation(
     state: &AppState,
-    host: &str,
+    configured: &ConfiguredApp,
     delivery: InstallationEvent,
 ) -> AppResult<()> {
-    let InstallationEvent {
-        action,
-        installation,
-    } = delivery;
-    let id = installation.id;
-    match action.as_str() {
-        "created" | "new_permissions_accepted" => {
-            github_installations::upsert(&state.pool, &installation.into_installation(host), None)
-                .await
+    let host = &configured.app.host;
+    let id = delivery.installation.id;
+    if delivery.action == "deleted" {
+        return github_installations::remove(&state.pool, host, id).await;
+    }
+    for _ in 0..INSTALLATION_WRITE_ATTEMPTS {
+        if record_installation_once(state, configured, id).await? {
+            return Ok(());
         }
-        "deleted" => github_installations::remove(&state.pool, host, id).await,
-        "suspend" => github_installations::set_suspended(&state.pool, host, id, true).await,
-        "unsuspend" => github_installations::set_suspended(&state.pool, host, id, false).await,
-        _ => Ok(()),
+    }
+    Err(anyhow::anyhow!("installation {id} keeps being changed by newer events").into())
+}
+
+/// Asks GitHub about the installation and writes the answer; false when a newer write was spared by the answer.
+async fn record_installation_once(
+    state: &AppState,
+    configured: &ConfiguredApp,
+    id: i64,
+) -> AppResult<bool> {
+    let host = &configured.app.host;
+    let cutoff = Some(github_installations::database_now(&state.pool).await?);
+    match configured
+        .installation(id, chrono::Utc::now().timestamp())
+        .await
+    {
+        Ok(found) => {
+            github_installations::upsert_unless_changed_since(
+                &state.pool,
+                &found.into_installation(host),
+                None,
+                cutoff,
+            )
+            .await
+        }
+        Err(AppCallError::NotFound) => {
+            github_installations::remove_unless_changed_since(&state.pool, host, id, cutoff).await
+        }
+        Err(error) => Err(anyhow::anyhow!(error).into()),
     }
 }
 
