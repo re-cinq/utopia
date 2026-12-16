@@ -698,8 +698,8 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
         .await?)
 }
 
-/// 一个库此刻还在跑或排着的任务（任务18：本体页的「后台在跑什么」提示）。
-/// 与 [`status_in_kb`] 同一套库内边界：payload 里的 kb_id 对不上库的算不进来。
+/// The jobs of a base running or queued right now (task 18: the ontology page's “what runs in the background” note).
+/// The same base boundary as [`status_in_kb`]: a job whose payload kb_id does not match the base is not counted.
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct ActiveJob {
     pub kind: String,

@@ -1,6 +1,6 @@
-/** 任务18：提案同名判断用的 label 轻归一化。只做"写法不同但语义一字不差"的收敛——
- *  去空白、全角括号转半角。刻意不做语义近似（"孔隙度" vs "孔度"），那是短语对齐
- *  向量归并的职责，这里只挡一字不差的重复。 */
+/** Task 18: the light label normalization used by the proposal same-name check. It only merges "spelled differently but word for word the same":
+ *  whitespace removed, full-width brackets made half-width. It deliberately does no semantic closeness ("porosity" vs "pore fraction"); that is the job of the phrase alignment's
+ *  vector merge, and this only stops duplicates that are the same word for word. */
 export function normalizeLabel(s: string): string {
   return s.replace(/\s+/g, "").replace(/（/g, "(").replace(/）/g, ")");
 }

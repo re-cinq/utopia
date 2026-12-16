@@ -623,9 +623,9 @@ export function AttributeDialog({
   const [single, setSingle] = useState(existing?.functional ?? true);
   const [description, setDescription] = useState(existing?.description ?? "");
   const [host, setHost] = useState(typeId ?? "");
-  // 编辑模式下的挂靠类：属性可以从一个类换到另一个（后端 updateRelationType
-  // 本就收 domains，前端一直没给这一格）。多选保持与关系弹窗一致的交互，
-  // 但属性至少留一个类——清空会撞上 attr_needs_class。
+  // The host classes in edit mode: an attribute can move from one class to another (the backend's updateRelationType
+  // always took domains, the frontend never offered this field). Multiple selection keeps the interaction of the relation dialog,
+  // but an attribute keeps at least one class: clearing it would hit attr_needs_class.
   const [domains, setDomains] = useState<string[]>(existing?.domains ?? []);
   const hostOpts = useMemo(() => parentOptions(allTypes, undefined), [allTypes]);
 
@@ -678,7 +678,7 @@ export function AttributeDialog({
       closeLabel={S.ui.close}
       saveLabel={S.ontology.save}
       cancelLabel={S.ontology.cancel}
-      // 编辑模式下属性至少留一个挂靠类（后端 attr_needs_class）；新建模式用 host 单选
+      // In edit mode an attribute keeps at least one host class (backend attr_needs_class); create mode uses the single host select
       canSave={
         !!label.trim() &&
         (existing ? domains.length > 0 : !!key.trim() && !!host)

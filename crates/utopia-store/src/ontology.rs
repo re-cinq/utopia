@@ -1302,8 +1302,8 @@ pub async fn update_relation_from_import(
     Ok(true)
 }
 
-/// 重导入时只写文件说了的 display（0077 决定 4）；没说的不在这一批里，所以不动。
-/// 不推 `updated_at`：引擎从不读 display。
+/// A re-import writes only the display the file stated (0077 decision 4); what it did not state is not in this batch, so it is left alone.
+/// Does not bump `updated_at`: the engine never reads display.
 pub async fn set_displays_from_import(
     pool: &PgPool,
     kb_id: Uuid,
@@ -1868,7 +1868,7 @@ pub struct BulkRelation {
     pub temporal: String,
     /// The `utopia:*` display hints the file declared (RC-008), `{}` for none
     pub display_hints: serde_json::Value,
-    /// 属性的显示方式（0077）：`{}` = 没有
+    /// How the property is shown (0077): `{}` = none
     pub display: serde_json::Value,
 }
 

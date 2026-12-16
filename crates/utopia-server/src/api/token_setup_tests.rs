@@ -639,10 +639,10 @@ async fn an_imported_property_keeps_the_temporal_it_declares() -> anyhow::Result
     result
 }
 
-/// 我们自己的导出能导进一个空库（#1592、#1593）。页面上建的类、关系、属性导出时铸成
-/// `urn:utopia:kb:{kb}:class:{key}` 这种 URN；导入从前只按 `#`、`/` 取局部名，整条 URN
-/// 截到 40 个字符，每个 key 都一样，第一条之后全成了「key 已被占用」。单值属性导出写
-/// `owl:FunctionalProperty`，导入从前一律建成非单值
+/// Our own export imports into an empty base (#1592, #1593). Classes, relations and attributes created on the page are exported as
+/// URNs like `urn:utopia:kb:{kb}:class:{key}`; the import used to take the local name only after `#` or `/`, so the whole URN
+/// was truncated to 40 characters, every key was the same, and everything after the first was “key taken”. A single-valued attribute is exported as
+/// `owl:FunctionalProperty`, and the import used to create every one as multi-valued
 #[tokio::test]
 async fn an_exported_ontology_imports_into_an_empty_base() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
@@ -651,7 +651,7 @@ async fn an_exported_ontology_imports_into_an_empty_base() -> anyhow::Result<()>
     let result = async {
         let kb = f.seeded_kb("round trip").await?;
         let token = f.token(f.admin, "write", None).await;
-        // 另一个库导出的样子：前缀是那个库的 URN
+        // What another base's export looks like: the prefix is that base's URN
         let ttl = "@prefix mes: <urn:utopia:kb:00000000-0000-0000-0000-000000000001:> .\n\
                    @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
                    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
@@ -702,7 +702,7 @@ async fn an_exported_ontology_imports_into_an_empty_base() -> anyhow::Result<()>
     result
 }
 
-/// 本体接口里某个键的关系类型；没有就是 `Null`
+/// The relation type of a key in the ontology API; `Null` if there is none
 fn relation_type(ontology: &Value, key: &str) -> Value {
     ontology["relation_types"]
         .as_array()
@@ -711,7 +711,7 @@ fn relation_type(ontology: &Value, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// 测试用本体：`ex:Run` 上带注解的 `ex:outcome`，和没注解的 `ex:note`
+/// Test ontology: the annotated `ex:outcome` on `ex:Run`, and the unannotated `ex:note`
 fn run_ontology(outcome_annotation: &str) -> String {
     format!(
         "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
@@ -725,8 +725,8 @@ fn run_ontology(outcome_annotation: &str) -> String {
     )
 }
 
-/// 导入读 `utopia:display`（0077）：属性写了怎么显示，导进来原样存下，
-/// 本体接口在每个关系类型上以 `display` 字段给出；没写的给 `{}`
+/// The import reads `utopia:display` (0077): how a property says it is shown is stored as imported,
+/// and the ontology API gives it as the `display` field on each relation type; `{}` when unset
 #[tokio::test]
 async fn an_imported_property_serves_the_display_it_declares() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
@@ -761,9 +761,9 @@ async fn an_imported_property_serves_the_display_it_declares() -> anyhow::Result
     result
 }
 
-/// 重导入跟 `temporal` 一个规矩（0077 决定 4）：文件给了 `display` 或 `tones` 的属性，
-/// 整个 display 以文件为准（旧 tones 不会比 status 活得久）；两样都没给的不动；
-/// `display "none"` 清空
+/// A re-import follows the rule of `temporal` (0077 decision 4): a property the file gives `display` or `tones`
+/// takes its whole display from the file (an old tones does not outlive its status); one given neither is left alone;
+/// `display "none"` clears it
 #[tokio::test]
 async fn a_re_imported_property_keeps_changes_or_clears_its_display_as_the_file_says(
 ) -> anyhow::Result<()> {
@@ -827,8 +827,8 @@ async fn a_re_imported_property_keeps_changes_or_clears_its_display_as_the_file_
     result
 }
 
-/// 导出把 display 写回 `temporal` 旁边（0077 决定 5）：导出再导入得到同样的值；
-/// 没有 display 的属性不写注解
+/// The export writes display back beside `temporal` (0077 decision 5): export then import gives the same value;
+/// a property with no display gets no annotation
 #[tokio::test]
 async fn an_exported_display_re_imports_to_the_same_value() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {

@@ -25,7 +25,7 @@ describe("the import preview says why an attribute does not land as the file say
     ]);
     expect(details.map((d) => d.key)).toEqual(["cost", "blob", "report"]);
     expect(details[0].reason).toContain("no domain");
-    // 用不上的值域要报出它本来的样子：人得看得见是哪一条声明坏了
+    // An unusable range is reported as it was written: a person has to see which declaration is broken
     expect(details[1].reason).toContain("xsd:base64Binary");
   });
 

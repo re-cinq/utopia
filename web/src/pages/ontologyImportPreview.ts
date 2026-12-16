@@ -1,20 +1,20 @@
 import type { PlannedItem } from "../api";
 import { S } from "../i18n";
 
-/** 一条属性的去向说明：键 + 为什么与文件说的不一样 */
+/** Where one attribute goes: the key + why it differs from what the file says */
 export interface AttributeDetail {
   key: string;
   reason: string;
 }
 
-/** 属性这一条**与文件说的不一样**的说明。
+/** The explanation of an attribute that **differs from what the file says**.
  *
- * 服务端已经把这个理由算好了（`AttrNote`），这里只把它摆出来。预览只给一个
- * 数字时（「跳过 3」），人不知道该改本体的哪里——域没写、域不在这个库里、值域
- * 用不了，三种要改的地方不一样
+ * The server has already worked out the reason (`AttrNote`); this only lays it out. When the preview gives only a
+ * number (“3 skipped”), a person does not know where to change the ontology: no domain, a domain not in this base, a range
+ * that cannot be used, three different places to change
  *
- * 照文件说的建（`datatype`）与「没写值域、按文本建」（`no_range`）都与文件说的
- * 相符，没有要提醒的地方 */
+ * Built as the file says (`datatype`) and “no range written, built as text” (`no_range`) both match what the file
+ * says, so there is nothing to point out */
 export function attributeDetails(items: PlannedItem[]): AttributeDetail[] {
   return items.flatMap((i) => {
     const outcome = i.attr?.outcome;
