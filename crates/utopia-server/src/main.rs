@@ -15,6 +15,7 @@ mod extraction;
 mod extraction_open;
 mod github_app;
 mod github_app_reconcile;
+mod github_installation_record;
 mod github_issues;
 mod github_repo;
 mod github_webhook;

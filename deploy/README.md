@@ -68,7 +68,7 @@ Utopia reads its Apps from one JSON file at boot, named by `UTOPIA_GITHUB_APPS_F
 - `host` is `github.com`, a `*.ghe.com` host, or a GitHub Enterprise Server host; the API address is derived from it the same way as for a source.
 - `app_id` and `private_key` sign the request for an installation token. The key is the PEM GitHub generates for the App, inline with `\n` line breaks.
 - `slug` makes the install link, `https://<host>/apps/<slug>/installations/new`.
-- `webhook_secret` checks `X-Hub-Signature-256` on every delivery. `webhook_secret_previous` is optional and is accepted too, for rotation: set the new secret on GitHub, move the old one here, and remove it once GitHub signs with the new one.
+- `webhook_secret` checks `X-Hub-Signature-256` on every delivery. `webhook_secret_previous` is optional and is accepted too, for rotation. The file is read only when the server starts, so rotate in this order: put the new secret in `webhook_secret` and the old one in `webhook_secret_previous`, and restart Utopia; then set the new secret on GitHub; then remove `webhook_secret_previous` and restart again.
 
 The server refuses to start, naming the host, when two entries share a host, a key is not an RSA PEM, or a webhook secret is empty.
 
@@ -82,7 +82,7 @@ On GitHub, for each host:
 - Webhook URL: `https://<hostname>/api/v1/webhooks/github/<host>`, with the `webhook_secret` above.
 - "Any account" lets other organisations install it; "Only on this account" keeps it to the owner.
 
-Then a system admin opens Administration → Deployment → GitHub App and follows "Install on GitHub". GitHub sends them back to the callback, Utopia checks the installation with GitHub and lists the account. The list is also refreshed from GitHub at every boot and kept current by `installation` webhooks. A source finds its installation by its repository's owner on the same host. A token stored on a source wins over the App; to move an existing source over, tick "Stop using a stored token and read through the GitHub App" in its settings.
+Then a system admin opens Administration → Deployment → GitHub App and follows "Install on GitHub". GitHub sends them back to the callback, Utopia checks the installation with GitHub and lists the account. The list is also refreshed from GitHub at every boot and kept current by `installation` webhooks. A source finds its installation by its repository's owner on the same host. A sync reads with one installation token, handed out with at least 45 minutes left, so a single sync running longer than about 45 minutes may fail; an issue source whose import window keeps taking longer than that can keep failing until it is read with a personal token (a stored token wins over the App). A token stored on a source wins over the App; to move an existing source over, tick "Stop using a stored token and read through the GitHub App" in its settings.
 
 ## Backups and restore
 

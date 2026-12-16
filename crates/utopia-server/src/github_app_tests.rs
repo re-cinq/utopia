@@ -89,6 +89,27 @@ fn boot_error(file_content: &str) -> (String, String) {
 }
 
 #[test]
+fn a_malformed_apps_file_never_repeats_its_contents_in_the_error() {
+    let valid_config = Value::Array(vec![with(
+        app("github.com"),
+        "webhook_secret",
+        json!("s3cret-webhook"),
+    )])
+    .to_string();
+    let double_encoded = serde_json::to_string(&valid_config).unwrap();
+
+    let error = format!("{:#}", parse_apps(&double_encoded).unwrap_err());
+
+    assert_eq!(
+        (
+            error.contains("s3cret-webhook"),
+            error.contains("PRIVATE KEY")
+        ),
+        (false, false)
+    );
+}
+
+#[test]
 fn a_named_apps_file_that_does_not_exist_stops_boot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
@@ -212,7 +233,7 @@ fn debug_output_redacts_webhook_secrets() {
 
 const NOW: i64 = 1_700_000_000;
 const EXPIRES_IN_AN_HOUR: &str = "2023-11-14T23:13:20Z";
-const EXPIRES_IN_FIVE_MINUTES: &str = "2023-11-14T22:17:20Z";
+const EXPIRES_IN_FORTY_MINUTES: &str = "2023-11-14T22:53:20Z";
 
 pub(crate) fn github_com() -> GithubApps {
     load(vec![app("github.com")]).unwrap()
@@ -349,14 +370,25 @@ async fn a_token_with_an_hour_left_is_reused() {
 }
 
 #[tokio::test]
-async fn a_token_close_to_expiry_is_not_reused() {
+async fn a_cached_token_with_less_than_forty_five_minutes_left_is_not_handed_out() {
     let server = MockServer::start().await;
-    mount_answer(&server, 201, grant("ghs_test", EXPIRES_IN_FIVE_MINUTES), 2).await;
+    for (token, expires_at) in [
+        ("ghs_first", EXPIRES_IN_FORTY_MINUTES),
+        ("ghs_second", EXPIRES_IN_AN_HOUR),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/app/installations/42/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(grant(token, expires_at)))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
 
     let tokens = mint_twice(&server).await;
 
     server.verify().await;
-    assert_eq!(tokens, ("ghs_test".to_string(), "ghs_test".to_string()));
+    assert_eq!(tokens, ("ghs_first".to_string(), "ghs_second".to_string()));
 }
 
 #[tokio::test]

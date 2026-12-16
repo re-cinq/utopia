@@ -6,6 +6,7 @@ use crate::github_app::tests::{app, decode_app_jwt, load_served_by, state_in};
 use axum::extract::{Path, Query, State};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 use utopia_core::models::User;
 use utopia_core::AppError;
 use utopia_store::github_installations::{self, Installation};
@@ -286,6 +287,36 @@ async fn an_installation_github_says_is_suspended_is_recorded_suspended() -> any
     fx.github_answers(200, acme("all", json!("2026-12-01T10:00:00Z")))
         .await;
     fx.install_as_admin().await;
+    assert_eq!(fx.stored().await?, vec![recorded(host, "all", true)]);
+    fx.cleanup().await
+}
+
+#[tokio::test]
+async fn a_suspension_recorded_while_the_callback_asks_github_is_not_undone() -> anyhow::Result<()>
+{
+    let Some(fx) = Fixture::new("suspended-in-flight").await? else {
+        return Ok(());
+    };
+    let host = fx.host.as_str();
+    Mock::given(method("GET"))
+        .and(path("/app/installations/4242"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(acme("all", Value::Null))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .up_to_n_times(1)
+        .mount(&fx.github)
+        .await;
+    fx.github_answers(200, acme("all", json!("2026-12-01T10:00:00Z")))
+        .await;
+    let suspension = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        github_installations::upsert(&fx.pool, &recorded(host, "all", true), None).await
+    };
+    let (callback, suspended) = tokio::join!(fx.finish_as_admin(), suspension);
+    callback.map_err(|(code, _)| code).ok();
+    suspended?;
     assert_eq!(fx.stored().await?, vec![recorded(host, "all", true)]);
     fx.cleanup().await
 }

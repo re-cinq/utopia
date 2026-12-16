@@ -77,7 +77,17 @@ pub(crate) fn parse_apps_through(
     api_of: impl Fn(&str) -> anyhow::Result<GithubApi>,
 ) -> anyhow::Result<GithubApps> {
     let mut apps = BTreeMap::new();
-    for config in serde_json::from_str::<Vec<AppConfig>>(json)? {
+    let configs = serde_json::from_str::<Vec<AppConfig>>(json).map_err(|err| {
+        if err.classify() != serde_json::error::Category::Data {
+            return anyhow::anyhow!(err);
+        }
+        anyhow::anyhow!(
+            "the apps file is not a list of Apps (data error at line {}, column {})",
+            err.line(),
+            err.column()
+        )
+    })?;
+    for config in configs {
         let api = api_of(&config.host)?;
         let host = api.host().to_string();
         anyhow::ensure!(
@@ -190,7 +200,8 @@ impl From<anyhow::Error> for AppCallError {
     }
 }
 
-const REUSE_MARGIN_SECONDS: i64 = 300;
+/// A sync reads with one token for its whole run, so a cached token is handed out only while 45 of its 60 minutes remain.
+const MIN_REMAINING_LIFETIME_SECONDS: i64 = 45 * 60;
 
 #[derive(Clone)]
 struct Grant {
@@ -206,7 +217,7 @@ struct GrantResponse {
 
 impl Grant {
     fn is_fresh(&self, now: i64) -> bool {
-        self.expires_at - now > REUSE_MARGIN_SECONDS
+        self.expires_at - now > MIN_REMAINING_LIFETIME_SECONDS
     }
 }
 

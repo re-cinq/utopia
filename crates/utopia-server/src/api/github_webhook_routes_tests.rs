@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::sync::Arc;
 use std::time::Duration;
+use tower::ServiceExt;
 use utopia_store::github_installations::{self, Installation};
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -255,6 +256,56 @@ impl Fixture {
             json!({"ref": "refs/heads/main"}),
         )
         .await
+    }
+
+    async fn post_through_router(&self, event: &str, body: Vec<u8>) -> anyhow::Result<StatusCode> {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/webhooks/github/{}", self.host))
+            .header("x-hub-signature-256", signature(APP_SECRET, &body))
+            .header("x-github-event", event)
+            .header("x-github-delivery", Uuid::now_v7().to_string())
+            .body(axum::body::Body::from(body))?;
+        let response = crate::api::router(self.state.clone(), &Default::default())
+            .oneshot(request)
+            .await?;
+        Ok(response.status())
+    }
+
+    async fn sync_status(&self, source: Uuid) -> anyhow::Result<String> {
+        Ok(
+            sqlx::query_scalar("SELECT last_sync_status FROM sources WHERE id = $1")
+                .bind(source)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn installation_answer_for(
+        &self,
+        event: &str,
+        login: &str,
+        selection: &str,
+    ) -> anyhow::Result<(StatusCode, Vec<Installation>)> {
+        let current = json!({
+            "id": INSTALLATION_ID,
+            "account": { "login": login, "type": "Organization" },
+            "repository_selection": selection,
+            "suspended_at": null,
+        });
+        self.github_answers(INSTALLATION_ID, 200, current.clone())
+            .await;
+        let body = json!({"action": "changed", "installation": current});
+        let status = self
+            .post(
+                &self.host,
+                Some(event),
+                Some(&Uuid::now_v7().to_string()),
+                APP_SECRET,
+                &body,
+            )
+            .await;
+        Ok((status, self.stored().await?))
     }
 
     async fn cleanup(&self) -> anyhow::Result<()> {
@@ -946,5 +997,98 @@ async fn a_newer_github_answer_skipped_by_an_older_write_is_asked_again_and_reco
             vec![fx.acme_installation(INSTALLATION_ID, false)]
         )
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_push_while_the_source_is_syncing_queues_one_follow_up_sync() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+    utopia_store::sources::mark_running(&fx.pool, source).await?;
+
+    let status = fx.push_to_main(&fx.repo).await;
+
+    let outcome = (
+        status,
+        fx.sync_status(source).await?,
+        fx.sync_jobs(&[source]).await?,
+    );
+    fx.cleanup().await?;
+    assert_eq!(
+        outcome,
+        (StatusCode::ACCEPTED, "queued".to_string(), vec![source])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_push_while_a_follow_up_is_queued_adds_no_job() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let source = fx.reads_repo("github_repo").await?;
+    utopia_store::sources::mark_running(&fx.pool, source).await?;
+
+    fx.push_to_main(&fx.repo).await;
+    fx.push_to_main(&fx.repo).await;
+
+    let jobs = fx.sync_jobs(&[source]).await?;
+    fx.cleanup().await?;
+    assert_eq!(jobs, vec![source]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_installation_target_event_refreshes_the_installation_from_github() -> anyhow::Result<()>
+{
+    let fx = fixture!();
+    fx.install(false).await?;
+
+    let (status, stored) = fx
+        .installation_answer_for("installation_target", "acme-renamed", "all")
+        .await?;
+
+    fx.cleanup().await?;
+    let renamed = Installation {
+        account_login: "acme-renamed".into(),
+        ..fx.acme_installation(INSTALLATION_ID, false)
+    };
+    assert_eq!((status, stored), (StatusCode::ACCEPTED, vec![renamed]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_installation_repositories_event_refreshes_the_repository_selection(
+) -> anyhow::Result<()> {
+    let fx = fixture!();
+    fx.install(false).await?;
+
+    let (status, stored) = fx
+        .installation_answer_for("installation_repositories", "acme", "selected")
+        .await?;
+
+    fx.cleanup().await?;
+    let narrowed = Installation {
+        repository_selection: "selected".into(),
+        ..fx.acme_installation(INSTALLATION_ID, false)
+    };
+    assert_eq!((status, stored), (StatusCode::ACCEPTED, vec![narrowed]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_push_larger_than_two_mebibytes_is_accepted() -> anyhow::Result<()> {
+    let fx = fixture!();
+    let padding = "x".repeat(3 * 1024 * 1024);
+    let body = json!({
+        "ref": "refs/heads/main",
+        "repository": {"full_name": fx.repo, "default_branch": "main"},
+        "padding": padding,
+    });
+
+    let status = fx
+        .post_through_router("push", serde_json::to_vec(&body)?)
+        .await?;
+
+    fx.cleanup().await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
     Ok(())
 }

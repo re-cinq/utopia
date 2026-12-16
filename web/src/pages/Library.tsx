@@ -2186,6 +2186,7 @@ function SourceEditModal({
                   : kind === "gitlab_repo" ? S.library.gitlabTokenField : S.library.tokenField,
                 <Input className="w-full font-mono"
                   type="password"
+                  disabled={clearToken}
                   placeholder={kind.startsWith("gitlab_") ? "Bearer glpat-…" : "Bearer ghp_…"}
                   value={authHeader}
                   onChange={(e) => setAuthHeader(e.target.value)}
@@ -2246,7 +2247,6 @@ function SourceEditModal({
                 S.library.authHeaderEditField,
                 <Input className="w-full font-mono"
                   type="password"
-                  disabled={clearToken}
                   placeholder={S.library.authKeepHint}
                   value={authHeader}
                   onChange={(e) => setAuthHeader(e.target.value)}
