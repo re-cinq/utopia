@@ -75,6 +75,8 @@ services:
       UTOPIA_DB_MAX_CONNECTIONS: ${UTOPIA_DB_MAX_CONNECTIONS:-32}
       # A connection idle inside a transaction this many seconds is ended and its locks freed (RC-060). Unset: 30 minutes
       UTOPIA_DB_IDLE_IN_TRANSACTION_SECS:
+      # A connection of the interactive read pool idle outside a transaction this many seconds is ended (RC-076). Unset: 30 minutes
+      UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS:
       # 不设：被取代的分块一直留着向量。只写键名，理由同上面三条。
       UTOPIA_SUPERSEDED_VECTOR_DAYS:
       # Unset: the chat / embedding model's API key goes as Authorization: Bearer. Set (x-api-key, Ocp-Apim-Subscription-Key) for a gateway that refuses Bearer.

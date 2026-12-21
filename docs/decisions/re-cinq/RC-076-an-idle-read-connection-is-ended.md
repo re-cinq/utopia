@@ -1,0 +1,56 @@
+# RC-076 · An idle read connection is ended
+
+> re:cinq fork only. Status: proposed. Upstream: not yet proposed.
+
+## Context
+
+From 19 Dec 2026 15:18 UTC to a restart on 21 Dec 2026 every interactive read on the internal cluster failed after
+10 seconds with "pool timed out while waiting for an open connection", while the job queue ran as usual and the pool
+gauge showed the main pool with room. All 16 connections of the interactive pool (a quarter of the main pool)
+were handed out and never came back: Postgres showed each one open and idle for two to four days, 15 with `ROLLBACK`
+as its last statement and one with a read that the statement timeout had ended. They went one by one, the first four
+hours after the pod started.
+
+The cause is in the database driver. Utopia talks to Postgres over TLS with sqlx 0.8.6 and rustls. When a caller gives
+up while a read waits for the server's answer, the connection goes back to the pool through a ping, and over TLS that
+ping's flush waits for the server to send something, while the server waits for the driver. The ping has no time limit,
+and the pool only looks after connections that are in its idle queue. A small program with Utopia's exact versions
+shows it: after 80 reads dropped mid-wait one of four connections is left, without TLS all four, with sqlx 0.9.1 all
+four. Upstream changed the two places in 0.9.1 (`net/tls/util.rs`, `net/tls/tls_rustls.rs`).
+
+Only the interactive pool is hit: its callers are requests that a client can abandon, and it is where the statement
+timeout lives. Jobs on the main pool are not dropped mid-read, and no connection of the main pool was lost in four days.
+Earlier restarts hid it: from 10 to 15 Dec 2026 Utopia was restarted one to four times a day, and each start opens a
+fresh pool.
+
+## Decision
+
+**Postgres ends a connection of the interactive pool that sits idle outside a transaction for 30 minutes.**
+`db::connect_interactive` runs `SET idle_session_timeout` when a connection opens. Ending the session breaks the wait
+described above: the driver's flush fails, the connection is closed, and the pool has its place back.
+([validated by an_interactive_connection_left_idle_past_the_timeout_is_ended_and_its_place_is_free](../../../crates/utopia-store/src/db_idle_session_tests.rs#L48))
+
+`UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS` sets another limit in seconds; `0` turns it off. A value above what Postgres
+takes for the setting is cut to its limit, so the pool still starts.
+([validated by the_timeout_is_thirty_minutes_unless_the_environment_names_another](../../../crates/utopia-store/src/db_idle_session_tests.rs#L12))
+
+Thirty minutes is longer than any connection that works stays idle: the pool closes one after 10 minutes unused or
+30 minutes of life, and a read holds its connection for at most the statement timeout.
+
+**The main pool does not set it.** A connection of the main pool may hold a session-level advisory lock while it is
+idle outside a transaction (RC-060: category-word alignment holds one for its whole run), and ending that connection
+would free the lock under a running job.
+([validated by the_main_pool_keeps_the_servers_idle_session_setting](../../../crates/utopia-store/src/db_idle_session_tests.rs#L87))
+
+## Consequences
+
+- This is a brake, not the fix. A read dropped mid-wait still costs the pool a connection, for up to 30 minutes instead
+  of for ever. With the rate seen (16 in 49 hours, at worst four within 16 minutes) a pool of 16 keeps most of its
+  places; a pool of 2, the smallest, can still be empty for up to half an hour.
+- The fix is in the driver: sqlx 0.9.1, or its two changes on top of 0.8.6. Moving to 0.9.1 changes every place that
+  builds SQL at run time (367 call sites in 95 files on 21 Dec 2026). Which way to take is open.
+- Upstream has the same driver versions and the same pool, so it has the same fault.
+- The pool gauge (`utopia_db_pool_connections`) counts only the main pool. An empty interactive pool shows only as
+  failed reads in the log.
+- The test here shows that Postgres ends the idle connection and that the pool's places work afterwards. It does not
+  show the stuck return itself: that needs TLS between the test and its database, which CI does not have.

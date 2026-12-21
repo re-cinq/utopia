@@ -67,9 +67,14 @@ pub fn idle_in_transaction_sql(env: Option<&str>) -> String {
 /// The timeout in milliseconds, at most Postgres's own limit for the setting (`i32::MAX`): a larger value would make
 /// every new connection's `SET` fail, and the pool would not start.
 pub fn idle_in_transaction_millis(env: Option<&str>) -> u64 {
+    timeout_millis(env, IDLE_IN_TRANSACTION_TIMEOUT)
+}
+
+/// Seconds from the environment as milliseconds, else `default`; never above `i32::MAX`.
+fn timeout_millis(env: Option<&str>, default: Duration) -> u64 {
     env.and_then(|v| v.trim().parse::<u64>().ok())
         .map(|secs| secs.saturating_mul(1000))
-        .unwrap_or(IDLE_IN_TRANSACTION_TIMEOUT.as_millis() as u64)
+        .unwrap_or(default.as_millis() as u64)
         .min(i32::MAX as u64)
 }
 
@@ -79,6 +84,37 @@ fn idle_in_transaction_env() -> Option<String> {
 
 fn idle_in_transaction_from_env() -> String {
     idle_in_transaction_sql(idle_in_transaction_env().as_deref())
+}
+
+/// How long a connection of the interactive pool may sit idle outside a transaction before Postgres ends it (RC-076).
+///
+/// A read whose caller gives up while it waits for the answer can leave its connection handed out for ever: over TLS
+/// the driver's return to the pool then waits on the server, which waits on the driver. Nothing in the pool ends that,
+/// so each such read costs the pool one connection until none is left. Postgres ending the session breaks the wait,
+/// and the pool has the connection's place back.
+///
+/// The pool itself closes a connection after 10 minutes unused or 30 minutes of life, so no connection that works is
+/// idle this long. Only the interactive pool sets it: a connection of the main pool may hold a session-level advisory
+/// lock while it is idle (RC-060), and ending that one would free the lock under a running job.
+pub const INTERACTIVE_IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The `SET` each connection of the interactive pool runs when it opens, with the timeout
+/// `UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS` names (seconds; `0` turns the timeout off), else
+/// [`INTERACTIVE_IDLE_SESSION_TIMEOUT`].
+pub fn interactive_idle_session_sql(env: Option<&str>) -> String {
+    format!(
+        "SET idle_session_timeout = {}",
+        interactive_idle_session_millis(env)
+    )
+}
+
+/// The timeout in milliseconds, at most Postgres's own limit for the setting (`i32::MAX`).
+pub fn interactive_idle_session_millis(env: Option<&str>) -> u64 {
+    timeout_millis(env, INTERACTIVE_IDLE_SESSION_TIMEOUT)
+}
+
+fn interactive_idle_session_env() -> Option<String> {
+    std::env::var("UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS").ok()
 }
 
 /// A quarter of the main pool, never fewer than 2.
@@ -92,6 +128,9 @@ pub fn interactive_pool_size(main_max_connections: u32) -> u32 {
 /// JIT is off on this pool (RC-034). Its reads touch few rows, but on a large base the planner's
 /// cost estimate passes the JIT thresholds, and compiling the plan then takes seconds where running
 /// it takes milliseconds. The ordinary pool keeps the server's setting for long background scans.
+///
+/// Postgres also ends a connection of this pool that sits idle outside a transaction for
+/// [`INTERACTIVE_IDLE_SESSION_TIMEOUT`] (RC-076).
 pub async fn connect_interactive(
     database_url: &str,
     max_connections: u32,
@@ -99,13 +138,18 @@ pub async fn connect_interactive(
 ) -> anyhow::Result<PgPool> {
     let set_timeout = format!("SET statement_timeout = {}", statement_timeout.as_millis());
     let set_idle = idle_in_transaction_from_env();
+    let set_idle_session = interactive_idle_session_sql(interactive_idle_session_env().as_deref());
     let pool = pool_options(max_connections)
         .after_connect(move |connection, _meta| {
             let set_timeout = set_timeout.clone();
             let set_idle = set_idle.clone();
+            let set_idle_session = set_idle_session.clone();
             Box::pin(async move {
                 sqlx::query(&set_timeout).execute(&mut *connection).await?;
                 sqlx::query(&set_idle).execute(&mut *connection).await?;
+                sqlx::query(&set_idle_session)
+                    .execute(&mut *connection)
+                    .await?;
                 sqlx::query("SET jit = off")
                     .execute(&mut *connection)
                     .await?;
@@ -150,3 +194,7 @@ mod interactive_tests;
 #[cfg(test)]
 #[path = "db_idle_tests.rs"]
 mod idle_tests;
+
+#[cfg(test)]
+#[path = "db_idle_session_tests.rs"]
+mod idle_session_tests;

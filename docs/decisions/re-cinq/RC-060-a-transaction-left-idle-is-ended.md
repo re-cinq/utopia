@@ -28,7 +28,8 @@ for the setting is cut to its limit, so the pool still starts.
 A transaction that works is not idle: its statements run one after the other, and a long statement counts as active.
 Thirty minutes is far above any pause between two statements of one transaction in Utopia. A session-level advisory
 lock held on a connection that is idle outside a transaction (category-word alignment holds one for its whole run) is
-not affected, and `idle_session_timeout` stays off for that reason.
+not affected, and `idle_session_timeout` stays off on the main pool for that reason (RC-076 sets it on the interactive
+pool, which holds no such lock).
 
 **Two alerts report what the timeout cannot end.** With `alerts.enabled`, the chart turns on CloudNativePG's pod monitor,
 lets Prometheus reach the exporter port 9187, and adds:
