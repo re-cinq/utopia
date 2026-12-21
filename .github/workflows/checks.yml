@@ -83,6 +83,17 @@ jobs:
         run: cargo run -p utopia-store --example migrate
         env:
           UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
+      # RC-076: the test of a pool that lost connections needs TLS between the test and its database, as a deployment
+      # has it. The image carries a self-signed certificate; a reload is enough for Postgres to take TLS as well
+      - name: The test database also takes TLS connections
+        env:
+          PGPASSWORD: utopia
+        run: |
+          psql -h localhost -U utopia -d utopia -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'" \
+            -c "ALTER SYSTEM SET ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'" \
+            -c "ALTER SYSTEM SET ssl = on" \
+            -c "SELECT pg_reload_conf()"
       - name: Test
         # Below the job's 40 minutes, so that a hang ends this step and the next one still runs
         timeout-minutes: 30
@@ -100,6 +111,7 @@ jobs:
           UTOPIA_TEST_REQUIRE_PDFTOTEXT: "1"
           UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
           UTOPIA_TEST_REQUIRE_DB: "1"
+          UTOPIA_TEST_REQUIRE_TLS_DB: "1"
           PGPASSWORD: utopia
       # A test that hangs leaves nothing in the log but its name. This prints what the database was doing once the
       # tests did not pass: statements still running, who waits for whom, the sizes the planner believes

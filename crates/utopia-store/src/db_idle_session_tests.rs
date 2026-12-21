@@ -1,8 +1,9 @@
 //! RC-076: a connection of the interactive pool that sits idle outside a transaction is ended, so a connection the
 //! pool never got back does not cost it a place for ever. The main pool does not set the limit.
 use super::{
-    connect, connect_interactive, interactive_idle_session_env, interactive_idle_session_millis,
-    interactive_idle_session_sql, INTERACTIVE_IDLE_SESSION_TIMEOUT,
+    connect, connect_interactive, connect_interactive_with, interactive_idle_session_env,
+    interactive_idle_session_millis, interactive_idle_session_sql,
+    INTERACTIVE_IDLE_SESSION_TIMEOUT,
 };
 use std::time::Duration;
 
@@ -94,5 +95,79 @@ async fn the_main_pool_keeps_the_servers_idle_session_setting() -> anyhow::Resul
     let server: String = sqlx::query_scalar(SETTING).fetch_one(&mut plain).await?;
     let pooled: String = sqlx::query_scalar(SETTING).fetch_one(&pool).await?;
     assert_eq!(pooled, server);
+    Ok(())
+}
+
+/// The database address with TLS required, where the server takes TLS. `None` = skip this run.
+///
+/// Panics when `UTOPIA_TEST_REQUIRE_TLS_DB` is set and the server takes none: on CI a skipped test must not show green.
+async fn tls_url() -> anyhow::Result<Option<String>> {
+    let Some(url) = crate::test_db::url() else {
+        return Ok(None);
+    };
+    let mut plain = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await?;
+    let ssl: String = sqlx::query_scalar("SHOW ssl").fetch_one(&mut plain).await?;
+    if ssl != "on" {
+        if std::env::var_os("UTOPIA_TEST_REQUIRE_TLS_DB").is_some() {
+            panic!("UTOPIA_TEST_REQUIRE_TLS_DB is set but the test database takes no TLS (SHOW ssl = {ssl})");
+        }
+        eprintln!("skipped: the test database takes no TLS (SHOW ssl = {ssl})");
+        return Ok(None);
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    Ok(Some(format!("{url}{separator}sslmode=require")))
+}
+
+/// The fault itself (RC-076), over TLS as in a deployment: reads whose caller gives up while they wait for the answer,
+/// and which the statement timeout then ends on the server. With sqlx 0.8.6 some of them leave their connection handed
+/// out for ever. The pool's idle-session limit, here 2 seconds, makes Postgres end those sessions, and the pool then
+/// hands out every place again. Without the limit the places never come back and this test fails on the pool's own
+/// wait for a connection.
+#[tokio::test]
+async fn a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back(
+) -> anyhow::Result<()> {
+    let Some(url) = tls_url().await? else {
+        return Ok(());
+    };
+    const PLACES: u32 = 4;
+    let pool = connect_interactive_with(
+        &url,
+        PLACES,
+        Duration::from_secs(2),
+        "SET idle_session_timeout = 2000".to_string(),
+    )
+    .await?;
+
+    // 80 reads that would take 30 seconds each, eight at a time, each given up after 0 to 1.5 seconds
+    for round in 0..10u64 {
+        let mut reads = Vec::new();
+        for slot in 0..8u64 {
+            let pool = pool.clone();
+            let give_up = Duration::from_millis(((round * 8 + slot) * 7919 + 13) % 1500);
+            reads.push(tokio::spawn(async move {
+                let read = sqlx::query("SELECT pg_sleep(30)").execute(&pool);
+                let _ = tokio::time::timeout(give_up, read).await;
+            }));
+        }
+        for read in reads {
+            read.await?;
+        }
+    }
+
+    // The last reads end on the statement timeout after 2 seconds, and Postgres ends a stuck session 2 seconds later
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    // Every place at the same time. Without the limit a lost place never comes back, and the pool's own wait of
+    // 10 seconds ends this with an error. Taken and used at once: a connection held idle here would be ended too
+    let mut taken = Vec::new();
+    for _ in 0..PLACES {
+        taken.push(pool.acquire().await?);
+    }
+    for connection in taken.iter_mut() {
+        let one: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&mut **connection)
+            .await?;
+        assert_eq!(one, 1);
+    }
     Ok(())
 }

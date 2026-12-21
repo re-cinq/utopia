@@ -136,9 +136,24 @@ pub async fn connect_interactive(
     max_connections: u32,
     statement_timeout: Duration,
 ) -> anyhow::Result<PgPool> {
+    connect_interactive_with(
+        database_url,
+        max_connections,
+        statement_timeout,
+        interactive_idle_session_sql(interactive_idle_session_env().as_deref()),
+    )
+    .await
+}
+
+/// [`connect_interactive`] with the idle-session `SET` given, so a test can use a limit of seconds.
+async fn connect_interactive_with(
+    database_url: &str,
+    max_connections: u32,
+    statement_timeout: Duration,
+    set_idle_session: String,
+) -> anyhow::Result<PgPool> {
     let set_timeout = format!("SET statement_timeout = {}", statement_timeout.as_millis());
     let set_idle = idle_in_transaction_from_env();
-    let set_idle_session = interactive_idle_session_sql(interactive_idle_session_env().as_deref());
     let pool = pool_options(max_connections)
         .after_connect(move |connection, _meta| {
             let set_timeout = set_timeout.clone();

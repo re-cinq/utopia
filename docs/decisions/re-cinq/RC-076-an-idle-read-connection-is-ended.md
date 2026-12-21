@@ -26,13 +26,18 @@ fresh pool.
 ## Decision
 
 **Postgres ends a connection of the interactive pool that sits idle outside a transaction for 30 minutes.**
-`db::connect_interactive` runs `SET idle_session_timeout` when a connection opens. Ending the session breaks the wait
-described above: the driver's flush fails, the connection is closed, and the pool has its place back.
-([validated by an_interactive_connection_left_idle_past_the_timeout_is_ended_and_its_place_is_free](../../../crates/utopia-store/src/db_idle_session_tests.rs#L48))
+`db::connect_interactive` runs `SET idle_session_timeout` when a connection opens, and Postgres ends a connection of
+the pool that is left idle past it.
+([validated by an_interactive_connection_left_idle_past_the_timeout_is_ended_and_its_place_is_free](../../../crates/utopia-store/src/db_idle_session_tests.rs#L49))
+
+Ending the session breaks the wait described above: the driver's flush fails, the connection is closed, and the pool
+has its place back. The test runs the fault itself over TLS: 80 reads given up mid-wait on a pool of four, then every
+place is taken at once. With the limit off it fails with "pool timed out while waiting for an open connection".
+([validated by a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back](../../../crates/utopia-store/src/db_idle_session_tests.rs#L127))
 
 `UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS` sets another limit in seconds; `0` turns it off. A value above what Postgres
 takes for the setting is cut to its limit, so the pool still starts.
-([validated by the_timeout_is_thirty_minutes_unless_the_environment_names_another](../../../crates/utopia-store/src/db_idle_session_tests.rs#L12))
+([validated by the_timeout_is_thirty_minutes_unless_the_environment_names_another](../../../crates/utopia-store/src/db_idle_session_tests.rs#L13))
 
 Thirty minutes is longer than any connection that works stays idle: the pool closes one after 10 minutes unused or
 30 minutes of life, and a read holds its connection for at most the statement timeout.
@@ -40,7 +45,7 @@ Thirty minutes is longer than any connection that works stays idle: the pool clo
 **The main pool does not set it.** A connection of the main pool may hold a session-level advisory lock while it is
 idle outside a transaction (RC-060: category-word alignment holds one for its whole run), and ending that connection
 would free the lock under a running job.
-([validated by the_main_pool_keeps_the_servers_idle_session_setting](../../../crates/utopia-store/src/db_idle_session_tests.rs#L87))
+([validated by the_main_pool_keeps_the_servers_idle_session_setting](../../../crates/utopia-store/src/db_idle_session_tests.rs#L88))
 
 ## Consequences
 
@@ -52,5 +57,8 @@ would free the lock under a running job.
 - Upstream has the same driver versions and the same pool, so it has the same fault.
 - The pool gauge (`utopia_db_pool_connections`) counts only the main pool. An empty interactive pool shows only as
   failed reads in the log.
-- The test here shows that Postgres ends the idle connection and that the pool's places work afterwards. It does not
-  show the stuck return itself: that needs TLS between the test and its database, which CI does not have.
+- The test of the fault needs TLS between the test and its database. CI's test job turns TLS on in its Postgres
+  before the tests (`ALTER SYSTEM SET ssl = on` with the image's self-signed certificate, then a reload) and sets
+  `UTOPIA_TEST_REQUIRE_TLS_DB`, so the test cannot skip there. Where the server takes no TLS and the variable is not
+  set, the test skips.
+- That test stays green once the driver is fixed: it asks that the pool has its places back, not how.
