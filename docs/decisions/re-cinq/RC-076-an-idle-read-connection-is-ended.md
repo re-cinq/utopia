@@ -31,9 +31,9 @@ the pool that is left idle past it.
 ([validated by an_interactive_connection_left_idle_past_the_timeout_is_ended_and_its_place_is_free](../../../crates/utopia-store/src/db_idle_session_tests.rs#L49))
 
 Ending the session breaks the wait described above: the driver's flush fails, the connection is closed, and the pool
-has its place back. The test runs the fault itself over TLS: 80 reads given up mid-wait on a pool of four, then every
+has its place back. The test runs the fault itself over TLS: 48 reads given up mid-wait on a pool of four, then every
 place is taken at once. With the limit off it fails with "pool timed out while waiting for an open connection".
-([validated by a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back](../../../crates/utopia-store/src/db_idle_session_tests.rs#L127))
+([validated by a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back](../../../crates/utopia-store/src/db_idle_session_tests.rs#L133))
 
 `UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS` sets another limit in seconds; `0` turns it off. A value above what Postgres
 takes for the setting is cut to its limit, so the pool still starts.
@@ -57,8 +57,15 @@ would free the lock under a running job.
 - Upstream has the same driver versions and the same pool, so it has the same fault.
 - The pool gauge (`utopia_db_pool_connections`) counts only the main pool. An empty interactive pool shows only as
   failed reads in the log.
+- The same fault shows in a second place, which this limit does not reach. With TLS between the tests and their
+  database, `closing_the_pool_cancels_writeback_while_it_waits_for_a_row_lock` fails: closing a pool of the main kind
+  while a writeback waits for a row lock does not end within its 2 seconds. Without TLS it passes, and with the two
+  upstream changes on top of sqlx-core 0.8.6 it passes over TLS. A deployment talks TLS, so a pool that is closed
+  under a waiting write may hang there.
 - The test of the fault needs TLS between the test and its database. CI's test job turns TLS on in its Postgres
   before the tests (`ALTER SYSTEM SET ssl = on` with the image's self-signed certificate, then a reload) and sets
   `UTOPIA_TEST_REQUIRE_TLS_DB`, so the test cannot skip there. Where the server takes no TLS and the variable is not
-  set, the test skips.
-- That test stays green once the driver is fixed: it asks that the pool has its places back, not how.
+  set, the test skips. The other tests keep talking to the database without TLS (`sslmode=disable` in the job's
+  address), as they always did; the point above is why.
+- That test stays green once the driver is fixed: it asks that the pool has its places back, not how. With the two
+  upstream changes on the driver it passes with the limit off.

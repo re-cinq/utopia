@@ -114,13 +114,19 @@ async fn tls_url() -> anyhow::Result<Option<String>> {
         eprintln!("skipped: the test database takes no TLS (SHOW ssl = {ssl})");
         return Ok(None);
     }
-    let separator = if url.contains('?') { '&' } else { '?' };
-    Ok(Some(format!("{url}{separator}sslmode=require")))
+    // Whatever the address says about TLS, this test requires it
+    let (base, query) = url.split_once('?').unwrap_or((&url, ""));
+    let mut parameters: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && !p.starts_with("sslmode="))
+        .collect();
+    parameters.push("sslmode=require");
+    Ok(Some(format!("{base}?{}", parameters.join("&"))))
 }
 
 /// The fault itself (RC-076), over TLS as in a deployment: reads whose caller gives up while they wait for the answer,
 /// and which the statement timeout then ends on the server. With sqlx 0.8.6 some of them leave their connection handed
-/// out for ever. The pool's idle-session limit, here 2 seconds, makes Postgres end those sessions, and the pool then
+/// out for ever. The pool's idle-session limit, here 1 second, makes Postgres end those sessions, and the pool then
 /// hands out every place again. Without the limit the places never come back and this test fails on the pool's own
 /// wait for a connection.
 #[tokio::test]
@@ -133,35 +139,41 @@ async fn a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back(
     let pool = connect_interactive_with(
         &url,
         PLACES,
-        Duration::from_secs(2),
-        "SET idle_session_timeout = 2000".to_string(),
+        Duration::from_secs(1),
+        "SET idle_session_timeout = 1000".to_string(),
     )
     .await?;
 
-    // 80 reads that would take 30 seconds each, eight at a time, each given up after 0 to 1.5 seconds
-    for round in 0..10u64 {
+    // 48 reads that would take 30 seconds each, eight at a time on four places, each given up after 0 to 0.8 seconds,
+    // before the statement timeout of one second ends it on the server. The connection is taken first, so what is
+    // given up is a read that is on its way, not the wait for a place
+    for round in 0..6u64 {
         let mut reads = Vec::new();
         for slot in 0..8u64 {
             let pool = pool.clone();
-            let give_up = Duration::from_millis(((round * 8 + slot) * 7919 + 13) % 1500);
+            let give_up = Duration::from_millis(((round * 8 + slot) * 7919 + 13) % 800);
             reads.push(tokio::spawn(async move {
-                let read = sqlx::query("SELECT pg_sleep(30)").execute(&pool);
-                let _ = tokio::time::timeout(give_up, read).await;
+                let mut connection = pool.acquire().await?;
+                let read = sqlx::query("SELECT pg_sleep(30)").execute(&mut *connection);
+                let given_up = tokio::time::timeout(give_up, read).await.is_err();
+                anyhow::ensure!(given_up, "the read ended before its caller gave up");
+                anyhow::Ok(())
             }));
         }
         for read in reads {
-            read.await?;
+            read.await??;
         }
     }
 
-    // The last reads end on the statement timeout after 2 seconds, and Postgres ends a stuck session 2 seconds later
-    tokio::time::sleep(Duration::from_secs(6)).await;
-
     // Every place at the same time. Without the limit a lost place never comes back, and the pool's own wait of
-    // 10 seconds ends this with an error. Taken and used at once: a connection held idle here would be ended too
+    // 10 seconds ends this with an error. A connection taken here waits for the others, so it drops the short limit
     let mut taken = Vec::new();
     for _ in 0..PLACES {
-        taken.push(pool.acquire().await?);
+        let mut connection = pool.acquire().await?;
+        sqlx::query("SET idle_session_timeout = 0")
+            .execute(&mut *connection)
+            .await?;
+        taken.push(connection);
     }
     for connection in taken.iter_mut() {
         let one: i32 = sqlx::query_scalar("SELECT 1")

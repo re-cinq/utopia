@@ -109,7 +109,9 @@ jobs:
         # （UTOPIA_TEST_REQUIRE_DB），连库测试没跑成要红，不能跳过显示绿色
         env:
           UTOPIA_TEST_REQUIRE_PDFTOTEXT: "1"
-          UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia
+          # sslmode=disable: the tests talk to the database as before, without TLS. Only the test of RC-076 asks for
+          # TLS, by itself. With TLS for all of them, a test that closes a pool under a waiting writeback hangs (RC-076)
+          UTOPIA_DATABASE_URL: postgres://utopia:utopia@localhost:5432/utopia?sslmode=disable
           UTOPIA_TEST_REQUIRE_DB: "1"
           UTOPIA_TEST_REQUIRE_TLS_DB: "1"
           PGPASSWORD: utopia
