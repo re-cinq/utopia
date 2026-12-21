@@ -98,10 +98,10 @@ async fn the_main_pool_keeps_the_servers_idle_session_setting() -> anyhow::Resul
     Ok(())
 }
 
-/// The database address with TLS required, where the server takes TLS. `None` = skip this run.
+/// The database address as it is and with TLS required, where the server takes TLS. `None` = skip this run.
 ///
 /// Panics when `UTOPIA_TEST_REQUIRE_TLS_DB` is set and the server takes none: on CI a skipped test must not show green.
-async fn tls_url() -> anyhow::Result<Option<String>> {
+async fn plain_and_tls_url() -> anyhow::Result<Option<(String, String)>> {
     let Some(url) = crate::test_db::url() else {
         return Ok(None);
     };
@@ -121,7 +121,8 @@ async fn tls_url() -> anyhow::Result<Option<String>> {
         .filter(|p| !p.is_empty() && !p.starts_with("sslmode="))
         .collect();
     parameters.push("sslmode=require");
-    Ok(Some(format!("{base}?{}", parameters.join("&"))))
+    let tls = format!("{base}?{}", parameters.join("&"));
+    Ok(Some((url, tls)))
 }
 
 /// The fault itself (RC-076), over TLS as in a deployment: reads whose caller gives up while they wait for the answer,
@@ -132,7 +133,7 @@ async fn tls_url() -> anyhow::Result<Option<String>> {
 #[tokio::test]
 async fn a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back(
 ) -> anyhow::Result<()> {
-    let Some(url) = tls_url().await? else {
+    let Some((plain, url)) = plain_and_tls_url().await? else {
         return Ok(());
     };
     const PLACES: u32 = 4;
@@ -144,18 +145,48 @@ async fn a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back(
     )
     .await?;
 
-    // 48 reads that would take 30 seconds each, eight at a time on four places, each given up after 0 to 0.8 seconds,
-    // before the statement timeout of one second ends it on the server. The connection is taken first, so what is
-    // given up is a read that is on its way, not the wait for a place
+    // 48 reads that would take 30 seconds each, eight at a time on four places. Each is given up 0 to 0.7 seconds
+    // after Postgres shows it running, before the statement timeout of one second ends it on the server
+    let watch = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&plain)
+        .await?;
     for round in 0..6u64 {
         let mut reads = Vec::new();
         for slot in 0..8u64 {
             let pool = pool.clone();
-            let give_up = Duration::from_millis(((round * 8 + slot) * 7919 + 13) % 800);
+            let watch = watch.clone();
+            let give_up = Duration::from_millis(((round * 8 + slot) * 7919 + 13) % 700);
             reads.push(tokio::spawn(async move {
                 let mut connection = pool.acquire().await?;
-                let read = sqlx::query("SELECT pg_sleep(30)").execute(&mut *connection);
-                let given_up = tokio::time::timeout(give_up, read).await.is_err();
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *connection)
+                    .await?;
+                let read = tokio::spawn(async move {
+                    sqlx::query("SELECT pg_sleep(30)")
+                        .execute(&mut *connection)
+                        .await
+                });
+                // What is given up is a read Postgres is running, not one that is still on its way to the server
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let running: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                              WHERE pid = $1 AND state = 'active' AND query = 'SELECT pg_sleep(30)')",
+                        )
+                        .bind(pid)
+                        .fetch_one(&watch)
+                        .await?;
+                        if running {
+                            return anyhow::Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await??;
+                tokio::time::sleep(give_up).await;
+                read.abort();
+                let given_up = read.await.is_err_and(|stopped| stopped.is_cancelled());
                 anyhow::ensure!(given_up, "the read ended before its caller gave up");
                 anyhow::Ok(())
             }));
@@ -164,6 +195,7 @@ async fn a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back(
             read.await??;
         }
     }
+    watch.close().await;
 
     // Every place at the same time. Without the limit a lost place never comes back, and the pool's own wait of
     // 10 seconds ends this with an error. A connection taken here waits for the others, so it drops the short limit

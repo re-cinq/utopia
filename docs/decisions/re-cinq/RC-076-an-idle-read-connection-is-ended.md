@@ -31,9 +31,9 @@ the pool that is left idle past it.
 ([validated by an_interactive_connection_left_idle_past_the_timeout_is_ended_and_its_place_is_free](../../../crates/utopia-store/src/db_idle_session_tests.rs#L49))
 
 Ending the session breaks the wait described above: the driver's flush fails, the connection is closed, and the pool
-has its place back. The test runs the fault itself over TLS: 48 reads given up mid-wait on a pool of four, then every
-place is taken at once. With the limit off it fails with "pool timed out while waiting for an open connection".
-([validated by a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back](../../../crates/utopia-store/src/db_idle_session_tests.rs#L133))
+has its place back. The test runs the fault itself over TLS: 48 reads on a pool of four, each given up while Postgres
+shows it running, then every place is taken at once. With the limit off it fails with "pool timed out while waiting for an open connection".
+([validated by a_pool_whose_reads_were_dropped_mid_wait_over_tls_has_every_place_back](../../../crates/utopia-store/src/db_idle_session_tests.rs#L134))
 
 `UTOPIA_DB_INTERACTIVE_IDLE_SESSION_SECS` sets another limit in seconds; `0` turns it off. A value above what Postgres
 takes for the setting is cut to its limit, so the pool still starts.
@@ -65,7 +65,8 @@ would free the lock under a running job.
 - The test of the fault needs TLS between the test and its database. CI's test job turns TLS on in its Postgres
   before the tests (`ALTER SYSTEM SET ssl = on` with the image's self-signed certificate, then a reload) and sets
   `UTOPIA_TEST_REQUIRE_TLS_DB`, so the test cannot skip there. Where the server takes no TLS and the variable is not
-  set, the test skips. The other tests keep talking to the database without TLS (`sslmode=disable` in the job's
-  address), as they always did; the point above is why.
+  set, the test skips. The other tests keep talking to the database without TLS (`PGSSLMODE=disable` for the
+  job's test step, which also holds for a test that builds an address of its own), as they always did; the point
+  above is why.
 - That test stays green once the driver is fixed: it asks that the pool has its places back, not how. With the two
   upstream changes on the driver it passes with the limit off.
