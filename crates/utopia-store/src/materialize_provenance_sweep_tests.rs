@@ -188,47 +188,48 @@ async fn a_mark_the_copy_has_begun_does_not_stand_in_for_a_later_one() -> anyhow
     .await
 }
 
-/// A run whose time is up while the sweep still pays off copies nothing and reports `More`; the next runs finish.
-/// The followed mark is the oldest, so a copy would have taken it.
+/// The sweep stops when its time is up, and the run copies a batch all the same: a base whose marks come faster than a
+/// sweep looks at them would never copy otherwise. The followed mark is the oldest, so the first batch takes it.
 #[tokio::test]
-async fn a_sweep_out_of_time_leaves_the_copy_to_the_next_run() -> anyhow::Result<()> {
+async fn a_run_copies_a_batch_even_when_the_sweep_ran_out_of_time() -> anyhow::Result<()> {
     with_walked_base("provenance-sweep-budget", 1, |pool, base| async move {
         let [_, c1, _] = base.chunks;
         let (says, row) = base.pairs[0];
         add_evidence(&pool, &base, says, c1).await?;
-        mark(&pool, &base, Uuid::now_v7(), MARK_CLEANUP_WINDOW).await?;
+        mark(&pool, &base, Uuid::now_v7(), 3 * MARK_CLEANUP_WINDOW).await?;
         let run = || copy_rest(&pool, base.kb, 2_000, Duration::ZERO, CopyRun::Continuation);
         assert_eq!(run().await, ProvenanceCopy::More);
-        assert_eq!(marked(&pool, &base).await?.len(), 2, "one window swept");
-        assert!(!evidence_chunks(&pool, row).await?.contains(&c1));
-
-        assert_eq!(run().await, ProvenanceCopy::More);
         assert!(evidence_chunks(&pool, row).await?.contains(&c1));
-        assert_eq!(run().await, ProvenanceCopy::Done);
+        // One window went with the sweep (the followed mark is in it) and one with the batch's own cleanup
+        let left = marked(&pool, &base).await?.len() as i64;
+        assert_eq!(left, MARK_CLEANUP_WINDOW + 1);
         Ok(())
     })
     .await
 }
 
-/// A sweep that runs out of time without shrinking the marks does not keep the run from copying, or a base with
-/// very many marked statements would never copy. Marks the copy has begun stand for marks the sweep cannot delete.
+/// A run in which the walk ends sweeps before its next batch, so marks from before the walk's end are not read one by
+/// one. The batch that ends the walk takes no mark, the sweep leaves one of the five, a second batch takes it.
 #[tokio::test]
-async fn a_sweep_that_deletes_little_does_not_hold_up_the_copy() -> anyhow::Result<()> {
-    with_walked_base("provenance-sweep-progress", 1, |pool, base| async move {
+async fn a_run_that_ends_the_walk_sweeps_before_its_next_batch() -> anyhow::Result<()> {
+    with_walked_base("provenance-sweep-walk", 1, |pool, base| async move {
         let [_, c1, _] = base.chunks;
         let (says, row) = base.pairs[0];
         add_evidence(&pool, &base, says, c1).await?;
-        mark(&pool, &base, says, MARK_CLEANUP_WINDOW).await?;
-        sqlx::query("UPDATE provenance_marks SET copied_to = $2 WHERE kb_id = $1")
+        mark(&pool, &base, says, 4).await?;
+        sqlx::query("UPDATE typed_provenance_walks SET completed_at = NULL WHERE kb_id = $1")
             .bind(base.kb)
-            .bind(Uuid::nil())
             .execute(&pool)
             .await?;
-        assert_eq!(
-            copy_rest(&pool, base.kb, 2_000, Duration::ZERO, CopyRun::Continuation).await,
-            ProvenanceCopy::More
-        );
+        let batches = AtomicUsize::new(0);
+        copy_provenance_within(&pool, base.kb, 1, None, CopyRun::Continuation, || {
+            batches.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await?;
+        assert_eq!(batches.load(Ordering::SeqCst), 2);
         assert!(evidence_chunks(&pool, row).await?.contains(&c1));
+        assert!(marked(&pool, &base).await?.is_empty());
         Ok(())
     })
     .await
@@ -264,7 +265,7 @@ async fn the_sweep_stops_for_a_recompute_a_busy_base_and_an_unfinished_walk() ->
             .bind(base.kb)
             .execute(&pool)
             .await?;
-        assert_eq!(sweep(CopyRun::AfterRecompute).await?, SweepEnd::Swept);
+        assert_eq!(sweep(CopyRun::AfterRecompute).await?, SweepEnd::Walking);
         assert_eq!(
             marked(&pool, &base).await?.len(),
             2,

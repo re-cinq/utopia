@@ -959,14 +959,6 @@ pub(crate) struct MarkSweep {
     pub(crate) deleted: u64,
 }
 
-impl MarkSweep {
-    /// Whether a sweep that ran out of time shrank the marks by at least half of what it looked at. The run then leaves
-    /// the copy to the next one. Otherwise it copies a batch, so the marks shrink in every run either way.
-    fn pays_off(&self) -> bool {
-        self.deleted * 2 >= self.looked
-    }
-}
-
 /// Sweeps the base's `window` oldest marks after `sweep.swept_to` in the caller's transaction, which holds the base's
 /// `typed_materialize` lock and the base row. Returns whether marks are left after them.
 ///
@@ -1149,13 +1141,15 @@ async fn recompute_waits(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
 /// How [`sweep_before_copy`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SweepEnd {
-    /// Every mark was looked at, or the base has not finished its walk, which consumes no mark
+    /// Every mark was looked at, or the base is gone
     Swept,
+    /// The base has not finished its walk, which consumes no mark
+    Walking,
     /// Another run held the base
     Busy,
     /// A full recompute of the base is queued
     Yielded,
-    /// The budget was used, with marks left to look at
+    /// The sweep used its time, with marks left to look at
     OutOfTime,
 }
 
@@ -1190,7 +1184,11 @@ pub(crate) async fn sweep_before_copy(
         .await?;
         if walked != Some(true) {
             tx.rollback().await?;
-            break SweepEnd::Swept;
+            break if walked.is_none() {
+                SweepEnd::Swept
+            } else {
+                SweepEnd::Walking
+            };
         }
         let more = sweep_marks(&mut tx, kb_id, sweep, window).await?;
         tx.commit().await?;
@@ -1220,7 +1218,7 @@ async fn try_lock_base(
     .await?)
 }
 
-/// The copy loop: first the sweep of the marks ([`sweep_before_copy`]), then
+/// The copy loop: first the sweep of the marks ([`sweep_before_copy`]), for at most half of `budget`, then
 /// a batch per transaction until nothing is left, another run holds the base, or
 /// `budget` is used (checked after every committed batch). A continuation also stops before every
 /// batch when a full recompute of the base is queued; the copy after a recompute looks only once
@@ -1241,33 +1239,28 @@ where
     let started = std::time::Instant::now();
     let mut copied = 0;
     let out_of_time = || budget.is_some_and(|budget| started.elapsed() >= budget);
-    let mut sweep = MarkSweep::default();
-    match sweep_before_copy(
-        pool,
-        kb_id,
-        MARK_CLEANUP_WINDOW,
-        run,
-        &mut sweep,
-        out_of_time,
-    )
-    .await?
-    {
-        SweepEnd::Swept => {}
-        SweepEnd::Busy => return Ok(CopyEnd::Busy),
-        SweepEnd::Yielded => return Ok(CopyEnd::Yielded(0)),
-        SweepEnd::OutOfTime if sweep.pays_off() => {
-            // A queued recompute copies after itself: no continuation needed
-            if recompute_waits(pool, kb_id).await? {
-                return Ok(CopyEnd::Yielded(0));
-            }
-            return Ok(CopyEnd::OutOfTime(0));
-        }
-        SweepEnd::OutOfTime => {}
-    }
-    // The run's cleanup cursor, shared by its batches (see `forget_marks_without_followers`): they look only at marks
-    // the sweep has not seen
-    let mut cleaned_to = sweep.swept_to;
+    // The run's cleanup cursor, shared by its batches (see `forget_marks_without_followers`). The sweep moves it on, so
+    // the batches look only at marks the sweep has not seen
+    let mut cleaned_to = 0;
+    let mut swept = false;
     loop {
+        // While the base walks there is nothing to sweep: asked again before every batch, so the sweep also runs when
+        // the walk ends within this run
+        if !swept {
+            let since = std::time::Instant::now();
+            let half_used = || budget.is_some_and(|budget| since.elapsed() * 2 >= budget);
+            let mut sweep = MarkSweep::default();
+            let window = MARK_CLEANUP_WINDOW;
+            match sweep_before_copy(pool, kb_id, window, run, &mut sweep, half_used).await? {
+                SweepEnd::Swept | SweepEnd::OutOfTime => {
+                    swept = true;
+                    cleaned_to = sweep.swept_to;
+                }
+                SweepEnd::Walking => {}
+                SweepEnd::Busy => return Ok(CopyEnd::Busy),
+                SweepEnd::Yielded => return Ok(CopyEnd::Yielded(copied)),
+            }
+        }
         if run == CopyRun::Continuation && recompute_waits(pool, kb_id).await? {
             return Ok(CopyEnd::Yielded(copied));
         }

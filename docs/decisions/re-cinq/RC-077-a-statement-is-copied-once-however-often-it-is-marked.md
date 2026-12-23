@@ -32,13 +32,13 @@ that deletes.** Between two windows the lock is free, and another run may take t
 mark committed after that copy is the only trace of its evidence. A mark with `copied_to` set covered its first rows
 before later evidence came, so it neither stands in for another mark nor goes itself. ([validated by a_mark_whose_kept_twin_another_run_consumed_stays](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L128), [a_mark_the_copy_has_begun_does_not_stand_in_for_a_later_one](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L163))
 
-**The sweep shares the run's 60 seconds (`PROVENANCE_BUDGET`). When they are used with marks left to look at, and at
-least half of the marks looked at went, the run copies nothing and ends as `More`; the next one sweeps on.**
-([validated by a_sweep_out_of_time_leaves_the_copy_to_the_next_run](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L194)) **When fewer went, the run copies a batch, so a base with very many marked statements still copies in every
-run.** ([validated by a_sweep_that_deletes_little_does_not_hold_up_the_copy](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L216))
+**The sweep takes at most half of the run's 60 seconds (`PROVENANCE_BUDGET`), and the run copies at least one batch
+after it, whether or not marks are left to look at.** ([validated by a_run_copies_a_batch_even_when_the_sweep_ran_out_of_time](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L194))
+
+**A run in which the base's walk ends sweeps before its next batch.** ([validated by a_run_that_ends_the_walk_sweeps_before_its_next_batch](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L214))
 
 **A continuation gives the base to a queued recompute before every window. A base another run holds, and a base that
-still walks, is not swept.** ([validated by the_sweep_stops_for_a_recompute_a_busy_base_and_an_unfinished_walk](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L240))
+still walks, is not swept.** ([validated by the_sweep_stops_for_a_recompute_a_busy_base_and_an_unfinished_walk](crates/utopia-store/src/materialize_provenance_sweep_tests.rs#L241))
 
 Why these choices:
 
@@ -50,13 +50,14 @@ Why these choices:
   insert would maintain it. A run remembers at most a million statements; one past that keeps its marks.
 - *One mark per statement at write time* is what RC-045 decided against: an upsert locks the row, so two writers that
   mark the same statements in a different order can deadlock.
+- *A run always copies.* A run that only swept while the sweep paid off would go through a backlog faster, but a base whose marks come faster than a sweep looks at them would never copy again. With half of the time
+  each, a backlog of marks that all have followers copies at no less than about half of its old pace.
 - *A new run starts at the oldest mark again,* and looks once more at the marks the last one kept. They are few, one for
   each marked statement, and a stored cursor would need a migration.
 
 ## Consequences
 
-- A backlog goes in as many runs as the sweep needs, not in as many as its marks need copies. New evidence of the base
-  reaches its typed rows only after that sweep, as before after the backlog.
+- A backlog goes in as many runs as the sweep needs, not in as many as its marks need copies.
 - Every copy of a base whose walk is done runs one more short transaction, also when no mark is there.
 - The log says how many marks a sweep looked at and deleted (`provenance marks swept`).
 - No migration, no new setting, no model call.
