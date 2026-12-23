@@ -339,7 +339,10 @@ async fn no_evidence_is_lost_while_writers_sweeps_and_copies_overlap() -> anyhow
         };
         let (one, two, sweeps, copies) = tokio::join!(writer(0), writer(1), sweeper, copier);
         one.and(two).and(sweeps).and(copies)?;
-        assert!(swept.load(Ordering::SeqCst) > 0, "the sweep met second marks");
+        assert!(
+            swept.load(Ordering::SeqCst) > 0,
+            "the sweep met second marks"
+        );
 
         copy_provenance(&pool, base.kb, 2_000).await?;
         for (says, row) in &base.pairs {
