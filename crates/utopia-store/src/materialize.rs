@@ -871,12 +871,12 @@ const MARK_CLEANUP_WINDOW: i64 = 10_000;
 /// lookup per mark on `typed_fact_sources_statement_idx` / `implied_fact_sources_statement_idx`.
 /// Deleting by `seq` keeps the delete on `provenance_marks_pkey`; a `DELETE … USING` the picked
 /// rows could be planned as a join that reads every mark of the base.
-pub(crate) const FORGET_MARKS_PICK_SQL: &str = "SELECT o.seq,
+pub(crate) const FORGET_MARKS_PICK_SQL: &str = "SELECT o.seq, o.statement_id, o.copied_to IS NULL,
             NOT EXISTS (SELECT 1 FROM typed_fact_sources s
                          WHERE s.statement_id = o.statement_id OFFSET 0)
         AND NOT EXISTS (SELECT 1 FROM implied_fact_sources s
                          WHERE s.statement_id = o.statement_id OFFSET 0)
-       FROM (SELECT seq, statement_id FROM provenance_marks
+       FROM (SELECT seq, statement_id, copied_to FROM provenance_marks
               WHERE kb_id = $1 AND seq > $3 ORDER BY kb_id, seq LIMIT $2) o";
 
 /// See [`FORGET_MARKS_PICK_SQL`].
@@ -901,32 +901,139 @@ pub(crate) async fn forget_marks_without_followers(
     cleaned_to: &mut i64,
     window: i64,
 ) -> AppResult<u64> {
-    let looked: Vec<(i64, bool)> = sqlx::query_as(FORGET_MARKS_PICK_SQL)
+    let looked: Vec<LookedAtMark> = sqlx::query_as(FORGET_MARKS_PICK_SQL)
         .persistent(false)
         .bind(kb_id)
         .bind(window)
         .bind(*cleaned_to)
         .fetch_all(&mut **tx)
         .await?;
-    let Some(last) = looked.iter().map(|&(seq, _)| seq).max() else {
+    let Some(last) = looked.iter().map(|&(seq, ..)| seq).max() else {
         return Ok(0);
     };
     *cleaned_to = last;
     let seqs: Vec<i64> = looked
         .iter()
-        .filter(|&&(_, unfollowed)| unfollowed)
-        .map(|&(seq, _)| seq)
+        .filter(|&&(.., unfollowed)| unfollowed)
+        .map(|&(seq, ..)| seq)
         .collect();
+    delete_marks(tx, kb_id, &seqs).await
+}
+
+/// One row of [`FORGET_MARKS_PICK_SQL`]: the mark's `seq`, its statement, whether the copy has not begun it
+/// (`copied_to` is null), and whether nothing follows its fact.
+type LookedAtMark = (i64, Uuid, bool, bool);
+
+/// Deletes the given marks of the base by primary key ([`FORGET_MARKS_DELETE_SQL`]).
+async fn delete_marks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    seqs: &[i64],
+) -> AppResult<u64> {
     if seqs.is_empty() {
         return Ok(0);
     }
     Ok(sqlx::query(FORGET_MARKS_DELETE_SQL)
         .persistent(false)
         .bind(kb_id)
-        .bind(&seqs)
+        .bind(seqs)
         .execute(&mut **tx)
         .await?
         .rows_affected())
+}
+
+/// The most statements one [`MarkSweep`] remembers, so its memory stays bounded (about 50 MB). A statement past it
+/// keeps its marks, and is copied as often as it is marked.
+const SWEEP_REMEMBERS: usize = 1_000_000;
+
+/// The pass over a base's marks before a run copies (RC-077): it deletes the marks whose fact nothing follows, and of
+/// the marks that name the same statement it keeps the first. The copy reads all of a statement's evidence whenever it
+/// takes one of its marks, so a statement marked thousands of times was read thousands of times for nothing.
+#[derive(Default)]
+pub(crate) struct MarkSweep {
+    /// The highest `seq` looked at
+    pub(crate) swept_to: i64,
+    /// The mark kept for each statement met so far
+    kept: std::collections::HashMap<Uuid, i64>,
+    pub(crate) looked: u64,
+    pub(crate) deleted: u64,
+}
+
+impl MarkSweep {
+    /// Whether a sweep that ran out of time shrank the marks by at least half of what it looked at. The run then leaves
+    /// the copy to the next one. Otherwise it copies a batch, so the marks shrink in every run either way.
+    fn pays_off(&self) -> bool {
+        self.deleted * 2 >= self.looked
+    }
+}
+
+/// Sweeps the base's `window` oldest marks after `sweep.swept_to` in the caller's transaction, which holds the base's
+/// `typed_materialize` lock and the base row. Returns whether marks are left after them.
+///
+/// Deleting a second mark of a statement loses nothing: the evidence behind it is committed, or the mark would not be
+/// visible, and the kept mark's copy, which starts later, reads all of the statement's evidence. That needs the kept
+/// mark to be there still. Between two windows the lock is free and another run may have taken it, so each kept mark is
+/// read again here; only a copy deletes marks, and it holds the lock. A mark the copy has begun (`copied_to`) is
+/// neither kept for others nor deleted: its first rows were copied before the later evidence came.
+pub(crate) async fn sweep_marks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+    sweep: &mut MarkSweep,
+    window: i64,
+) -> AppResult<bool> {
+    let looked: Vec<LookedAtMark> = sqlx::query_as(FORGET_MARKS_PICK_SQL)
+        .persistent(false)
+        .bind(kb_id)
+        .bind(window)
+        .bind(sweep.swept_to)
+        .fetch_all(&mut **tx)
+        .await?;
+    let earlier: Vec<i64> = looked
+        .iter()
+        .filter(|(.., unfollowed)| !unfollowed)
+        .filter_map(|(_, statement, ..)| sweep.kept.get(statement).copied())
+        .collect();
+    let there: std::collections::HashSet<i64> = if earlier.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_scalar(
+            "SELECT seq FROM provenance_marks
+              WHERE kb_id = $1 AND seq = ANY($2) AND copied_to IS NULL",
+        )
+        .persistent(false)
+        .bind(kb_id)
+        .bind(&earlier)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    let before = sweep.swept_to;
+    let mut seqs = Vec::new();
+    for &(seq, statement, not_begun, unfollowed) in &looked {
+        sweep.swept_to = sweep.swept_to.max(seq);
+        if unfollowed {
+            seqs.push(seq);
+            continue;
+        }
+        if !not_begun {
+            continue;
+        }
+        match sweep.kept.get(&statement) {
+            // Kept in this window, or in an earlier one and still there
+            Some(kept) if *kept > before || there.contains(kept) => seqs.push(seq),
+            Some(_) => {
+                sweep.kept.insert(statement, seq);
+            }
+            None if sweep.kept.len() < SWEEP_REMEMBERS => {
+                sweep.kept.insert(statement, seq);
+            }
+            None => {}
+        }
+    }
+    sweep.looked += looked.len() as u64;
+    sweep.deleted += delete_marks(tx, kb_id, &seqs).await?;
+    Ok(looked.len() as i64 == window)
 }
 
 /// Copies the evidence and role words onto the rows this run wrote, inside the recompute's
@@ -1039,7 +1146,82 @@ async fn recompute_waits(pool: &PgPool, kb_id: Uuid) -> AppResult<bool> {
     .await?)
 }
 
-/// The copy loop: a batch per transaction until nothing is left, another run holds the base, or
+/// How [`sweep_before_copy`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepEnd {
+    /// Every mark was looked at, or the base has not finished its walk, which consumes no mark
+    Swept,
+    /// Another run held the base
+    Busy,
+    /// A full recompute of the base is queued
+    Yielded,
+    /// The budget was used, with marks left to look at
+    OutOfTime,
+}
+
+/// Sweeps the base's marks, `window` at a time and each window in its own transaction, before a run copies (RC-077).
+/// The locks are those of a copy batch, in the same order: the base's `typed_materialize` lock, then the base row, then
+/// marks. A continuation stops before every window when a full recompute of the base is queued.
+pub(crate) async fn sweep_before_copy(
+    pool: &PgPool,
+    kb_id: Uuid,
+    window: i64,
+    run: CopyRun,
+    sweep: &mut MarkSweep,
+    out_of_time: impl Fn() -> bool,
+) -> AppResult<SweepEnd> {
+    let end = loop {
+        if run == CopyRun::Continuation && recompute_waits(pool, kb_id).await? {
+            break SweepEnd::Yielded;
+        }
+        let mut tx = pool.begin().await?;
+        if !try_lock_base(&mut tx, kb_id).await? {
+            tx.rollback().await?;
+            break SweepEnd::Busy;
+        }
+        let walked: Option<bool> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM typed_provenance_walks w
+                             WHERE w.kb_id = b.id AND w.completed_at IS NOT NULL)
+               FROM knowledge_bases b WHERE b.id = $1 FOR KEY SHARE OF b",
+        )
+        .persistent(false)
+        .bind(kb_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if walked != Some(true) {
+            tx.rollback().await?;
+            break SweepEnd::Swept;
+        }
+        let more = sweep_marks(&mut tx, kb_id, sweep, window).await?;
+        tx.commit().await?;
+        if !more {
+            break SweepEnd::Swept;
+        }
+        if out_of_time() {
+            break SweepEnd::OutOfTime;
+        }
+    };
+    if sweep.deleted > 0 {
+        tracing::info!(%kb_id, looked = sweep.looked, deleted = sweep.deleted, ?end, "provenance marks swept");
+    }
+    Ok(end)
+}
+
+/// Tries the base's `typed_materialize` lock for the transaction, without waiting.
+async fn try_lock_base(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    kb_id: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
+    )
+    .bind(kb_id.to_string())
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The copy loop: first the sweep of the marks ([`sweep_before_copy`]), then
+/// a batch per transaction until nothing is left, another run holds the base, or
 /// `budget` is used (checked after every committed batch). A continuation also stops before every
 /// batch when a full recompute of the base is queued; the copy after a recompute looks only once
 /// its budget is used, and then stops for a queued recompute rather than for a continuation.
@@ -1058,20 +1240,39 @@ where
 {
     let started = std::time::Instant::now();
     let mut copied = 0;
-    // The run's cleanup cursor, shared by its batches (see `forget_marks_without_followers`)
-    let mut cleaned_to = 0;
+    let out_of_time = || budget.is_some_and(|budget| started.elapsed() >= budget);
+    let mut sweep = MarkSweep::default();
+    match sweep_before_copy(
+        pool,
+        kb_id,
+        MARK_CLEANUP_WINDOW,
+        run,
+        &mut sweep,
+        out_of_time,
+    )
+    .await?
+    {
+        SweepEnd::Swept => {}
+        SweepEnd::Busy => return Ok(CopyEnd::Busy),
+        SweepEnd::Yielded => return Ok(CopyEnd::Yielded(0)),
+        SweepEnd::OutOfTime if sweep.pays_off() => {
+            // A queued recompute copies after itself: no continuation needed
+            if recompute_waits(pool, kb_id).await? {
+                return Ok(CopyEnd::Yielded(0));
+            }
+            return Ok(CopyEnd::OutOfTime(0));
+        }
+        SweepEnd::OutOfTime => {}
+    }
+    // The run's cleanup cursor, shared by its batches (see `forget_marks_without_followers`): they look only at marks
+    // the sweep has not seen
+    let mut cleaned_to = sweep.swept_to;
     loop {
         if run == CopyRun::Continuation && recompute_waits(pool, kb_id).await? {
             return Ok(CopyEnd::Yielded(copied));
         }
         let mut tx = pool.begin().await?;
-        let acquired: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_xact_lock(hashtext('typed_materialize'), hashtext($1))",
-        )
-        .bind(kb_id.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
-        if !acquired {
+        if !try_lock_base(&mut tx, kb_id).await? {
             tx.rollback().await?;
             return Ok(CopyEnd::Busy);
         }
@@ -1082,7 +1283,7 @@ where
         };
         copied += n;
         between().await?;
-        if budget.is_some_and(|budget| started.elapsed() >= budget) {
+        if out_of_time() {
             // A queued recompute copies after itself: no continuation needed
             if recompute_waits(pool, kb_id).await? {
                 return Ok(CopyEnd::Yielded(copied));
@@ -2083,3 +2284,6 @@ mod provenance_followers_tests;
 #[cfg(test)]
 #[path = "materialize_provenance_marks_tests.rs"]
 mod provenance_marks_tests;
+#[cfg(test)]
+#[path = "materialize_provenance_sweep_tests.rs"]
+mod provenance_sweep_tests;
