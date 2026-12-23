@@ -197,8 +197,8 @@ async fn a_run_copies_a_batch_even_when_the_sweep_ran_out_of_time() -> anyhow::R
         let (says, row) = base.pairs[0];
         add_evidence(&pool, &base, says, c1).await?;
         mark(&pool, &base, Uuid::now_v7(), 3 * MARK_CLEANUP_WINDOW).await?;
-        let run = || copy_rest(&pool, base.kb, 2_000, Duration::ZERO, CopyRun::Continuation);
-        assert_eq!(run().await, ProvenanceCopy::More);
+        let end = copy_rest(&pool, base.kb, 1, Duration::ZERO, CopyRun::Continuation).await;
+        assert_eq!(end, ProvenanceCopy::More);
         assert!(evidence_chunks(&pool, row).await?.contains(&c1));
         // One window went with the sweep (the followed mark is in it) and one with the batch's own cleanup
         let left = marked(&pool, &base).await?.len() as i64;

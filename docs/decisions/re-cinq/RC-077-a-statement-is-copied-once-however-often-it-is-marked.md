@@ -11,10 +11,10 @@ continuation of RC-045 had queued itself again without a gap for eleven hours. M
 - 88.5% of 20,000 marks spread over the whole range named a statement nothing follows. RC-045's cleanup looks at
   10,000 marks once per copy batch. It is fast (64.8 million marks in half an hour of database time), but the copy
   batch beside it takes 64 seconds on average and had taken up to 1.9 hours, so the cleanup hardly ran.
-- The other 11.5%, about 9 million marks, fell on few statements: 2,296 sampled marks named 1,467 statements, as
-  uneven a spread as if there were about 1,500 of them. A statement gets a mark for each insert that brings it
-  evidence, so the ones with the most evidence have the most marks: 14,211 evidence rows on average in a sample of
-  24, against 3 for an ordinary followed statement.
+- The other 11.5%, about 9 million marks, are spread very unevenly: 118,414 of them in a second sample of a million
+  marks named 26,454 statements, and 21,466 of these were named once. A statement gets a mark for each insert that
+  brings it evidence, so the ones with the most evidence have the most marks: a mark drawn at random named a statement
+  with 14,211 evidence rows on average (24 drawn), against 3 for an ordinary followed statement.
 - A copy reads all evidence of every statement it takes. For 39 typed rows it checked 449,535 evidence rows and 51 were
   missing. The next mark of the same statement reads all of it again.
 
@@ -52,12 +52,17 @@ Why these choices:
   mark the same statements in a different order can deadlock.
 - *A run always copies.* A run that only swept while the sweep paid off would go through a backlog faster, but a base whose marks come faster than a sweep looks at them would never copy again. With half of the time
   each, a backlog of marks that all have followers copies at no less than about half of its old pace.
-- *A new run starts at the oldest mark again,* and looks once more at the marks the last one kept. They are few, one for
-  each marked statement, and a stored cursor would need a migration.
+- *A new run starts at the oldest mark again,* and looks once more at the marks the last one kept. On the base above
+  they may reach two million, about as many as a sweep can look at in its 30 seconds; the copy works them off from the
+  oldest, so the sweep gets on again. A stored cursor would need a migration.
 
 ## Consequences
 
-- A backlog goes in as many runs as the sweep needs, not in as many as its marks need copies.
+- Read-only on the cluster, the sweep's query took 0.05 s for 10,000 marks (0.14 s on average for RC-045's cleanup). At
+  about 0.2 s a window with its deletes, 79 million marks are about 50 runs of sweeping, and the statements left are
+  copied once each. The whole is expected to take hours and has not been measured.
+- Another run may take the base between two windows, as between two batches. The copy after a recompute then ends as
+  `Busy`, now also before its first batch. The other run copies after itself.
 - Every copy of a base whose walk is done runs one more short transaction, also when no mark is there.
 - The log says how many marks a sweep looked at and deleted (`provenance marks swept`).
 - No migration, no new setting, no model call.
