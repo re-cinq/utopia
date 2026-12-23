@@ -4,7 +4,7 @@
 use super::provenance_marks_tests::{add_evidence, drop_base, evidence_chunks, seed, Base};
 use super::{
     copy_provenance, copy_provenance_within, copy_rest, copy_step, sweep_before_copy, sweep_marks,
-    CopyEnd, CopyRun, MarkSweep, ProvenanceCopy, SweepEnd, MARK_CLEANUP_WINDOW,
+    try_lock_base, CopyEnd, CopyRun, MarkSweep, ProvenanceCopy, SweepEnd, MARK_CLEANUP_WINDOW,
 };
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -277,6 +277,76 @@ async fn the_sweep_stops_for_a_recompute_a_busy_base_and_an_unfinished_walk() ->
             .execute(&pool)
             .await?;
         assert_eq!(sweep(CopyRun::AfterRecompute).await?, SweepEnd::Swept);
+        assert!(marked(&pool, &base).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+/// Two writers add evidence to the same statements while one run sweeps three marks at a time and another copies one
+/// typed row at a time, each taking the base whenever it is free. In the end every typed row holds all evidence of its
+/// statement: no deleted mark was the only trace of an evidence row.
+#[tokio::test]
+async fn no_evidence_is_lost_while_writers_sweeps_and_copies_overlap() -> anyhow::Result<()> {
+    with_walked_base("provenance-sweep-overlap", 6, |pool, base| async move {
+        let chunks: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO chunks(id,kb_id,document_id,seq,text)
+             SELECT gen_random_uuid(), $1, $2, 100 + g, 'v' FROM generate_series(1, 80) g
+             RETURNING id",
+        )
+        .bind(base.kb)
+        .bind(base.doc)
+        .fetch_all(&pool)
+        .await?;
+        let writing = AtomicUsize::new(2);
+        let swept = AtomicUsize::new(0);
+        let writer = |first: usize| {
+            let (pool, base, chunks, writing) = (&pool, &base, &chunks, &writing);
+            async move {
+                let mut done = Ok(());
+                'chunks: for chunk in chunks.iter().skip(first).step_by(2) {
+                    for (says, _) in &base.pairs {
+                        done = add_evidence(pool, base, *says, *chunk).await;
+                        if done.is_err() {
+                            break 'chunks;
+                        }
+                    }
+                }
+                writing.fetch_sub(1, Ordering::SeqCst);
+                done
+            }
+        };
+        let sweeper = async {
+            while writing.load(Ordering::SeqCst) > 0 {
+                let mut sweep = MarkSweep::default();
+                let run = CopyRun::AfterRecompute;
+                sweep_before_copy(&pool, base.kb, 3, run, &mut sweep, || false).await?;
+                swept.fetch_add(sweep.deleted as usize, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+            anyhow::Ok(())
+        };
+        let copier = async {
+            while writing.load(Ordering::SeqCst) > 0 {
+                let mut tx = pool.begin().await?;
+                if try_lock_base(&mut tx, base.kb).await? {
+                    copy_step(&mut tx, base.kb, 1, &mut 0, || async { Ok(()) }).await?;
+                }
+                tx.commit().await?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        };
+        let (one, two, sweeps, copies) = tokio::join!(writer(0), writer(1), sweeper, copier);
+        one.and(two).and(sweeps).and(copies)?;
+        assert!(swept.load(Ordering::SeqCst) > 0, "the sweep met second marks");
+
+        copy_provenance(&pool, base.kb, 2_000).await?;
+        for (says, row) in &base.pairs {
+            let held = evidence_chunks(&pool, *row).await?;
+            assert_eq!(held, evidence_chunks(&pool, *says).await?);
+            assert_eq!(held.len(), 81);
+        }
         assert!(marked(&pool, &base).await?.is_empty());
         Ok(())
     })
