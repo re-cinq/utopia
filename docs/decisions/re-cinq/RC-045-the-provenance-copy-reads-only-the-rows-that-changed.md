@@ -1,7 +1,8 @@
 # RC-045 · The provenance copy reads only the rows that changed
 
 > re:cinq fork only. Status: proposed. Upstream: not yet proposed. Revises
-> [RC-019](RC-019-the-provenance-copy-commits-batch-by-batch.md).
+> [RC-019](RC-019-the-provenance-copy-commits-batch-by-batch.md). Extended by
+> [RC-077](RC-077-a-statement-is-copied-once-however-often-it-is-marked.md): a run sweeps the marks before it copies.
 
 ## Context
 
@@ -121,7 +122,7 @@ Why these choices:
 - *Marks are append-only, one per insert statement and fact,* not one row per statement kept by
   upsert. An upsert locks the row it updates, so two writers marking the same statements in
   different orders could deadlock, and a writer would wait on the copy's delete. A statement marked
-  twice is looked up twice; its copy is skipped the second time.
+  twice would be read twice; the sweep before the copy keeps its first mark (RC-077).
 - *The trigger looks each fact up in a `LATERAL` subquery with `LIMIT`.* PL/pgSQL plans the
   statement once per connection, with the size of the first call's transition table; written as
   `IN (SELECT … FROM new_rows)` it was planned as a hash join over all of `facts` and kept that plan
